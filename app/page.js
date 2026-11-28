@@ -13,6 +13,7 @@ import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
+import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
 
 const ROLE_ACCESS = {
   super_admin: [
