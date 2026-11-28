@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { parseCsvRows, safeJsonFetch } from "@/lib/crmHelpers";
 import {
   buildLeadCsvSample,
@@ -13,6 +13,14 @@ function toKey(raw) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
+}
+
+function escapeCsvCell(val) {
+  const str = val === null || val === undefined ? "" : String(val);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
 }
 
 function buildDefaultTwoLeadPayload(teamUsers = []) {
@@ -41,6 +49,38 @@ function buildDefaultTwoLeadPayload(teamUsers = []) {
   );
 }
 
+function extractComparableRecord(rowObj, uniqueKey) {
+  const cf =
+    rowObj.custom_fields && typeof rowObj.custom_fields === "object"
+      ? rowObj.custom_fields
+      : {};
+  const payload = {
+    name: String(rowObj.name || "").trim(),
+    phone: String(rowObj.phone || "").trim(),
+    email: String(rowObj.email || "").trim(),
+    notes: String(rowObj.notes || "").trim(),
+    user_id: String(rowObj.user_id || "").trim(),
+    custom_fields: cf,
+  };
+  const uniqueVal =
+    uniqueKey === "phone"
+      ? String(rowObj.phone || "").replace(/\D/g, "") ||
+        String(rowObj.phone || "").trim().toLowerCase()
+      : uniqueKey === "email"
+      ? String(rowObj.email || "").trim().toLowerCase()
+      : uniqueKey === "name"
+      ? String(rowObj.name || "").trim().toLowerCase()
+      : String(rowObj[uniqueKey] ?? cf[uniqueKey] ?? "")
+          .trim()
+          .toLowerCase();
+
+  return {
+    uniqueVal,
+    signature: JSON.stringify(payload),
+    payload,
+  };
+}
+
 export default function CampaignProspectsTab({
   session,
   profile,
@@ -48,13 +88,20 @@ export default function CampaignProspectsTab({
   campaign,
   teamUsers = [],
   callFields = [],
+  campaignLeads = [],
   isAgent,
   onReloadAll,
   onNotify,
 }) {
-  // Upload / Lead Actions only: "add_new" | "upload_csv" | "api" (Browse lives in ProspectBrowseSection)
-  const [prospectMode, setProspectMode] = useState("add_new");
+  const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
 
+  const canDeleteImportLog = [
+    "super_admin",
+    "admin",
+    "tenant_admin",
+  ].includes(profile?.role);
+
+  // Add New form state
   const [leadForm, setLeadForm] = useState({
     name: "",
     phone: "",
@@ -64,11 +111,21 @@ export default function CampaignProspectsTab({
     custom_fields: {},
   });
 
+  // Active staged CSV file & mapping state
+  const [activeFileName, setActiveFileName] = useState("");
+  const [activeBatchId, setActiveBatchId] = useState(null);
   const [csvHeaders, setCsvHeaders] = useState([]);
   const [csvRawRows, setCsvRawRows] = useState([]);
   const [columnMapping, setColumnMapping] = useState({});
+  const [uniqueFieldKey, setUniqueFieldKey] = useState("phone");
   const [importingRows, setImportingRows] = useState(false);
 
+  // Previous Imports log list & inspected/selected batch
+  const [importLogs, setImportLogs] = useState([]);
+  const [selectedLogId, setSelectedLogId] = useState(null);
+  const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
+
+  // API state
   const [apiTestPayload, setApiTestPayload] = useState(() =>
     buildDefaultTwoLeadPayload(teamUsers)
   );
@@ -80,20 +137,429 @@ export default function CampaignProspectsTab({
     }
   }, [teamUsers, campaign?.id, apiPayloadCustomized]);
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const campaignIngestUrl = campaign?.id
-    ? `${origin}/api/campaigns/${campaign.id}/ingest`
-    : "/api/campaigns/<campaign_id>/ingest";
+  const storageKey = useMemo(
+    () => `s2c_import_logs_${profile?.tenant_id || "global"}_${campaign?.id || "default"}`,
+    [profile?.tenant_id, campaign?.id]
+  );
 
-  const curlCommand = (() => {
-    let compact = apiTestPayload.replace(/\s+/g, " ").trim();
+  // Load persisted Previous Imports for this campaign
+  useEffect(() => {
+    if (typeof window === "undefined") return;
     try {
-      compact = JSON.stringify(JSON.parse(apiTestPayload));
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setImportLogs(parsed);
+          return;
+        }
+      }
     } catch {
-      // keep trimmed payload
+      // ignore storage errors
     }
-    return `curl --location --request POST '${campaignIngestUrl}' --header 'Content-Type: application/json' --data-raw '${compact}'`;
-  })();
+    setImportLogs([]);
+  }, [storageKey]);
+
+  function persistImportLogs(nextLogs) {
+    setImportLogs(nextLogs);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(storageKey, JSON.stringify(nextLogs));
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }
+
+  const uniqueKeyOptions = useMemo(() => {
+    const base = [
+      { key: "phone", label: "Phone Number (phone)" },
+      { key: "email", label: "Email (email)" },
+      { key: "name", label: "Customer Name (name)" },
+      { key: "serial_number", label: "Serial Number (serial_number)" },
+    ];
+    const seen = new Set(base.map((o) => o.key));
+    for (const cf of callFields || []) {
+      if (cf?.field_key && !seen.has(cf.field_key)) {
+        seen.add(cf.field_key);
+        base.push({
+          key: cf.field_key,
+          label: `${cf.label || cf.field_key} (${cf.field_key})`,
+        });
+      }
+    }
+    return base;
+  }, [callFields]);
+
+  const selectedLog = useMemo(
+    () => importLogs.find((item) => item.id === selectedLogId) || null,
+    [importLogs, selectedLogId]
+  );
+
+  const errorRowsInSelectedLog = useMemo(() => {
+    if (!selectedLog || !Array.isArray(selectedLog.rows)) return [];
+    return selectedLog.rows.filter((r) => r.status === "Error");
+  }, [selectedLog]);
+
+  function buildAutoMapping(headers = []) {
+    const stdMap = {
+      name: "std:name",
+      customer_name: "std:name",
+      full_name: "std:name",
+      first_name: "std:name",
+      phone: "std:phone",
+      customer_number: "std:phone",
+      mobile: "std:phone",
+      mobile_phone: "std:phone",
+      email: "std:email",
+      notes: "std:notes",
+      remark: "std:notes",
+      user_id: "std:user_id",
+      userid: "std:user_id",
+      agent_user_id: "std:user_id",
+      handler: "std:user_id",
+    };
+    const fieldKeys = new Set((callFields || []).map((f) => f.field_key));
+    const nextMap = {};
+    for (const h of headers) {
+      const k = toKey(h);
+      if (stdMap[k]) nextMap[h] = { target: stdMap[k], newFieldName: h };
+      else if (fieldKeys.has(k)) nextMap[h] = { target: `custom:${k}`, newFieldName: h };
+      else nextMap[h] = { target: "new_field", newFieldName: h };
+    }
+    return nextMap;
+  }
+
+  function handleCsvFileChange(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const parsed = parseCsvRows(String(reader.result || ""));
+      const nextMap = buildAutoMapping(parsed.headers);
+      const batchId = `imp_${Date.now()}`;
+
+      setActiveFileName(file.name);
+      setActiveBatchId(batchId);
+      setCsvHeaders(parsed.headers);
+      setCsvRawRows(parsed.rows);
+      setColumnMapping(nextMap);
+      setSelectedLogId(batchId);
+      setSelectedErrorRowNums([]);
+
+      // Record in Previous Imports immediately in "Pending Mapping" state so user never loses an un-initiated upload
+      const pendingEntry = {
+        id: batchId,
+        fileName: file.name,
+        createdAt: new Date().toISOString(),
+        status: "Pending Mapping",
+        uniqueKey: uniqueFieldKey,
+        headers: parsed.headers,
+        rawRows: parsed.rows,
+        columnMapping: nextMap,
+        summary: {
+          total: parsed.rows.length,
+          created: 0,
+          updated: 0,
+          errors: 0,
+          noChange: 0,
+        },
+        rows: [],
+      };
+      persistImportLogs([pendingEntry, ...importLogs]);
+      onNotify?.(
+        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import.`
+      );
+    };
+    reader.readAsText(file);
+  }
+
+  function handleCancelStagedUpload() {
+    if (activeBatchId) {
+      persistImportLogs(
+        importLogs.filter(
+          (item) => !(item.id === activeBatchId && item.status === "Pending Mapping")
+        )
+      );
+    }
+    setActiveFileName("");
+    setActiveBatchId(null);
+    setCsvHeaders([]);
+    setCsvRawRows([]);
+    setColumnMapping({});
+    setSelectedLogId(null);
+    setSelectedErrorRowNums([]);
+  }
+
+  function handleSelectPreviousImport(entry) {
+    setSelectedLogId(entry.id);
+    setSelectedErrorRowNums([]);
+    if (entry.status === "Pending Mapping") {
+      setActiveFileName(entry.fileName);
+      setActiveBatchId(entry.id);
+      setCsvHeaders(entry.headers || []);
+      setCsvRawRows(entry.rawRows || []);
+      setColumnMapping(entry.columnMapping || buildAutoMapping(entry.headers || []));
+      if (entry.uniqueKey) setUniqueFieldKey(entry.uniqueKey);
+    }
+  }
+
+  function handleDeleteImportLog(entryId) {
+    if (!canDeleteImportLog) return;
+    persistImportLogs(importLogs.filter((item) => item.id !== entryId));
+    if (selectedLogId === entryId) {
+      setSelectedLogId(null);
+      setSelectedErrorRowNums([]);
+    }
+    if (activeBatchId === entryId) {
+      setActiveFileName("");
+      setActiveBatchId(null);
+      setCsvHeaders([]);
+      setCsvRawRows([]);
+      setColumnMapping({});
+    }
+    onNotify?.("Deleted import log entry.");
+  }
+
+  async function handleImportCsv(e) {
+    e.preventDefault();
+    if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
+    setImportingRows(true);
+    try {
+      const newFields = [];
+      for (const h of csvHeaders) {
+        const entry = columnMapping[h];
+        if (entry?.target === "new_field") {
+          const cleanKey = toKey(entry.newFieldName || h);
+          if (cleanKey) {
+            newFields.push({
+              field_key: cleanKey,
+              label: String(entry.newFieldName || h).trim(),
+              field_type: "text",
+            });
+          }
+        }
+      }
+
+      const mappedRows = csvRawRows.map((rawRow, idx) => {
+        const rowObj = {
+          _row_number: idx + 1,
+          _raw: rawRow,
+          custom_fields: {},
+        };
+        for (const h of csvHeaders) {
+          const val = rawRow[h];
+          const entry = columnMapping[h] || { target: "ignore" };
+          if (entry.target === "ignore") continue;
+          if (entry.target.startsWith("std:")) {
+            rowObj[entry.target.replace("std:", "")] = val;
+          } else if (entry.target.startsWith("custom:")) {
+            const cKey = entry.target.replace("custom:", "");
+            if (val !== "") rowObj.custom_fields[cKey] = val;
+          } else if (entry.target === "new_field") {
+            const nKey = toKey(entry.newFieldName || h);
+            if (nKey && val !== "") rowObj.custom_fields[nKey] = val;
+          }
+        }
+        return rowObj;
+      });
+
+      // Build lookup map of existing leads by the chosen unique parameter
+      const existingByUnique = new Map();
+      for (const existing of campaignLeads || []) {
+        const exComp = extractComparableRecord(existing, uniqueFieldKey);
+        if (exComp.uniqueVal && !existingByUnique.has(exComp.uniqueVal)) {
+          existingByUnique.set(exComp.uniqueVal, existing);
+        }
+      }
+
+      const validRowsToSend = [];
+      const rowAuditList = [];
+      let createdCount = 0;
+      let updatedCount = 0;
+      let noChangeCount = 0;
+      let errorCount = 0;
+
+      for (const r of mappedRows) {
+        const comp = extractComparableRecord(r, uniqueFieldKey);
+        const hasPhoneOrName = Boolean(String(r.phone || "").trim() || String(r.name || "").trim());
+
+        if (!comp.uniqueVal) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: r.phone || "",
+            email: r.email || "",
+            status: "Error",
+            errorReason: `Missing unique value for "${uniqueFieldKey}".`,
+          });
+          continue;
+        }
+
+        if (!hasPhoneOrName) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: r.phone || "",
+            email: r.email || "",
+            status: "Error",
+            errorReason: "Customer name or phone is required.",
+          });
+          continue;
+        }
+
+        const matchedLead = existingByUnique.get(comp.uniqueVal);
+        if (!matchedLead) {
+          createdCount += 1;
+          validRowsToSend.push(r);
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: r.phone || "",
+            email: r.email || "",
+            status: "Created",
+            errorReason: "",
+          });
+        } else {
+          const prevComp = extractComparableRecord(matchedLead, uniqueFieldKey);
+          if (prevComp.signature === comp.signature) {
+            noChangeCount += 1;
+            rowAuditList.push({
+              rowNumber: r._row_number,
+              raw: r._raw,
+              name: r.name || matchedLead.name || "",
+              phone: r.phone || matchedLead.phone || "",
+              email: r.email || matchedLead.email || "",
+              status: "No Change",
+              errorReason: "",
+            });
+          } else {
+            updatedCount += 1;
+            validRowsToSend.push(r);
+            rowAuditList.push({
+              rowNumber: r._row_number,
+              raw: r._raw,
+              name: r.name || matchedLead.name || "",
+              phone: r.phone || matchedLead.phone || "",
+              email: r.email || matchedLead.email || "",
+              status: "Updated",
+              errorReason: "",
+            });
+          }
+        }
+      }
+
+      if (validRowsToSend.length > 0) {
+        const res = await safeJsonFetch("/api/leads/upload", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            project_id: campaign.id,
+            tenant_id:
+              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            unique_field: uniqueFieldKey,
+            new_fields: newFields,
+            rows: validRowsToSend.map(({ _raw, ...rest }) => rest),
+          }),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "CSV import failed.");
+          return;
+        }
+      }
+
+      const batchId = activeBatchId || `imp_${Date.now()}`;
+      const completedEntry = {
+        id: batchId,
+        fileName: activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`,
+        createdAt: new Date().toISOString(),
+        status: "Imported",
+        uniqueKey: uniqueFieldKey,
+        headers: csvHeaders,
+        rawRows: csvRawRows,
+        columnMapping,
+        summary: {
+          total: mappedRows.length,
+          created: createdCount,
+          updated: updatedCount,
+          errors: errorCount,
+          noChange: noChangeCount,
+        },
+        rows: rowAuditList,
+      };
+
+      const filteredExisting = importLogs.filter((item) => item.id !== batchId);
+      persistImportLogs([completedEntry, ...filteredExisting]);
+      setSelectedLogId(batchId);
+      setSelectedErrorRowNums(
+        rowAuditList.filter((r) => r.status === "Error").map((r) => r.rowNumber)
+      );
+
+      // Clear active mapping stage now that import is completed
+      setActiveFileName("");
+      setActiveBatchId(null);
+      setCsvHeaders([]);
+      setCsvRawRows([]);
+      setColumnMapping({});
+
+      onNotify?.(
+        `Imported "${completedEntry.fileName}" — Total: ${completedEntry.summary.total}, Created: ${completedEntry.summary.created}, Updated: ${completedEntry.summary.updated}, Errors: ${completedEntry.summary.errors}, No Change: ${completedEntry.summary.noChange}.`
+      );
+      await onReloadAll?.();
+    } finally {
+      setImportingRows(false);
+    }
+  }
+
+  function handleDownloadFailedRowsCsv() {
+    const chosenRows = errorRowsInSelectedLog.filter((r) =>
+      selectedErrorRowNums.includes(r.rowNumber)
+    );
+    const targetRows = chosenRows.length > 0 ? chosenRows : errorRowsInSelectedLog;
+    if (targetRows.length === 0) {
+      onNotify?.("No failed rows available to download.");
+      return;
+    }
+
+    const headers = [
+      ...(selectedLog?.headers && selectedLog.headers.length > 0
+        ? selectedLog.headers
+        : ["name", "phone", "email"]),
+      "error_reason",
+    ];
+
+    const lines = [
+      headers.map(escapeCsvCell).join(","),
+      ...targetRows.map((r) =>
+        headers
+          .map((h) => {
+            if (h === "error_reason") return escapeCsvCell(r.errorReason || "Validation failed");
+            return escapeCsvCell(r.raw?.[h] ?? r[h] ?? "");
+          })
+          .join(",")
+      ),
+    ];
+
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    const baseName = String(selectedLog?.fileName || "failed_records").replace(/\.csv$/i, "");
+    link.download = `${baseName}_failed_records.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify?.(`Downloaded ${targetRows.length} failed record(s) for re-upload.`);
+  }
 
   function handleDownloadSampleWithUserId() {
     const csv = buildLeadCsvSample(teamUsers);
@@ -155,112 +621,6 @@ export default function CampaignProspectsTab({
     await onReloadAll?.();
   }
 
-  function handleCsvFileChange(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const parsed = parseCsvRows(String(reader.result || ""));
-      setCsvHeaders(parsed.headers);
-      setCsvRawRows(parsed.rows);
-      const stdMap = {
-        name: "std:name",
-        customer_name: "std:name",
-        full_name: "std:name",
-        phone: "std:phone",
-        customer_number: "std:phone",
-        mobile: "std:phone",
-        email: "std:email",
-        notes: "std:notes",
-        user_id: "std:user_id",
-        userid: "std:user_id",
-        agent_user_id: "std:user_id",
-      };
-      const fieldKeys = new Set((callFields || []).map((f) => f.field_key));
-      const nextMap = {};
-      for (const h of parsed.headers) {
-        const k = toKey(h);
-        if (stdMap[k]) nextMap[h] = { target: stdMap[k], newFieldName: h };
-        else if (fieldKeys.has(k)) nextMap[h] = { target: `custom:${k}`, newFieldName: h };
-        else nextMap[h] = { target: "new_field", newFieldName: h };
-      }
-      setColumnMapping(nextMap);
-      onNotify?.(`Loaded ${parsed.rows.length} CSV row(s) from "${file.name}".`);
-    };
-    reader.readAsText(file);
-  }
-
-  async function handleImportCsv(e) {
-    e.preventDefault();
-    if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
-    setImportingRows(true);
-    try {
-      const newFields = [];
-      for (const h of csvHeaders) {
-        const entry = columnMapping[h];
-        if (entry?.target === "new_field") {
-          const cleanKey = toKey(entry.newFieldName || h);
-          if (cleanKey) {
-            newFields.push({
-              field_key: cleanKey,
-              label: String(entry.newFieldName || h).trim(),
-              field_type: "text",
-            });
-          }
-        }
-      }
-
-      const mappedRows = csvRawRows.map((rawRow, idx) => {
-        const rowObj = { _row_number: idx + 2, custom_fields: {} };
-        for (const h of csvHeaders) {
-          const val = rawRow[h];
-          const entry = columnMapping[h] || { target: "ignore" };
-          if (entry.target === "ignore") continue;
-          if (entry.target.startsWith("std:")) {
-            rowObj[entry.target.replace("std:", "")] = val;
-          } else if (entry.target.startsWith("custom:")) {
-            const cKey = entry.target.replace("custom:", "");
-            if (val !== "") rowObj.custom_fields[cKey] = val;
-          } else if (entry.target === "new_field") {
-            const nKey = toKey(entry.newFieldName || h);
-            if (nKey && val !== "") rowObj.custom_fields[nKey] = val;
-          }
-        }
-        return rowObj;
-      });
-
-      const res = await safeJsonFetch("/api/leads/upload", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          project_id: campaign.id,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-          new_fields: newFields,
-          rows: mappedRows,
-        }),
-      });
-      if (!res.ok) {
-        onNotify?.(res.data?.error || "CSV import failed.");
-        return;
-      }
-      setCsvHeaders([]);
-      setCsvRawRows([]);
-      setColumnMapping({});
-      onNotify?.(
-        `Imported CSV — Created: ${res.data.created_count ?? res.data.uploaded_count ?? 0}, Updated: ${
-          res.data.updated_count ?? 0
-        }.`
-      );
-      await onReloadAll?.();
-    } finally {
-      setImportingRows(false);
-    }
-  }
-
   async function handleTestApi(e) {
     e.preventDefault();
     if (!campaign?.id) return;
@@ -292,9 +652,24 @@ export default function CampaignProspectsTab({
     return null;
   }
 
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const campaignIngestUrl = campaign?.id
+    ? `${origin}/api/campaigns/${campaign.id}/ingest`
+    : "/api/campaigns/<campaign_id>/ingest";
+
+  const curlCommand = (() => {
+    let compact = apiTestPayload.replace(/\s+/g, " ").trim();
+    try {
+      compact = JSON.stringify(JSON.parse(apiTestPayload));
+    } catch {
+      // keep trimmed payload
+    }
+    return `curl --location --request POST '${campaignIngestUrl}' --header 'Content-Type: application/json' --data-raw '${compact}'`;
+  })();
+
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      {/* Action Selector Bar (Add New, Upload CSV, API only — no duplicate Browse or Download) */}
+      {/* Action Selector Bar */}
       <div
         style={{
           padding: 12,
@@ -434,84 +809,409 @@ export default function CampaignProspectsTab({
         </div>
       )}
 
-      {/* Upload CSV */}
+      {/* Upload CSV + Unique Parameter Validation + Previous Imports */}
       {prospectMode === "upload_csv" && (
-        <div
-          style={{
-            padding: 14,
-            border: "1px solid #cbd5e1",
-            borderRadius: 10,
-            background: "#ffffff",
-          }}
-        >
-          <h4 style={{ marginTop: 0 }}>Upload CSV — {campaign.name}</h4>
-          <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
-            Sample CSV includes <code>user_id</code> with this campaign&apos;s member IDs (optional
-            per lead).
-          </div>
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <input type="file" accept=".csv,text/csv" onChange={handleCsvFileChange} />
-            <button
-              type="button"
-              onClick={handleDownloadSampleWithUserId}
-              style={{ padding: "6px 10px", borderRadius: 6, cursor: "pointer" }}
+        <div style={{ display: "grid", gap: 16 }}>
+          <div
+            style={{
+              padding: 16,
+              border: "1px solid #cbd5e1",
+              borderRadius: 10,
+              background: "#ffffff",
+              display: "grid",
+              gap: 12,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 10,
+              }}
             >
-              Download Sample CSV
-            </button>
-          </div>
-          {csvHeaders.length > 0 && (
-            <form onSubmit={handleImportCsv} style={{ marginTop: 12, display: "grid", gap: 8 }}>
-              {csvHeaders.map((h) => {
-                const entry = columnMapping[h] || { target: "ignore", newFieldName: h };
-                return (
-                  <div
-                    key={h}
-                    style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12 }}
-                  >
-                    <code style={{ minWidth: 120 }}>{h}</code>
-                    <select
-                      value={entry.target}
-                      onChange={(e) =>
-                        setColumnMapping((prev) => ({
-                          ...prev,
-                          [h]: { ...entry, target: e.target.value },
-                        }))
-                      }
-                    >
-                      <option value="std:name">Customer Name</option>
-                      <option value="std:phone">Phone</option>
-                      <option value="std:email">Email</option>
-                      <option value="std:user_id">Assigned User ID (user_id)</option>
-                      <option value="std:notes">Notes</option>
-                      {(callFields || []).map((cf) => (
-                        <option key={cf.id || cf.field_key} value={`custom:${cf.field_key}`}>
-                          {cf.label} ({cf.field_key})
-                        </option>
-                      ))}
-                      <option value="new_field">Create New Field</option>
-                      <option value="ignore">Ignore</option>
-                    </select>
-                  </div>
-                );
-              })}
+              <div>
+                <h4 style={{ margin: 0 }}>Import Prospects — {campaign.name}</h4>
+                <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                  Choose a unique parameter to detect Created, Updated, No Change, or Error rows.
+                </div>
+              </div>
+
+              <label style={{ fontSize: 12, fontWeight: 700 }}>
+                Unique Key:{" "}
+                <select
+                  value={uniqueFieldKey}
+                  onChange={(e) => setUniqueFieldKey(e.target.value)}
+                  style={{ padding: "5px 9px", borderRadius: 6, fontWeight: 600 }}
+                >
+                  {uniqueKeyOptions.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <input type="file" accept=".csv,text/csv" onChange={handleCsvFileChange} />
               <button
-                type="submit"
-                disabled={importingRows}
+                type="button"
+                onClick={handleDownloadSampleWithUserId}
+                style={{ padding: "6px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
+              >
+                Download Sample CSV
+              </button>
+            </div>
+
+            {/* Active Column Mapping Stage (shown only when a CSV is staged for mapping) */}
+            {csvHeaders.length > 0 && (
+              <form
+                onSubmit={handleImportCsv}
                 style={{
-                  width: "fit-content",
-                  padding: "7px 14px",
-                  borderRadius: 6,
-                  border: "1px solid #15803d",
-                  background: "#16a34a",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  cursor: "pointer",
+                  paddingTop: 10,
+                  borderTop: "1px solid #e2e8f0",
+                  display: "grid",
+                  gap: 10,
                 }}
               >
-                {importingRows ? "Importing..." : `Import ${csvRawRows.length} Rows`}
-              </button>
-            </form>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>
+                  Column Mapping — {activeFileName} ({csvRawRows.length} rows)
+                </div>
+
+                {csvHeaders.map((h) => {
+                  const entry = columnMapping[h] || { target: "ignore", newFieldName: h };
+                  return (
+                    <div
+                      key={h}
+                      style={{
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        fontSize: 12,
+                      }}
+                    >
+                      <code style={{ minWidth: 140 }}>{h}</code>
+                      <span>→</span>
+                      <select
+                        value={entry.target}
+                        onChange={(e) =>
+                          setColumnMapping((prev) => ({
+                            ...prev,
+                            [h]: { ...entry, target: e.target.value },
+                          }))
+                        }
+                      >
+                        <option value="std:name">Customer Name</option>
+                        <option value="std:phone">Phone</option>
+                        <option value="std:email">Email</option>
+                        <option value="std:user_id">Assigned User ID (user_id)</option>
+                        <option value="std:notes">Notes</option>
+                        {(callFields || []).map((cf) => (
+                          <option key={cf.id || cf.field_key} value={`custom:${cf.field_key}`}>
+                            {cf.label} ({cf.field_key})
+                          </option>
+                        ))}
+                        <option value="new_field">Create New Field</option>
+                        <option value="ignore">Ignore</option>
+                      </select>
+                      {entry.target === "new_field" && (
+                        <input
+                          placeholder="New field label"
+                          value={entry.newFieldName || h}
+                          onChange={(e) =>
+                            setColumnMapping((prev) => ({
+                              ...prev,
+                              [h]: { ...entry, newFieldName: e.target.value },
+                            }))
+                          }
+                          style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                  <button
+                    type="submit"
+                    disabled={importingRows}
+                    style={{
+                      padding: "7px 14px",
+                      borderRadius: 6,
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {importingRows ? "Uploading..." : "Upload"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelStagedUpload}
+                    style={{
+                      padding: "7px 12px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {/* Selected Import Summary & Row Audit (with Failed Row Selection + CSV Download) */}
+          {selectedLog && selectedLog.status === "Imported" && (
+            <div
+              style={{
+                padding: 16,
+                border: "1px solid #cbd5e1",
+                borderRadius: 10,
+                background: "#ffffff",
+                display: "grid",
+                gap: 12,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <h4 style={{ margin: 0 }}>Import Summary — {selectedLog.fileName}</h4>
+                  <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                    Unique key: <code>{selectedLog.uniqueKey || "phone"}</code>
+                  </div>
+                </div>
+
+                {errorRowsInSelectedLog.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadFailedRowsCsv}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #b91c1c",
+                      background: "#dc2626",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    ⬇ Download Selected Failed CSV (
+                    {selectedErrorRowNums.length > 0
+                      ? selectedErrorRowNums.length
+                      : errorRowsInSelectedLog.length}
+                    )
+                  </button>
+                )}
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  gap: 16,
+                  flexWrap: "wrap",
+                  fontSize: 13,
+                  fontWeight: 600,
+                }}
+              >
+                <span>Total: {selectedLog.summary?.total ?? 0}</span>
+                <span style={{ color: "#15803d" }}>
+                  Created: {selectedLog.summary?.created ?? 0}
+                </span>
+                <span style={{ color: "#1d4ed8" }}>
+                  Updated: {selectedLog.summary?.updated ?? 0}
+                </span>
+                <span style={{ color: "#b91c1c" }}>
+                  Errors: {selectedLog.summary?.errors ?? 0}
+                </span>
+                <span style={{ color: "#475569" }}>
+                  No Change: {selectedLog.summary?.noChange ?? 0}
+                </span>
+              </div>
+
+              <table
+                border="1"
+                cellPadding="7"
+                style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}
+              >
+                <thead>
+                  <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                    <th style={{ width: 32 }}>Pick</th>
+                    <th>#</th>
+                    <th>Name</th>
+                    <th>Phone</th>
+                    <th>Email</th>
+                    <th>Status</th>
+                    <th>Error Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(selectedLog.rows || []).map((r) => {
+                    const isErr = r.status === "Error";
+                    return (
+                      <tr key={r.rowNumber}>
+                        <td style={{ textAlign: "center" }}>
+                          {isErr ? (
+                            <input
+                              type="checkbox"
+                              checked={selectedErrorRowNums.includes(r.rowNumber)}
+                              onChange={() =>
+                                setSelectedErrorRowNums((prev) =>
+                                  prev.includes(r.rowNumber)
+                                    ? prev.filter((x) => x !== r.rowNumber)
+                                    : [...prev, r.rowNumber]
+                                )
+                              }
+                            />
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td>{r.rowNumber}</td>
+                        <td>{r.name || "—"}</td>
+                        <td>{r.phone || "—"}</td>
+                        <td>{r.email || "—"}</td>
+                        <td>
+                          <strong>{r.status}</strong>
+                        </td>
+                        <td style={{ color: isErr ? "#b91c1c" : "#64748b" }}>
+                          {r.errorReason || "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
+
+          {/* Previous Imports Log Table */}
+          <div
+            style={{
+              padding: 16,
+              border: "1px solid #cbd5e1",
+              borderRadius: 10,
+              background: "#ffffff",
+              display: "grid",
+              gap: 10,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>Previous Imports</h4>
+            <div style={{ fontSize: 12, color: "#64748b" }}>
+              Displaying <strong>{importLogs.length}</strong> prospect upload(s). Click a file to
+              view its summary or resume pending mapping.
+            </div>
+
+            <table
+              border="1"
+              cellPadding="8"
+              style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+            >
+              <thead>
+                <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                  <th>File</th>
+                  <th>Created</th>
+                  <th>Summary</th>
+                  <th>Status</th>
+                  {canDeleteImportLog && <th>Action</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {importLogs.map((entry) => {
+                  const isImported = entry.status === "Imported";
+                  return (
+                    <tr key={entry.id}>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPreviousImport(entry)}
+                          style={{
+                            background: "transparent",
+                            border: "none",
+                            padding: 0,
+                            color: "#047857",
+                            fontWeight: 700,
+                            textDecoration: "underline",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {entry.fileName}
+                        </button>
+                      </td>
+                      <td>{new Date(entry.createdAt).toLocaleString()}</td>
+                      <td>
+                        {isImported
+                          ? `Total ${entry.summary?.total ?? 0} | Created ${
+                              entry.summary?.created ?? 0
+                            } | Updated ${entry.summary?.updated ?? 0} | Errors ${
+                              entry.summary?.errors ?? 0
+                            } | No Change ${entry.summary?.noChange ?? 0}`
+                          : `${entry.rawRows?.length ?? 0} row(s) awaiting mapping`}
+                      </td>
+                      <td>
+                        <span
+                          style={{
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: isImported ? "#dcfce7" : "#fef3c7",
+                            color: isImported ? "#166534" : "#92400e",
+                          }}
+                        >
+                          {entry.status}
+                        </span>
+                      </td>
+                      {canDeleteImportLog && (
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteImportLog(entry.id)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#b91c1c",
+                              fontWeight: 600,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+                {importLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={canDeleteImportLog ? "5" : "4"} style={{ color: "#64748b" }}>
+                      No previous CSV uploads recorded for this campaign yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
