@@ -6,6 +6,8 @@ import {
   normalizeFieldKey,
 } from "@/lib/ingestHelpers";
 
+export const dynamic = "force-dynamic";
+
 const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 
 const UUID_REGEX =
@@ -38,24 +40,35 @@ const STD_KEYS = new Set([
   "status",
   "disposition",
   "source",
+  "project_id",
+  "campaign_id",
 ]);
 
 export async function POST(req) {
   try {
     const supabase = getSupabaseServer();
     if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
 
     const authHeader = req.headers.get("authorization") || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (!token) {
-      return NextResponse.json({ error: "Missing authorization token." }, { status: 401 });
+      return NextResponse.json(
+        { error: "Missing authorization token." },
+        { status: 401 }
+      );
     }
 
     const { data: authData, error: authErr } = await supabase.auth.getUser(token);
     if (authErr || !authData?.user) {
-      return NextResponse.json({ error: "Invalid or expired session." }, { status: 401 });
+      return NextResponse.json(
+        { error: "Invalid or expired session." },
+        { status: 401 }
+      );
     }
 
     const { data: profile } = await supabase
@@ -65,11 +78,14 @@ export async function POST(req) {
       .maybeSingle();
 
     if (!profile) {
-      return NextResponse.json({ error: "User profile not found." }, { status: 403 });
+      return NextResponse.json(
+        { error: "User profile not found." },
+        { status: 403 }
+      );
     }
 
     const body = await req.json();
-    const projectId = body?.project_id || null;
+    const projectId = body?.project_id || body?.campaign_id || null;
     const tenantId =
       profile.role === "super_admin"
         ? body?.tenant_id || profile.tenant_id || null
@@ -82,22 +98,30 @@ export async function POST(req) {
       : [];
 
     if (incomingRows.length === 0) {
-      return NextResponse.json({ error: "No rows provided for import." }, { status: 400 });
+      return NextResponse.json(
+        { error: "No rows provided for import." },
+        { status: 400 }
+      );
     }
 
-    // Load tenant profiles so row.user_id maps to profiles.id (leads.assigned_to)
-    let profileQuery = supabase.from("profiles").select("id, user_id");
+    // Load tenant profiles so row.user_id / row.assigned_to maps cleanly to profiles.id (uuid)
+    let profileQuery = supabase.from("profiles").select("id, user_id, email");
     if (tenantId) {
       profileQuery = profileQuery.eq("tenant_id", tenantId);
     }
     const { data: tenantProfiles = [] } = await profileQuery;
 
     const profilePkByUserId = {};
+    const profilePkByEmail = {};
     const validProfilePks = new Set();
+
     for (const p of tenantProfiles || []) {
-      if (p?.id) validProfilePks.add(p.id);
+      if (p?.id) validProfilePks.add(String(p.id));
       if (p?.user_id) {
         profilePkByUserId[String(p.user_id).trim().toLowerCase()] = p.id;
+      }
+      if (p?.email) {
+        profilePkByEmail[String(p.email).trim().toLowerCase()] = p.id;
       }
     }
     const availableUserIds = Object.keys(profilePkByUserId);
@@ -107,9 +131,13 @@ export async function POST(req) {
       const rawAssignedTo = row?.assigned_to;
 
       const candidate =
-        rawUserId !== undefined && rawUserId !== null && String(rawUserId).trim() !== ""
+        rawUserId !== undefined &&
+        rawUserId !== null &&
+        String(rawUserId).trim() !== ""
           ? String(rawUserId).trim()
-          : rawAssignedTo !== undefined && rawAssignedTo !== null && String(rawAssignedTo).trim() !== ""
+          : rawAssignedTo !== undefined &&
+            rawAssignedTo !== null &&
+            String(rawAssignedTo).trim() !== ""
           ? String(rawAssignedTo).trim()
           : "";
 
@@ -117,11 +145,13 @@ export async function POST(req) {
         return { assignedProfileId: null, error: null };
       }
 
-      const lowerCode = candidate.toLowerCase();
-      if (profilePkByUserId[lowerCode]) {
-        return { assignedProfileId: profilePkByUserId[lowerCode], error: null };
+      const lower = candidate.toLowerCase();
+      if (profilePkByUserId[lower]) {
+        return { assignedProfileId: profilePkByUserId[lower], error: null };
       }
-
+      if (profilePkByEmail[lower]) {
+        return { assignedProfileId: profilePkByEmail[lower], error: null };
+      }
       if (UUID_REGEX.test(candidate) && validProfilePks.has(candidate)) {
         return { assignedProfileId: candidate, error: null };
       }
@@ -157,7 +187,9 @@ export async function POST(req) {
 
     let existingQuery = supabase
       .from("leads")
-      .select("id, name, phone, email, notes, assigned_to, custom_fields, project_id");
+      .select(
+        "id, name, phone, email, notes, assigned_to, custom_fields, project_id"
+      );
     if (projectId) {
       existingQuery = existingQuery.eq("project_id", projectId);
     } else if (tenantId) {
@@ -204,13 +236,17 @@ export async function POST(req) {
 
       const cleanPhone = phoneCheck.normalized;
       const cleanName =
-        String(row.name ?? row.customer_name ?? "").trim() || `Lead ${cleanPhone.slice(-4)}`;
+        String(row.name ?? row.customer_name ?? "").trim() ||
+        `Lead ${cleanPhone.slice(-4)}`;
       const cleanEmail = String(row.email ?? "").trim() || null;
       const cleanNotes = String(row.notes ?? "").trim() || null;
       const customFields = extractCustomFieldsFromRow(row, STD_KEYS);
+      const rowProjectId = row.project_id || row.campaign_id || projectId;
 
       const hasExplicitAssignee =
-        (row.user_id !== undefined && row.user_id !== null && String(row.user_id).trim() !== "") ||
+        (row.user_id !== undefined &&
+          row.user_id !== null &&
+          String(row.user_id).trim() !== "") ||
         (row.assigned_to !== undefined &&
           row.assigned_to !== null &&
           String(row.assigned_to).trim() !== "");
@@ -229,7 +265,10 @@ export async function POST(req) {
           email: cleanEmail ?? existing.email,
           notes: cleanNotes ?? existing.notes,
           custom_fields: mergedCustom,
-          ...(hasExplicitAssignee ? { assigned_to: assigneeResult.assignedProfileId } : {}),
+          ...(rowProjectId ? { project_id: rowProjectId } : {}),
+          ...(hasExplicitAssignee
+            ? { assigned_to: assigneeResult.assignedProfileId }
+            : {}),
         };
 
         const { data: updatedLead, error: updErr } = await supabase
@@ -247,7 +286,10 @@ export async function POST(req) {
           });
         } else {
           updatedCount += 1;
-          byNormalizedPhone.set(cleanPhone, updatedLead || { ...existing, ...updatePayload });
+          byNormalizedPhone.set(
+            cleanPhone,
+            updatedLead || { ...existing, ...updatePayload }
+          );
         }
       } else {
         const insertPayload = {
@@ -258,9 +300,11 @@ export async function POST(req) {
           status: row.status || "new",
           source: row.source || "csv_import",
           custom_fields: customFields,
-          ...(projectId ? { project_id: projectId } : {}),
+          ...(rowProjectId ? { project_id: rowProjectId } : {}),
           ...(tenantId ? { tenant_id: tenantId } : {}),
-          ...(assigneeResult.assignedProfileId ? { assigned_to: assigneeResult.assignedProfileId } : {}),
+          ...(assigneeResult.assignedProfileId
+            ? { assigned_to: assigneeResult.assignedProfileId }
+            : {}),
           ...(row.follow_up_at ? { follow_up_at: row.follow_up_at } : {}),
         };
 
@@ -293,6 +337,9 @@ export async function POST(req) {
       created_fields_count: createdFieldsCount,
     });
   } catch (err) {
-    return NextResponse.json({ error: err?.message || "Bulk lead import failed." }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Bulk lead import failed." },
+      { status: 500 }
+    );
   }
 }
