@@ -9,6 +9,7 @@ import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCa
 import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
 
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
+const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const PAGE_SIZE = 5;
 
 function isArchivedStatus(status) {
@@ -25,6 +26,10 @@ function getSortTimestamp(item) {
   const raw = item?.updated_at || item?.created_at || 0;
   const ms = new Date(raw).getTime();
   return Number.isNaN(ms) ? 0 : ms;
+}
+
+function getMemberCampaignId(member) {
+  return member?.project_id || member?.campaign_id || "";
 }
 
 export default function CampaignsSection({
@@ -58,6 +63,8 @@ export default function CampaignsSection({
     "supervisor",
     "team_leader",
   ].includes(profile?.role);
+
+  const canDeleteProject = DELETE_PROJECT_ROLES.has(profile?.role);
 
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
   const [activeCampaignTab, setActiveCampaignTab] = useState(
@@ -99,8 +106,9 @@ export default function CampaignsSection({
     if (!isAgent || !profile?.id) return null;
     const ids = new Set();
     for (const m of campaignMembers || []) {
-      if (m.user_id === profile.id && m.campaign_id) {
-        ids.add(m.campaign_id);
+      const cid = getMemberCampaignId(m);
+      if (m.user_id === profile.id && cid) {
+        ids.add(cid);
       }
     }
     for (const [cid, overrides] of Object.entries(localMemberMap)) {
@@ -237,24 +245,21 @@ export default function CampaignsSection({
       }));
   }, [leads, selectedProjectId, localLeadPatches, localDeletedLeadIds]);
 
-  // Agent sees only their allocated leads in Prospect Browse
   const agentAllocatedLeads = useMemo(() => {
     if (!isAgent || !profile?.id) return campaignLeads;
     return campaignLeads.filter((l) => l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
 
-  // Agent sees leads allocated to them + unassigned leads in Pending Calls so dialing claims unassigned leads
   const pendingCallLeads = useMemo(() => {
     const open = campaignLeads.filter((l) => !isLeadClosed(l));
     if (!isAgent || !profile?.id) return open;
     return open.filter((l) => !l.assigned_to || l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
 
-  // Strict campaign membership set (only users explicitly added under Members tab)
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
       (campaignMembers || [])
-        .filter((m) => m.campaign_id === selectedProjectId)
+        .filter((m) => getMemberCampaignId(m) === selectedProjectId)
         .map((m) => m.user_id)
     );
     const overrides = localMemberMap[selectedProjectId] || {};
@@ -265,7 +270,6 @@ export default function CampaignsSection({
     return set;
   }, [campaignMembers, selectedProjectId, localMemberMap]);
 
-  // Only users present in this campaign's Members tab are eligible for lead allocation
   const campaignMemberUsers = useMemo(
     () => (teamUsers || []).filter((u) => assignedMemberIds.has(u.id)),
     [teamUsers, assignedMemberIds]
@@ -310,7 +314,6 @@ export default function CampaignsSection({
     setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
   }
 
-  // Auto-allocate unassigned lead to agent when agent dials it
   async function handleDialWithAutoAssign(lead) {
     if (!lead) return;
     let targetLead = lead;
@@ -390,7 +393,7 @@ export default function CampaignsSection({
     setBusyProjectId(project.id);
     try {
       if (session?.access_token) {
-        await safeJsonFetch("/api/projects", {
+        const res = await safeJsonFetch("/api/projects", {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
@@ -403,6 +406,10 @@ export default function CampaignsSection({
             tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
           }),
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to update campaign status.");
+          return false;
+        }
       }
 
       setLocalStatusById((prev) => ({ ...prev, [project.id]: nextStatus }));
@@ -425,7 +432,7 @@ export default function CampaignsSection({
   }
 
   async function handleDeleteCampaign(project) {
-    if (!project?.id) return;
+    if (!project?.id || !canDeleteProject) return;
     setBusyProjectId(project.id);
     try {
       if (session?.access_token) {
@@ -433,10 +440,14 @@ export default function CampaignsSection({
         if (profile?.role === "super_admin" && selectedTenantScope) {
           params.set("tenant_id", selectedTenantScope);
         }
-        await safeJsonFetch(`/api/projects?${params.toString()}`, {
+        const res = await safeJsonFetch(`/api/projects?${params.toString()}`, {
           method: "DELETE",
           headers: { Authorization: `Bearer ${session.access_token}` },
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Only Tenant Admin can delete campaigns.");
+          return;
+        }
       }
 
       setLocalDeletedIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
@@ -577,7 +588,6 @@ export default function CampaignsSection({
     }));
   }
 
-  // 1. Campaigns List View
   if (!isWorkspaceOpen || !activeCampaign) {
     const totalCount = isAgent
       ? combinedProjects.length
@@ -865,8 +875,8 @@ export default function CampaignsSection({
                       </button>
                     </>
                   ) : (
-                    canManageCampaign && (
-                      <>
+                    <>
+                      {canManageCampaign && (
                         <button
                           type="button"
                           disabled={isBusy}
@@ -884,6 +894,8 @@ export default function CampaignsSection({
                         >
                           {isBusy ? "Working..." : "Restore"}
                         </button>
+                      )}
+                      {canDeleteProject && (
                         <button
                           type="button"
                           disabled={isBusy}
@@ -901,8 +913,8 @@ export default function CampaignsSection({
                         >
                           {isBusy ? "Deleting..." : "Delete"}
                         </button>
-                      </>
-                    )
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -973,7 +985,6 @@ export default function CampaignsSection({
     );
   }
 
-  // 2. Selected Campaign Detail View
   const prospectTabCount = isAgent ? agentAllocatedLeads.length : campaignLeads.length;
   const tabs = isAgent
     ? [
