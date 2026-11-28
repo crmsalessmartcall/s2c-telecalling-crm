@@ -41,21 +41,81 @@ function toEndOfDayMs(dateStr) {
   return Number.isNaN(d.getTime()) ? null : d.getTime();
 }
 
+function downloadFilteredCsv(rows, userById, projectById) {
+  const headers = [
+    "Name",
+    "Phone",
+    "Email",
+    "Campaign",
+    "Assigned To",
+    "Status",
+    "Disposition",
+    "Source",
+    "Serial Number",
+    "Amount",
+    "Remark",
+    "Created At",
+  ];
+  const escapeCell = (val) => {
+    const str = val === undefined || val === null ? "" : String(val);
+    if (/[",\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+    return str;
+  };
+  const lines = [headers.join(",")];
+  for (const l of rows || []) {
+    const assignee = userById[l.assigned_to];
+    const assigneeLabel = assignee
+      ? `${assignee.full_name || assignee.email}${assignee.user_id ? ` (${assignee.user_id})` : ""}`
+      : "Unassigned";
+    const campaignName = projectById[l.project_id]?.name || "";
+    lines.push(
+      [
+        l.name || "",
+        l.phone || "",
+        l.email || "",
+        campaignName,
+        assigneeLabel,
+        l.status || "new",
+        l.disposition || "",
+        l.source || "",
+        getLeadFieldValue(l, "serial_number"),
+        getLeadFieldValue(l, "amount"),
+        getLeadFieldValue(l, "remark") || l.notes || "",
+        l.created_at || "",
+      ]
+        .map(escapeCell)
+        .join(",")
+    );
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `prospects-export-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 export default function ProspectBrowseSection({
   session,
   profile,
   selectedTenantScope,
   activeProjects = [],
   teamUsers = [],
+  eligibleAssignees = null,
   leads = [],
   dispositions = [],
   callFields = [],
   onReload,
   onNotify,
   onDialLead,
+  onPatchLeads,
+  onDeleteLeads,
   onBulkAssign,
   onBulkUpdateDisposition,
-  onBulkDeactivate,
+  onBulkDelete,
   onDownloadCsv,
 }) {
   const isAgent = profile?.role === "agent";
@@ -86,7 +146,6 @@ export default function ProspectBrowseSection({
       lastCalledTo: "",
       onlyFreshCalls: false,
       onlyFollowUps: false,
-      includeDeactivated: false,
       otherKey: "",
       otherValue: "",
     }),
@@ -103,7 +162,7 @@ export default function ProspectBrowseSection({
   const [selectedIds, setSelectedIds] = useState([]);
 
   // Bottom Bulk Action Bar state
-  const [bulkAction, setBulkAction] = useState("assign"); // "assign" | "disposition" | "deactivate"
+  const [bulkAction, setBulkAction] = useState("assign"); // "assign" | "disposition" | "delete"
   const [bulkAssigneeId, setBulkAssigneeId] = useState("");
   const [bulkDisposition, setBulkDisposition] = useState("");
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
@@ -123,6 +182,14 @@ export default function ProspectBrowseSection({
     }
     return map;
   }, [teamUsers]);
+
+  // Only campaign members are eligible for allocation when eligibleAssignees is provided
+  const allocationUsers = useMemo(() => {
+    if (Array.isArray(eligibleAssignees)) {
+      return eligibleAssignees;
+    }
+    return teamUsers || [];
+  }, [eligibleAssignees, teamUsers]);
 
   const otherFieldOptions = useMemo(() => {
     const base = [
@@ -155,20 +222,18 @@ export default function ProspectBrowseSection({
     if (appliedFilters.lastCalledFrom || appliedFilters.lastCalledTo) count += 1;
     if (appliedFilters.onlyFreshCalls) count += 1;
     if (appliedFilters.onlyFollowUps) count += 1;
-    if (appliedFilters.includeDeactivated) count += 1;
     if (appliedFilters.otherKey && appliedFilters.otherValue.trim()) count += 1;
     return count;
   }, [appliedFilters]);
 
   const filteredLeads = useMemo(() => {
     return (leads || []).filter((lead) => {
-      const st = String(lead.status || "new").toLowerCase();
-      const isDeactivated =
-        Boolean(lead.is_closed) ||
-        Boolean(lead.is_deleted) ||
-        ["closed", "deactivated", "inactive", "archived"].includes(st);
+      // Agents only see leads explicitly allocated to them in Prospect Browse
+      if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
+        return false;
+      }
 
-      if (!appliedFilters.includeDeactivated && isDeactivated) return false;
+      if (lead.is_deleted) return false;
 
       if (appliedFilters.project_id && lead.project_id !== appliedFilters.project_id) {
         return false;
@@ -208,6 +273,7 @@ export default function ProspectBrowseSection({
         }
       }
 
+      const st = String(lead.status || "new").toLowerCase();
       if (appliedFilters.status !== "all" && (lead.status || "new") !== appliedFilters.status) {
         return false;
       }
@@ -259,7 +325,7 @@ export default function ProspectBrowseSection({
 
       return true;
     });
-  }, [leads, appliedFilters]);
+  }, [leads, appliedFilters, isAgent, profile?.id]);
 
   const effectiveLimit = showAllRows ? Math.max(1, filteredLeads.length) : Number(pageSize) || 10;
   const totalPages = Math.max(1, Math.ceil(filteredLeads.length / effectiveLimit));
@@ -314,7 +380,7 @@ export default function ProspectBrowseSection({
     );
   }
 
-  async function runBulkApi(patchBody) {
+  async function runBulkPatchApi(patchBody) {
     if (!session?.access_token) {
       return { ok: false, error: "Missing session token." };
     }
@@ -334,6 +400,39 @@ export default function ProspectBrowseSection({
     });
   }
 
+  async function runBulkDeleteApi(idsToDelete) {
+    if (!session?.access_token) {
+      return { ok: false, error: "Missing session token." };
+    }
+    const res = await safeJsonFetch("/api/leads", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        lead_ids: idsToDelete,
+        ...(profile?.role === "super_admin" && selectedTenantScope
+          ? { tenant_id: selectedTenantScope }
+          : {}),
+      }),
+    });
+    if (res.ok) return res;
+
+    // Fallback if DELETE expects query param id
+    for (const id of idsToDelete) {
+      const params = new URLSearchParams({ id });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      await safeJsonFetch(`/api/leads?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+    }
+    return { ok: true };
+  }
+
   async function handleExecuteBulkAction(e) {
     e.preventDefault();
     if (selectedIds.length === 0) {
@@ -347,13 +446,14 @@ export default function ProspectBrowseSection({
         if (onBulkAssign) {
           await onBulkAssign(selectedIds, bulkAssigneeId || null);
         } else {
-          const res = await runBulkApi({
+          const res = await runBulkPatchApi({
             assigned_to: bulkAssigneeId || null,
           });
           if (!res.ok) {
             onNotify?.(res.data?.error || "Failed to assign selected prospects.");
             return;
           }
+          onPatchLeads?.(selectedIds, { assigned_to: bulkAssigneeId || null });
         }
         onNotify?.(`Updated assignment for ${selectedIds.length} prospect(s).`);
       } else if (bulkAction === "disposition") {
@@ -364,7 +464,7 @@ export default function ProspectBrowseSection({
         if (onBulkUpdateDisposition) {
           await onBulkUpdateDisposition(selectedIds, bulkDisposition);
         } else {
-          const res = await runBulkApi({
+          const res = await runBulkPatchApi({
             disposition: bulkDisposition,
             status: "contacted",
           });
@@ -372,24 +472,34 @@ export default function ProspectBrowseSection({
             onNotify?.(res.data?.error || "Failed to update disposition.");
             return;
           }
+          onPatchLeads?.(selectedIds, {
+            disposition: bulkDisposition,
+            status: "contacted",
+          });
         }
         onNotify?.(
           `Updated disposition to "${bulkDisposition}" for ${selectedIds.length} prospect(s).`
         );
-      } else if (bulkAction === "deactivate") {
-        if (onBulkDeactivate) {
-          await onBulkDeactivate(selectedIds);
+      } else if (bulkAction === "delete") {
+        const confirmed =
+          typeof window === "undefined"
+            ? true
+            : window.confirm(
+                `Permanently delete ${selectedIds.length} selected prospect(s)? This cannot be undone.`
+              );
+        if (!confirmed) return;
+
+        if (onBulkDelete) {
+          await onBulkDelete(selectedIds);
         } else {
-          const res = await runBulkApi({
-            status: "closed",
-            is_closed: true,
-          });
+          const res = await runBulkDeleteApi(selectedIds);
           if (!res.ok) {
-            onNotify?.(res.data?.error || "Failed to deactivate selected prospects.");
+            onNotify?.(res.data?.error || "Failed to delete selected prospects.");
             return;
           }
+          onDeleteLeads?.(selectedIds);
         }
-        onNotify?.(`Deactivated ${selectedIds.length} prospect(s).`);
+        onNotify?.(`Deleted ${selectedIds.length} prospect(s) permanently.`);
       }
 
       setSelectedIds([]);
@@ -399,9 +509,18 @@ export default function ProspectBrowseSection({
     }
   }
 
+  function handleExportCsvClick() {
+    if (onDownloadCsv) {
+      onDownloadCsv(filteredLeads);
+      return;
+    }
+    downloadFilteredCsv(filteredLeads, userById, projectById);
+    onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
+  }
+
   return (
     <section style={{ display: "grid", gap: 14 }}>
-      {/* Top Action Strip */}
+      {/* Top Action Strip: Filter, Refresh, and Download CSV */}
       <div
         style={{
           padding: "12px 16px",
@@ -466,24 +585,22 @@ export default function ProspectBrowseSection({
             Refresh
           </button>
 
-          {onDownloadCsv && (
-            <button
-              type="button"
-              onClick={() => onDownloadCsv(filteredLeads)}
-              style={{
-                padding: "7px 12px",
-                borderRadius: 7,
-                border: "1px solid #15803d",
-                background: "#16a34a",
-                color: "#ffffff",
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              Download Leads + Calling CSV
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleExportCsvClick}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 7,
+              border: "1px solid #15803d",
+              background: "#16a34a",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Download Leads + Calling CSV
+          </button>
         </div>
       </div>
 
@@ -571,7 +688,7 @@ export default function ProspectBrowseSection({
                     >
                       <option value="all">All Handlers</option>
                       <option value="__unassigned__">Unassigned</option>
-                      {(teamUsers || []).map((u) => (
+                      {allocationUsers.map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""}
                         </option>
@@ -580,21 +697,23 @@ export default function ProspectBrowseSection({
                   </label>
                 )}
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
-                  Campaign
-                  <select
-                    value={draftFilters.project_id}
-                    onChange={(e) => setDraftFilters((f) => ({ ...f, project_id: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
-                  >
-                    <option value="">All Campaigns</option>
-                    {(activeProjects || []).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {activeProjects.length > 1 && (
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                    Campaign
+                    <select
+                      value={draftFilters.project_id}
+                      onChange={(e) => setDraftFilters((f) => ({ ...f, project_id: e.target.value }))}
+                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    >
+                      <option value="">All Campaigns</option>
+                      {activeProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
             )}
           </div>
@@ -775,17 +894,6 @@ export default function ProspectBrowseSection({
                       }
                     />
                     Scheduled Follow-Ups Only
-                  </label>
-
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={draftFilters.includeDeactivated}
-                      onChange={(e) =>
-                        setDraftFilters((f) => ({ ...f, includeDeactivated: e.target.checked }))
-                      }
-                    />
-                    Include Deactivated / Closed
                   </label>
                 </div>
               </div>
@@ -974,14 +1082,16 @@ export default function ProspectBrowseSection({
         >
           <thead>
             <tr style={{ background: "#f8fafc", textAlign: "left" }}>
-              <th style={{ width: 36 }}>
-                <input
-                  type="checkbox"
-                  aria-label="Select all visible prospects"
-                  checked={allVisibleSelected}
-                  onChange={toggleSelectAllVisible}
-                />
-              </th>
+              {!isAgent && (
+                <th style={{ width: 36 }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Select all visible prospects"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                  />
+                </th>
+              )}
               <th>Customer</th>
               <th>Phone</th>
               <th>Amount</th>
@@ -1003,14 +1113,16 @@ export default function ProspectBrowseSection({
 
               return (
                 <tr key={lead.id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${lead.name || lead.phone}`}
-                      checked={selectedIds.includes(lead.id)}
-                      onChange={() => toggleSelectRow(lead.id)}
-                    />
-                  </td>
+                  {!isAgent && (
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${lead.name || lead.phone}`}
+                        checked={selectedIds.includes(lead.id)}
+                        onChange={() => toggleSelectRow(lead.id)}
+                      />
+                    </td>
+                  )}
                   <td>
                     <strong>{lead.name || "—"}</strong>
                     {lead.email && (
@@ -1060,8 +1172,10 @@ export default function ProspectBrowseSection({
             })}
             {visibleLeads.length === 0 && (
               <tr>
-                <td colSpan="10" style={{ color: "#64748b" }}>
-                  No prospects match the active filters.
+                <td colSpan={isAgent ? "9" : "10"} style={{ color: "#64748b" }}>
+                  {isAgent
+                    ? "No prospects are currently allocated to you in this campaign."
+                    : "No prospects match the active filters."}
                 </td>
               </tr>
             )}
@@ -1102,7 +1216,7 @@ export default function ProspectBrowseSection({
         </div>
       )}
 
-      {/* Bulk Action Bar Below Table (Assignment, Disposition & Deactivate) */}
+      {/* Bulk Action Bar Below Table: Assign (Campaign Members Only), Disposition & Permanent Delete */}
       {!isAgent && (
         <form
           onSubmit={handleExecuteBulkAction}
@@ -1128,7 +1242,7 @@ export default function ProspectBrowseSection({
             >
               <option value="assign">Assign / Change Handler</option>
               <option value="disposition">Update Disposition</option>
-              <option value="deactivate">Deactivate Selected</option>
+              <option value="delete">Delete Selected (Permanent)</option>
             </select>
 
             {bulkAction === "assign" && (
@@ -1138,7 +1252,7 @@ export default function ProspectBrowseSection({
                 style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
               >
                 <option value="">-- Unassign --</option>
-                {(teamUsers || []).map((u) => (
+                {allocationUsers.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""}
                   </option>
@@ -1160,6 +1274,12 @@ export default function ProspectBrowseSection({
                 ))}
               </select>
             )}
+
+            {bulkAction === "assign" && allocationUsers.length === 0 && (
+              <span style={{ fontSize: 12, color: "#b45309" }}>
+                Add users in the <strong>Members</strong> tab first to allocate leads.
+              </span>
+            )}
           </div>
 
           <button
@@ -1168,15 +1288,19 @@ export default function ProspectBrowseSection({
             style={{
               padding: "7px 14px",
               borderRadius: 7,
-              border: bulkAction === "deactivate" ? "1px solid #b91c1c" : "1px solid #1d4ed8",
-              background: bulkAction === "deactivate" ? "#dc2626" : "#2563eb",
+              border: bulkAction === "delete" ? "1px solid #b91c1c" : "1px solid #1d4ed8",
+              background: bulkAction === "delete" ? "#dc2626" : "#2563eb",
               color: "#ffffff",
               fontWeight: 700,
               fontSize: 12,
               cursor: selectedIds.length === 0 ? "not-allowed" : "pointer",
             }}
           >
-            {bulkSubmitting ? "Applying..." : "Apply"}
+            {bulkSubmitting
+              ? "Working..."
+              : bulkAction === "delete"
+              ? "Delete Permanently"
+              : "Apply"}
           </button>
         </form>
       )}
