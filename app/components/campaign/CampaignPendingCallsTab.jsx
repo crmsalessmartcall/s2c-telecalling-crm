@@ -1,124 +1,67 @@
-@@ -0,0 +1,313 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { safeJsonFetch } from "@/lib/crmHelpers";
+import { getAssignedUserLabel, isLeadPendingDial } from "@/lib/crmHelpers";
 
 export default function CampaignPendingCallsTab({
-  session,
   campaign,
+  teamUsers = [],
   callFields = [],
-  dispositions = [],
-  pendingCallLeads = [],
+  campaignLeads = [],
   isAgent,
-  onReloadAll,
-  onNotify,
-  onDialLead,
+  activeCallLeadId,
+  onStartCall,
+  onOpenProspectBrowse,
 }) {
-  const [callKind, setCallKind] = useState("all"); // "all" | "fresh" | "followup"
-  const [paramKey, setParamKey] = useState("city");
-  const [paramValue, setParamValue] = useState("");
   const [searchText, setSearchText] = useState("");
-  const [sessionQueueIds, setSessionQueueIds] = useState(null);
-  const [sessionIndex, setSessionIndex] = useState(0);
+  const [assigneeFilter, setAssigneeFilter] = useState("all"); // "all" | "unassigned" | userId
 
-  const paramOptions = useMemo(() => {
-    const opts = [
-      { key: "city", label: "City (city)" },
-      { key: "serial_number", label: "Serial Number (serial_number)" },
-      { key: "phone", label: "Customer Number (phone)" },
-      { key: "name", label: "Customer Name (name)" },
-    ];
-    for (const cf of callFields || []) {
-      if (cf.field_key && !opts.some((o) => o.key === cf.field_key)) {
-        opts.push({ key: cf.field_key, label: `${cf.label} (${cf.field_key})` });
-      }
-    }
-    return opts;
-  }, [callFields]);
+  const pendingLeads = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return (campaignLeads || []).filter((lead) => {
+      if (!isLeadPendingDial(lead)) return false;
 
-  const filteredQueue = useMemo(() => {
-    return (pendingCallLeads || []).filter((lead) => {
-      const hasFollowUp = Boolean(lead.follow_up_at);
-      const wasCalled = Boolean(lead.last_called_at) || (lead.status && lead.status !== "new");
-      const isFollowup = hasFollowUp || (lead.status || "") === "follow_up";
-      const isFresh = !hasFollowUp && !wasCalled;
-
-      if (callKind === "fresh" && !isFresh) return false;
-      if (callKind === "followup" && !isFollowup) return false;
-
-      if (paramKey && paramValue.trim()) {
-        const needle = paramValue.trim().toLowerCase();
-        const cf =
-          lead.custom_fields && typeof lead.custom_fields === "object" ? lead.custom_fields : {};
-        const val = cf[paramKey] ?? lead[paramKey] ?? "";
-        if (!String(val).toLowerCase().includes(needle)) return false;
+      const assignedTo = lead.assigned_to || lead.user_id || "";
+      if (assigneeFilter === "unassigned" && assignedTo) return false;
+      if (
+        assigneeFilter !== "all" &&
+        assigneeFilter !== "unassigned" &&
+        assignedTo !== assigneeFilter
+      ) {
+        return false;
       }
 
-      if (searchText.trim()) {
-        const q = searchText.trim().toLowerCase();
-        const match =
-          String(lead.name || "").toLowerCase().includes(q) ||
-          String(lead.phone || "").toLowerCase().includes(q);
-        if (!match) return false;
-      }
+      if (!q) return true;
+      const haystack = [
+        lead.name,
+        lead.phone,
+        lead.email,
+        lead.status,
+        lead.disposition,
+        lead.notes,
+        JSON.stringify(lead.custom_fields || {}),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
 
-      return true;
+      return haystack.includes(q);
     });
-  }, [pendingCallLeads, callKind, paramKey, paramValue, searchText]);
-
-  const activeSequenceLeads = useMemo(() => {
-    if (!Array.isArray(sessionQueueIds) || sessionQueueIds.length === 0) return filteredQueue;
-    const byId = new Map(filteredQueue.map((l) => [l.id, l]));
-    const ordered = sessionQueueIds.map((id) => byId.get(id)).filter(Boolean);
-    return ordered.length > 0 ? ordered : filteredQueue;
-  }, [sessionQueueIds, filteredQueue]);
-
-  function startCallingSequence() {
-    if (filteredQueue.length === 0) {
-      onNotify?.("No pending leads match your current filter.");
-      return;
-    }
-    const ids = filteredQueue.map((l) => l.id);
-    setSessionQueueIds(ids);
-    setSessionIndex(0);
-    onDialLead?.(filteredQueue[0]);
-  }
-
-  function callNextInSequence() {
-    if (activeSequenceLeads.length === 0) return;
-    const nextIdx = (sessionIndex + 1) % activeSequenceLeads.length;
-    setSessionIndex(nextIdx);
-    onDialLead?.(activeSequenceLeads[nextIdx]);
-  }
-
-  async function handleQuickPatch(leadId, patch) {
-    if (!session?.access_token) return;
-    const res = await safeJsonFetch("/api/leads", {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${session.access_token}`,
-      },
-      body: JSON.stringify({ lead_id: leadId, ...patch }),
-    });
-    if (!res.ok) {
-      onNotify?.(res.data?.error || "Failed to update lead.");
-      return;
-    }
-    onNotify?.("Updated lead.");
-    await onReloadAll?.();
-  }
+  }, [campaignLeads, searchText, assigneeFilter]);
 
   return (
-    <div style={{ display: "grid", gap: 14 }}>
-      {/* Queue Header & Start Calling Controls */}
+    <div
+      style={{
+        padding: 16,
+        border: "1px solid #cbd5e1",
+        borderRadius: 10,
+        background: "#ffffff",
+        display: "grid",
+        gap: 12,
+      }}
+    >
       <div
         style={{
-          padding: 14,
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#f8fafc",
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
@@ -127,184 +70,125 @@ export default function CampaignPendingCallsTab({
         }}
       >
         <div>
-          <strong>
-            📞 Pending Calls — {campaign.name} ({filteredQueue.length} of {pendingCallLeads.length})
-          </strong>
-          {sessionQueueIds && activeSequenceLeads.length > 0 && (
-            <div style={{ fontSize: 12, color: "#1e40af", marginTop: 2 }}>
-              Calling Queue Active: Lead #{sessionIndex + 1} of {activeSequenceLeads.length}
-            </div>
-          )}
+          <h4 style={{ margin: 0 }}>
+            Pending Calls — {campaign?.name || "Campaign"} ({pendingLeads.length})
+          </h4>
+          <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+            Prospects waiting to be dialed in this campaign.
+          </div>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            onClick={startCallingSequence}
-            disabled={filteredQueue.length === 0 || !onDialLead}
-            style={{
-              padding: "8px 14px",
-              borderRadius: 8,
-              border: "1px solid #15803d",
-              background: "#16a34a",
-              color: "#ffffff",
-              fontWeight: 700,
-              cursor: "pointer",
-            }}
-          >
-            ▶ Start Calling ({filteredQueue.length})
-          </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            placeholder="Search name, phone, notes..."
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+          />
 
-          {sessionQueueIds && activeSequenceLeads.length > 0 && onDialLead && (
+          {!isAgent && (
+            <select
+              value={assigneeFilter}
+              onChange={(e) => setAssigneeFilter(e.target.value)}
+              style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+            >
+              <option value="all">All Assignees</option>
+              <option value="unassigned">Unassigned Pool</option>
+              {teamUsers.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.full_name || u.email}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {typeof onOpenProspectBrowse === "function" && (
             <button
               type="button"
-              onClick={callNextInSequence}
+              onClick={onOpenProspectBrowse}
               style={{
-                padding: "8px 12px",
-                borderRadius: 8,
-                border: "1px solid #1d4ed8",
-                background: "#2563eb",
-                color: "#ffffff",
-                fontWeight: 700,
+                padding: "6px 11px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                fontWeight: 600,
+                fontSize: 12,
                 cursor: "pointer",
               }}
             >
-              Next Customer →
+              Prospect Browse
             </button>
           )}
         </div>
       </div>
 
-      {/* Filters: Fresh Call / Follow-Up / Parameter (City, Number, Character) */}
-      <div
-        style={{
-          padding: 12,
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#ffffff",
-          display: "flex",
-          gap: 8,
-          flexWrap: "wrap",
-          alignItems: "center",
-        }}
+      <table
+        border="1"
+        cellPadding="8"
+        style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
       >
-        <select value={callKind} onChange={(e) => setCallKind(e.target.value)}>
-          <option value="all">All Pending Calls</option>
-          <option value="fresh">Fresh Call</option>
-          <option value="followup">Follow-Up Call</option>
-        </select>
-
-        <select value={paramKey} onChange={(e) => setParamKey(e.target.value)}>
-          {paramOptions.map((po) => (
-            <option key={po.key} value={po.key}>
-              {po.label}
-            </option>
-          ))}
-        </select>
-
-        <input
-          placeholder="Filter by city / number / character..."
-          value={paramValue}
-          onChange={(e) => setParamValue(e.target.value)}
-          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1", minWidth: 210 }}
-        />
-
-        <input
-          placeholder="Quick search name / phone..."
-          value={searchText}
-          onChange={(e) => setSearchText(e.target.value)}
-          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1", width: 170 }}
-        />
-      </div>
-
-      {/* Pending Calls Table */}
-      <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
         <thead>
-          <tr style={{ background: "#f1f5f9" }}>
+          <tr style={{ background: "#f8fafc", textAlign: "left" }}>
             <th>#</th>
-            <th>Customer</th>
+            <th>Prospect</th>
             <th>Phone</th>
-            <th>Type / Status</th>
-            <th>Parameters</th>
-            <th>Disposition</th>
-            {onDialLead && <th>Call</th>}
+            <th>Assignee</th>
+            <th>Status</th>
+            {(callFields || []).slice(0, 2).map((cf) => (
+              <th key={cf.id || cf.field_key}>{cf.label || cf.field_key}</th>
+            ))}
+            <th>Action</th>
           </tr>
         </thead>
         <tbody>
-          {filteredQueue.map((lead, idx) => {
-            const hasFollowUp = Boolean(lead.follow_up_at);
-            const wasCalled =
-              Boolean(lead.last_called_at) || (lead.status && lead.status !== "new");
-            const isFollowup = hasFollowUp || (lead.status || "") === "follow_up";
-            const callBadge = isFollowup
-              ? "Follow-Up Call"
-              : !wasCalled
-              ? "Fresh Call"
-              : lead.status || "Pending";
-
-            const cf =
-              lead.custom_fields && typeof lead.custom_fields === "object" ? lead.custom_fields : {};
-            const cfEntries = Object.entries(cf).filter(([, v]) => v !== "" && v != null);
-
+          {pendingLeads.map((lead, idx) => {
+            const isCalling = activeCallLeadId === lead.id;
             return (
               <tr key={lead.id}>
                 <td>{idx + 1}</td>
-                <td><strong>{lead.name}</strong></td>
-                <td><strong>{lead.phone}</strong></td>
-                <td><code>{callBadge}</code></td>
                 <td>
-                  {cfEntries.length > 0
-                    ? cfEntries.map(([k, v]) => (
-                        <div key={k} style={{ fontSize: 12 }}>
-                          <code>{k}</code>: <strong>{String(v)}</strong>
-                        </div>
-                      ))
-                    : "-"}
+                  <strong>{lead.name || "Unnamed Prospect"}</strong>
+                  {lead.email ? (
+                    <div style={{ fontSize: 11, color: "#64748b" }}>{lead.email}</div>
+                  ) : null}
                 </td>
-                <td>
-                  <select
-                    value={lead.disposition || ""}
-                    onChange={(e) =>
-                      handleQuickPatch(lead.id, { disposition: e.target.value || null })
-                    }
-                  >
-                    <option value="">-- Select --</option>
-                    {(dispositions || []).map((d) => (
-                      <option key={d.id} value={d.name}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </select>
-                </td>
-                {onDialLead && (
-                  <td>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSessionQueueIds(filteredQueue.map((item) => item.id));
-                        setSessionIndex(idx);
-                        onDialLead(lead);
-                      }}
-                      style={{
-                        padding: "5px 10px",
-                        borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        cursor: "pointer",
-                      }}
-                    >
-                      📞 Call
-                    </button>
+                <td>{lead.phone || "—"}</td>
+                <td>{getAssignedUserLabel(lead, teamUsers)}</td>
+                <td>{lead.disposition || lead.status || "Pending"}</td>
+                {(callFields || []).slice(0, 2).map((cf) => (
+                  <td key={cf.id || cf.field_key}>
+                    {lead.custom_fields?.[cf.field_key] ?? "—"}
                   </td>
-                )}
+                ))}
+                <td>
+                  <button
+                    type="button"
+                    onClick={() => onStartCall?.(lead)}
+                    style={{
+                      padding: "5px 11px",
+                      borderRadius: 6,
+                      border: "1px solid #15803d",
+                      background: isCalling ? "#0f766e" : "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {isCalling ? "Calling..." : "Call"}
+                  </button>
+                </td>
               </tr>
             );
           })}
-          {filteredQueue.length === 0 && (
+          {pendingLeads.length === 0 && (
             <tr>
-              <td colSpan={onDialLead ? 7 : 6}>No pending calls match the selected filters.</td>
+              <td
+                colSpan={5 + Math.min((callFields || []).length, 2)}
+                style={{ color: "#64748b" }}
+              >
+                No pending calls match the current filter.
+              </td>
             </tr>
           )}
         </tbody>
