@@ -14,7 +14,6 @@ import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
-
 const ROLE_ACCESS = {
   super_admin: [
     "Tenants & Licenses",
@@ -159,6 +158,7 @@ export default function HomePage() {
     [profile?.role]
   );
 
+  // Strict campaign membership for agents: only campaigns where agent is in Members or has allocated leads
   const assignedCampaignIdsForAgent = useMemo(() => {
     if (profile?.role !== "agent" || !profile?.id) return null;
     const ids = new Set(
@@ -174,28 +174,30 @@ export default function HomePage() {
     return ids;
   }, [profile, campaignMembers, leads]);
 
-  const activeProjects = useMemo(() => {
-    const base = dedupeById(allProjects || []).filter((p) => !isArchivedStatus(p.status));
-
+  const visibleAllProjects = useMemo(() => {
+    const base = dedupeById(allProjects || []);
     if (profile?.role === "agent" && assignedCampaignIdsForAgent) {
-      if (assignedCampaignIdsForAgent.size === 0 && (campaignMembers || []).length === 0) {
-        return base;
-      }
       return base.filter((p) => assignedCampaignIdsForAgent.has(p.id));
     }
     return base;
-  }, [allProjects, profile, assignedCampaignIdsForAgent, campaignMembers]);
+  }, [allProjects, profile?.role, assignedCampaignIdsForAgent]);
 
+  const activeProjects = useMemo(
+    () => visibleAllProjects.filter((p) => !isArchivedStatus(p.status)),
+    [visibleAllProjects]
+  );
+
+  // For agents: restrict leads to their allowed campaigns (allocated leads + unassigned leads for Pending Calls)
   const scopedLeads = useMemo(() => {
     const uniqueLeads = dedupeById(leads || []);
     if (profile?.role !== "agent" || !profile?.id) return uniqueLeads;
     const allowedIds = assignedCampaignIdsForAgent;
     return uniqueLeads.filter((l) => {
       if (l.assigned_to === profile.id) return true;
-      if (allowedIds && allowedIds.size > 0 && l.project_id) {
-        return allowedIds.has(l.project_id);
+      if (allowedIds && l.project_id && allowedIds.has(l.project_id) && !l.assigned_to) {
+        return true;
       }
-      return true;
+      return false;
     });
   }, [leads, profile, assignedCampaignIdsForAgent]);
 
@@ -435,6 +437,44 @@ export default function HomePage() {
     return () => listener?.subscription?.unsubscribe();
   }, [hydrateSession]);
 
+  // Auto-allocate unassigned leads to the agent whenever they dial one
+  const handleDialLeadWithAutoAssign = useCallback(
+    async (lead) => {
+      if (!lead) return;
+      let targetLead = lead;
+
+      if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
+        targetLead = { ...lead, assigned_to: profile.id };
+        setLeads((prev) =>
+          (prev || []).map((item) =>
+            item.id === lead.id ? { ...item, assigned_to: profile.id } : item
+          )
+        );
+
+        if (session?.access_token) {
+          await safeJsonFetch("/api/leads", {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              lead_ids: [lead.id],
+              assigned_to: profile.id,
+            }),
+          });
+        }
+        setStatusMessage(
+          `Lead "${lead.name || lead.phone}" allocated to you (${profile.full_name || profile.email}).`
+        );
+      }
+
+      setDialLeadRequest(targetLead);
+      setActiveTab("Dialer");
+    },
+    [profile, session?.access_token]
+  );
+
   async function handleLogin(e) {
     e.preventDefault();
     setAuthError("");
@@ -603,7 +643,7 @@ export default function HomePage() {
             await loadRoleData(session, profile, nextTenant);
           }}
           activeProjects={activeProjects}
-          allProjects={allProjects}
+          allProjects={visibleAllProjects}
           selectedProjectId={selectedProjectId}
           onSelectProject={async (nextProj) => {
             selectedProjectIdRef.current = nextProj;
@@ -615,17 +655,16 @@ export default function HomePage() {
               profile.role === "super_admin" ? selectedTenantScopeRef.current : ""
             );
           }}
-          projectsCountAll={projectsCountAll}
+          projectsCountAll={
+            profile.role === "agent" ? visibleAllProjects.length : projectsCountAll
+          }
           callFields={callFields}
           dispositions={dispositions}
           leads={scopedLeads}
           callLogs={scopedCallLogs}
           onReloadAll={() => loadRoleData(session, profile)}
           onNotify={setStatusMessage}
-          onDialLead={(lead) => {
-            setDialLeadRequest(lead);
-            setActiveTab("Dialer");
-          }}
+          onDialLead={handleDialLeadWithAutoAssign}
           downloadLeadCsvSample={downloadLeadCsvSample}
           buildIngestCurlSample={buildIngestCurlSample}
         />
@@ -642,10 +681,7 @@ export default function HomePage() {
           dispositions={dispositions}
           onReload={() => loadRoleData(session, profile)}
           onNotify={setStatusMessage}
-          onDialLead={(lead) => {
-            setDialLeadRequest(lead);
-            setActiveTab("Dialer");
-          }}
+          onDialLead={handleDialLeadWithAutoAssign}
         />
       )}
 
