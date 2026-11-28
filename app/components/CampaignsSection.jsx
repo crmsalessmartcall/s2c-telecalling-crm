@@ -7,6 +7,7 @@ import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
 import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCallsTab";
 import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
+
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
 const PAGE_SIZE = 5;
 
@@ -63,6 +64,7 @@ export default function CampaignsSection({
   const [activeCampaignTab, setActiveCampaignTab] = useState(
     isAgent ? "pending_calls" : "setting"
   );
+  const [prospectsSubView, setProspectsSubView] = useState("browse"); // "browse" | "manage"
 
   const [listTab, setListTab] = useState("active");
   const [searchQuery, setSearchQuery] = useState("");
@@ -1036,25 +1038,80 @@ export default function CampaignsSection({
       )}
 
       {activeCampaignTab === "prospects" && (
-        <CampaignProspectsTab
-          session={session}
-          profile={profile}
-          selectedTenantScope={selectedTenantScope}
-          campaign={activeCampaign}
-          teamUsers={teamUsers}
-          callFields={effectiveCampaignConfig.fields}
-          dispositions={effectiveCampaignConfig.dispositions}
-          forms={effectiveCampaignConfig.forms}
-          campaignLeads={campaignLeads}
-          callLogs={callLogs}
-          isAgent={isAgent}
-          canManageCampaign={canManageCampaign}
-          onReloadAll={onReloadAll}
-          onNotify={onNotify}
-          onDialLead={onDialLead}
-          onPatchLeads={patchLeadsLocal}
-          onDeleteLeads={deleteLeadsLocal}
-        />
+        <div style={{ display: "grid", gap: 12 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() => setProspectsSubView("browse")}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid",
+                borderColor: prospectsSubView === "browse" ? "#047857" : "#cbd5e1",
+                background: prospectsSubView === "browse" ? "#ecfdf5" : "#ffffff",
+                color: prospectsSubView === "browse" ? "#047857" : "#334155",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Prospect Browse (Filter &amp; Bulk)
+            </button>
+            <button
+              type="button"
+              onClick={() => setProspectsSubView("manage")}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid",
+                borderColor: prospectsSubView === "manage" ? "#047857" : "#cbd5e1",
+                background: prospectsSubView === "manage" ? "#ecfdf5" : "#ffffff",
+                color: prospectsSubView === "manage" ? "#047857" : "#334155",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Upload / Lead Actions
+            </button>
+          </div>
+
+          {prospectsSubView === "browse" ? (
+            <ProspectBrowseSection
+              session={session}
+              profile={profile}
+              selectedTenantScope={selectedTenantScope}
+              activeProjects={[activeCampaign, ...activeProjects.filter((p) => p.id !== activeCampaign.id)]}
+              teamUsers={teamUsers}
+              leads={campaignLeads}
+              dispositions={effectiveCampaignConfig.dispositions}
+              callFields={effectiveCampaignConfig.fields}
+              onReload={onReloadAll}
+              onNotify={onNotify}
+              onDialLead={onDialLead}
+            />
+          ) : (
+            <CampaignProspectsTab
+              session={session}
+              profile={profile}
+              selectedTenantScope={selectedTenantScope}
+              campaign={activeCampaign}
+              teamUsers={teamUsers}
+              callFields={effectiveCampaignConfig.fields}
+              dispositions={effectiveCampaignConfig.dispositions}
+              forms={effectiveCampaignConfig.forms}
+              campaignLeads={campaignLeads}
+              callLogs={callLogs}
+              isAgent={isAgent}
+              canManageCampaign={canManageCampaign}
+              onReloadAll={onReloadAll}
+              onNotify={onNotify}
+              onDialLead={onDialLead}
+              onPatchLeads={patchLeadsLocal}
+              onDeleteLeads={deleteLeadsLocal}
+            />
+          )}
+        </div>
       )}
 
       {activeCampaignTab === "pending_calls" && (
