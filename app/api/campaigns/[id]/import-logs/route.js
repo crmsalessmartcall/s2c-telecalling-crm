@@ -38,7 +38,7 @@ export async function GET(req, context) {
   const supabase = getAdminSupabase();
   if (!supabase) {
     return NextResponse.json(
-      { error: "Server Supabase configuration missing (check SUPABASE_SERVICE_ROLE_KEY)" },
+      { error: "Server Supabase configuration missing" },
       { status: 500 }
     );
   }
@@ -67,7 +67,6 @@ export async function GET(req, context) {
     return NextResponse.json({ error: "Missing campaign id" }, { status: 400 });
   }
 
-  // Return all import logs for this campaign across Admin, Tenant Admin, Supervisor, and Manager
   const { data, error } = await supabase
     .from("campaign_import_logs")
     .select("*")
@@ -78,14 +77,17 @@ export async function GET(req, context) {
     return NextResponse.json({ error: error.message }, { status: 400 });
   }
 
-  return NextResponse.json({ logs: data || [] }, { headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json(
+    { logs: data || [] },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 export async function POST(req, context) {
   const supabase = getAdminSupabase();
   if (!supabase) {
     return NextResponse.json(
-      { error: "Server Supabase configuration missing (check SUPABASE_SERVICE_ROLE_KEY)" },
+      { error: "Server Supabase configuration missing" },
       { status: 500 }
     );
   }
@@ -165,7 +167,7 @@ export async function DELETE(req, context) {
   const supabase = getAdminSupabase();
   if (!supabase) {
     return NextResponse.json(
-      { error: "Server Supabase configuration missing (check SUPABASE_SERVICE_ROLE_KEY)" },
+      { error: "Server Supabase configuration missing" },
       { status: 500 }
     );
   }
@@ -175,7 +177,9 @@ export async function DELETE(req, context) {
     return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
 
-  const canDelete = ["super_admin", "admin", "tenant_admin"].includes(caller.profile.role);
+  const canDelete = ["super_admin", "admin", "tenant_admin"].includes(
+    caller.profile.role
+  );
   if (!canDelete) {
     return NextResponse.json(
       { error: "Only Admin or Tenant Admin can delete import history." },
@@ -187,10 +191,14 @@ export async function DELETE(req, context) {
   const campaignId = params?.id;
   const { searchParams } = new URL(req.url);
   const body = await req.json().catch(() => ({}));
-  const logId = searchParams.get("log_id") || searchParams.get("id") || body.log_id || body.id;
+  const logId =
+    searchParams.get("log_id") || searchParams.get("id") || body.log_id || body.id;
 
   if (!campaignId || !logId) {
-    return NextResponse.json({ error: "Missing campaign id or log id" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Missing campaign id or log id" },
+      { status: 400 }
+    );
   }
 
   const { error } = await supabase
