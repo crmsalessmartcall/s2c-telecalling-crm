@@ -5,6 +5,8 @@ import {
   normalizeAndValidatePhone,
 } from "@/lib/ingestHelpers";
 
+export const dynamic = "force-dynamic";
+
 const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 
 const UUID_REGEX =
@@ -38,6 +40,7 @@ const STD_KEYS = new Set([
   "disposition",
   "source",
   "project_id",
+  "campaign_id",
   "tenant_id",
   "custom_fields",
 ]);
@@ -46,12 +49,16 @@ async function authenticateRequest(req, supabase) {
   const authHeader = req.headers.get("authorization") || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   if (!token) {
-    return { error: NextResponse.json({ error: "Missing authorization token." }, { status: 401 }) };
+    return {
+      error: NextResponse.json({ error: "Missing authorization token." }, { status: 401 }),
+    };
   }
 
   const { data: authData, error: authErr } = await supabase.auth.getUser(token);
   if (authErr || !authData?.user) {
-    return { error: NextResponse.json({ error: "Invalid or expired session." }, { status: 401 }) };
+    return {
+      error: NextResponse.json({ error: "Invalid or expired session." }, { status: 401 }),
+    };
   }
 
   const { data: profile, error: profErr } = await supabase
@@ -61,11 +68,15 @@ async function authenticateRequest(req, supabase) {
     .maybeSingle();
 
   if (profErr || !profile) {
-    return { error: NextResponse.json({ error: "User profile not found." }, { status: 403 }) };
+    return {
+      error: NextResponse.json({ error: "User profile not found." }, { status: 403 }),
+    };
   }
 
   if (profile.is_active === false) {
-    return { error: NextResponse.json({ error: "User account is disabled." }, { status: 403 }) };
+    return {
+      error: NextResponse.json({ error: "User account is disabled." }, { status: 403 }),
+    };
   }
 
   return { user: authData.user, profile };
@@ -88,26 +99,33 @@ async function resolveAssigneeProfileId(supabase, tenantId, rawValue) {
     return { profileId: null, error: null };
   }
 
-  let profileQuery = supabase.from("profiles").select("id, user_id");
+  let profileQuery = supabase.from("profiles").select("id, user_id, email");
   if (tenantId) {
     profileQuery = profileQuery.eq("tenant_id", tenantId);
   }
   const { data: profiles = [] } = await profileQuery;
 
   const byUserId = {};
+  const byEmail = {};
   const validIds = new Set();
+
   for (const p of profiles || []) {
-    if (p?.id) validIds.add(p.id);
+    if (p?.id) validIds.add(String(p.id));
     if (p?.user_id) {
       byUserId[String(p.user_id).trim().toLowerCase()] = p.id;
     }
+    if (p?.email) {
+      byEmail[String(p.email).trim().toLowerCase()] = p.id;
+    }
   }
 
-  const codeMatch = byUserId[trimmed.toLowerCase()];
-  if (codeMatch) {
-    return { profileId: codeMatch, error: null };
+  const lower = trimmed.toLowerCase();
+  if (byUserId[lower]) {
+    return { profileId: byUserId[lower], error: null };
   }
-
+  if (byEmail[lower]) {
+    return { profileId: byEmail[lower], error: null };
+  }
   if (UUID_REGEX.test(trimmed) && validIds.has(trimmed)) {
     return { profileId: trimmed, error: null };
   }
@@ -125,7 +143,10 @@ export async function GET(req) {
   try {
     const supabase = getSupabaseServer();
     if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
 
     const auth = await authenticateRequest(req, supabase);
@@ -133,7 +154,8 @@ export async function GET(req) {
     const { profile } = auth;
 
     const { searchParams } = new URL(req.url);
-    const projectId = searchParams.get("project_id") || "";
+    const projectId =
+      searchParams.get("project_id") || searchParams.get("campaign_id") || "";
     const requestedTenantId = searchParams.get("tenant_id") || "";
     const tenantId = resolveTenantScope(profile, requestedTenantId);
 
@@ -156,7 +178,10 @@ export async function GET(req) {
 
     return NextResponse.json({ ok: true, leads: data || [] });
   } catch (err) {
-    return NextResponse.json({ error: err?.message || "Failed to fetch leads." }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to fetch leads." },
+      { status: 500 }
+    );
   }
 }
 
@@ -164,7 +189,10 @@ export async function POST(req) {
   try {
     const supabase = getSupabaseServer();
     if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
 
     const auth = await authenticateRequest(req, supabase);
@@ -173,7 +201,7 @@ export async function POST(req) {
 
     const body = await req.json();
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
-    const projectId = body?.project_id || null;
+    const projectId = body?.project_id || body?.campaign_id || null;
 
     const rawPhone = body?.phone ?? body?.customer_number ?? body?.mobile ?? "";
     const phoneCheck = normalizeAndValidatePhone(rawPhone);
@@ -182,23 +210,32 @@ export async function POST(req) {
     }
 
     const rawAssigneeInput =
-      body?.user_id !== undefined && body?.user_id !== null && String(body.user_id).trim() !== ""
+      body?.user_id !== undefined &&
+      body?.user_id !== null &&
+      String(body.user_id).trim() !== ""
         ? body.user_id
         : body?.assigned_to;
 
-    const assigneeCheck = await resolveAssigneeProfileId(supabase, tenantId, rawAssigneeInput);
+    const assigneeCheck = await resolveAssigneeProfileId(
+      supabase,
+      tenantId,
+      rawAssigneeInput
+    );
     if (assigneeCheck.error) {
       return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
     }
 
     const cleanPhone = phoneCheck.normalized;
     const cleanName =
-      String(body?.name ?? body?.customer_name ?? "").trim() || `Lead ${cleanPhone.slice(-4)}`;
+      String(body?.name ?? body?.customer_name ?? "").trim() ||
+      `Lead ${cleanPhone.slice(-4)}`;
     const cleanEmail = String(body?.email ?? "").trim() || null;
     const cleanNotes = String(body?.notes ?? "").trim() || null;
 
     const providedCustom =
-      body?.custom_fields && typeof body.custom_fields === "object" ? body.custom_fields : {};
+      body?.custom_fields && typeof body.custom_fields === "object"
+        ? body.custom_fields
+        : {};
     const extraCustom = extractCustomFieldsFromRow(body, STD_KEYS);
     const customFields = { ...extraCustom, ...providedCustom };
 
@@ -229,7 +266,10 @@ export async function POST(req) {
 
     return NextResponse.json({ ok: true, lead }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: err?.message || "Failed to create lead." }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to create lead." },
+      { status: 500 }
+    );
   }
 }
 
@@ -237,7 +277,10 @@ export async function PATCH(req) {
   try {
     const supabase = getSupabaseServer();
     if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
 
     const auth = await authenticateRequest(req, supabase);
@@ -247,11 +290,12 @@ export async function PATCH(req) {
     const body = await req.json();
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
 
-    const targetIds = Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
-      ? body.lead_ids.filter(Boolean)
-      : body?.lead_id
-      ? [body.lead_id]
-      : [];
+    const targetIds =
+      Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
+        ? body.lead_ids.filter(Boolean)
+        : body?.lead_id
+        ? [body.lead_id]
+        : [];
 
     if (targetIds.length === 0) {
       return NextResponse.json(
@@ -263,10 +307,16 @@ export async function PATCH(req) {
     const patch = {};
     if ("user_id" in body || "assigned_to" in body) {
       const rawAssigneeInput =
-        body?.user_id !== undefined && body?.user_id !== null && String(body.user_id).trim() !== ""
+        body?.user_id !== undefined &&
+        body?.user_id !== null &&
+        String(body.user_id).trim() !== ""
           ? body.user_id
           : body?.assigned_to;
-      const assigneeCheck = await resolveAssigneeProfileId(supabase, tenantId, rawAssigneeInput);
+      const assigneeCheck = await resolveAssigneeProfileId(
+        supabase,
+        tenantId,
+        rawAssigneeInput
+      );
       if (assigneeCheck.error) {
         return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
       }
@@ -278,14 +328,19 @@ export async function PATCH(req) {
     if ("notes" in body) patch.notes = body.notes;
     if ("name" in body && body.name) patch.name = String(body.name).trim();
     if ("email" in body) patch.email = body.email ? String(body.email).trim() : null;
-    if ("project_id" in body) patch.project_id = body.project_id || null;
+    if ("project_id" in body || "campaign_id" in body) {
+      patch.project_id = body.project_id ?? body.campaign_id ?? null;
+    }
     if ("is_closed" in body) patch.is_closed = Boolean(body.is_closed);
     if (body?.custom_fields && typeof body.custom_fields === "object") {
       patch.custom_fields = body.custom_fields;
     }
 
     if (Object.keys(patch).length === 0) {
-      return NextResponse.json({ error: "No valid update fields provided." }, { status: 400 });
+      return NextResponse.json(
+        { error: "No valid update fields provided." },
+        { status: 400 }
+      );
     }
 
     let query = supabase.from("leads").update(patch).in("id", targetIds);
@@ -305,7 +360,10 @@ export async function PATCH(req) {
       lead: Array.isArray(data) && data.length === 1 ? data[0] : undefined,
     });
   } catch (err) {
-    return NextResponse.json({ error: err?.message || "Failed to update leads." }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to update leads." },
+      { status: 500 }
+    );
   }
 }
 
@@ -313,7 +371,10 @@ export async function DELETE(req) {
   try {
     const supabase = getSupabaseServer();
     if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
 
     const auth = await authenticateRequest(req, supabase);
@@ -328,13 +389,17 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const tenantId = resolveTenantScope(profile, body?.tenant_id || searchParams.get("tenant_id") || "");
+    const tenantId = resolveTenantScope(
+      profile,
+      body?.tenant_id || searchParams.get("tenant_id") || ""
+    );
     const singleId = body?.lead_id || searchParams.get("lead_id") || "";
-    const targetIds = Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
-      ? body.lead_ids.filter(Boolean)
-      : singleId
-      ? [singleId]
-      : [];
+    const targetIds =
+      Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
+        ? body.lead_ids.filter(Boolean)
+        : singleId
+        ? [singleId]
+        : [];
 
     if (targetIds.length === 0) {
       return NextResponse.json(
@@ -355,6 +420,9 @@ export async function DELETE(req) {
 
     return NextResponse.json({ ok: true, deleted_count: targetIds.length });
   } catch (err) {
-    return NextResponse.json({ error: err?.message || "Failed to delete leads." }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to delete leads." },
+      { status: 500 }
+    );
   }
 }
