@@ -74,6 +74,7 @@ const DEFAULT_LANDING_TAB = {
 };
 
 const ADMIN_ROLES = new Set(["super_admin", "admin", "tenant_admin"]);
+const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
 
 function isArchivedStatus(status) {
@@ -159,7 +160,7 @@ export default function HomePage() {
     [profile?.role]
   );
 
-  // Project IDs where the current non-admin user is a mapped member (or has an assigned lead)
+  // Project IDs where the current non-admin user is mapped in campaign_members (or has an assigned lead)
   const memberCampaignIdsForUser = useMemo(() => {
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
     const ids = new Set(
@@ -176,7 +177,7 @@ export default function HomePage() {
     return ids;
   }, [profile, campaignMembers, leads]);
 
-  // Admins see all projects in scope; managers, supervisors, team leaders, and agents see only mapped projects
+  // Top-level admins see all projects in scope; managers, supervisors, team leaders, and agents see only mapped projects
   const visibleAllProjects = useMemo(() => {
     const base = dedupeById(allProjects || []);
     if (!profile?.id) return [];
@@ -194,7 +195,25 @@ export default function HomePage() {
     [visibleAllProjects]
   );
 
-  // Agents see only leads assigned to them or unassigned leads inside their mapped campaigns
+  // Keep selectedProjectId aligned with visible projects after member additions/removals
+  useEffect(() => {
+    if (!profile?.id) return;
+    const pool = activeProjects.length > 0 ? activeProjects : visibleAllProjects;
+    if (pool.length === 0) {
+      if (selectedProjectIdRef.current) {
+        selectedProjectIdRef.current = "";
+        setSelectedProjectId("");
+      }
+      return;
+    }
+    const stillValid = pool.some((p) => String(p.id) === String(selectedProjectIdRef.current));
+    if (!stillValid) {
+      const nextId = pool[0].id;
+      selectedProjectIdRef.current = nextId;
+      setSelectedProjectId(nextId);
+    }
+  }, [profile?.id, activeProjects, visibleAllProjects]);
+
   const scopedLeads = useMemo(() => {
     const uniqueLeads = dedupeById(leads || []);
     if (profile?.role !== "agent" || !profile?.id) return uniqueLeads;
@@ -257,10 +276,22 @@ export default function HomePage() {
       const qs = params.toString() ? `?${params.toString()}` : "";
 
       const [cfgRes, leadsRes, callsRes, repRes] = await Promise.all([
-        safeJsonFetch(`/api/call-config${qs}`, { headers: { Authorization: `Bearer ${token}` } }),
-        safeJsonFetch(`/api/leads${qs}`, { headers: { Authorization: `Bearer ${token}` } }),
-        safeJsonFetch(`/api/calls${qs}`, { headers: { Authorization: `Bearer ${token}` } }),
-        safeJsonFetch(`/api/reports${qs}`, { headers: { Authorization: `Bearer ${token}` } }),
+        safeJsonFetch(`/api/call-config${qs}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        safeJsonFetch(`/api/leads${qs}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        safeJsonFetch(`/api/calls${qs}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        safeJsonFetch(`/api/reports${qs}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
       ]);
 
       if (cfgRes.ok) {
@@ -299,6 +330,7 @@ export default function HomePage() {
       let loadedTenants = [];
       if (["super_admin", "platform_ops"].includes(role)) {
         const tRes = await safeJsonFetch("/api/admin/tenants", {
+          cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         });
         if (tRes.ok) {
@@ -319,6 +351,7 @@ export default function HomePage() {
         currentProfile.tenant_id
       ) {
         const uRes = await safeJsonFetch("/api/tenant/users", {
+          cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         });
         if (uRes.ok) {
@@ -342,7 +375,10 @@ export default function HomePage() {
           role === "super_admin" && effectiveScope
             ? `/api/projects?tenant_id=${encodeURIComponent(effectiveScope)}`
             : "/api/projects";
-        const pRes = await safeJsonFetch(pUrl, { headers: { Authorization: `Bearer ${token}` } });
+        const pRes = await safeJsonFetch(pUrl, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (pRes.ok) {
           const allProj = dedupeById(pRes.data.projects || []);
           setProjectsCountAll(allProj.length);
@@ -366,6 +402,7 @@ export default function HomePage() {
         }
       } else {
         const repRes = await safeJsonFetch("/api/reports", {
+          cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         });
         if (repRes.ok) {
@@ -451,7 +488,6 @@ export default function HomePage() {
     return () => listener?.subscription?.unsubscribe();
   }, [hydrateSession]);
 
-  // Auto-allocate unassigned leads to the agent whenever they dial one
   const handleDialLeadWithAutoAssign = useCallback(
     async (lead) => {
       if (!lead) return;
@@ -575,6 +611,7 @@ export default function HomePage() {
 
   const isCampaignTab = ["Campaigns", "Settings / Rules"].includes(activeTab);
   const isDialerTab = activeTab === "Dialer";
+  const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
 
   return (
     <div
@@ -650,6 +687,7 @@ export default function HomePage() {
           tenants={tenants}
           teamUsers={teamUsers}
           campaignMembers={campaignMembers}
+          canDeleteProject={canDeleteProject}
           selectedTenantScope={selectedTenantScope}
           onChangeTenantScope={async (nextTenant) => {
             selectedTenantScopeRef.current = nextTenant;
