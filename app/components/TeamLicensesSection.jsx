@@ -4,6 +4,74 @@ import { useMemo, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
+function pickFirst(obj, keys = []) {
+  if (!obj || typeof obj !== "object") return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (val !== undefined && val !== null && String(val).trim() !== "") {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function formatSeatsValue(row) {
+  const raw = pickFirst(row, [
+    "seats",
+    "seats_delta",
+    "seatsDelta",
+    "seat_count",
+    "seatCount",
+    "added_seats",
+    "addedSeats",
+    "delta",
+  ]);
+  if (raw === undefined) return "—";
+  const str = String(raw).trim();
+  if (str.startsWith("+") || str.startsWith("-")) return str;
+  const num = Number(str);
+  if (!Number.isNaN(num) && num > 0) return `+${num}`;
+  return str;
+}
+
+function formatDateValue(raw) {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleString();
+}
+
+function resolveLicenseLabel(row) {
+  const explicit = pickFirst(row, [
+    "label",
+    "license_label",
+    "licenseLabel",
+    "badge",
+    "status",
+  ]);
+  if (explicit !== undefined) return String(explicit);
+
+  if (row?.is_active === true || row?.active === true) return "Active Now";
+  if (row?.is_active === false || row?.active === false) return "Expired";
+
+  const endRaw = pickFirst(row, [
+    "end_date",
+    "endDate",
+    "ends_at",
+    "endsAt",
+    "expires_at",
+    "expiresAt",
+  ]);
+  if (endRaw) {
+    const endMs = new Date(endRaw).getTime();
+    if (!Number.isNaN(endMs)) {
+      return endMs >= Date.now() ? "Active Now" : "Expired";
+    }
+  }
+
+  return "—";
+}
+
 export default function TeamLicensesSection({
   session,
   profile,
@@ -322,7 +390,7 @@ export default function TeamLicensesSection({
         </button>
       </div>
 
-      {/* Collapsible Tenant License History (Shown only when clicked) */}
+      {/* Collapsible Tenant License History */}
       {showLicenseHistory && (
         <div
           style={{
@@ -357,15 +425,38 @@ export default function TeamLicensesSection({
                 </tr>
               </thead>
               <tbody>
-                {(licenseHistory || []).map((row, idx) => (
-                  <tr key={row.id || idx}>
-                    <td><strong>{row.seats ?? "—"}</strong></td>
-                    <td>{row.label || row.status || "—"}</td>
-                    <td>{row.start_date ? new Date(row.start_date).toLocaleString() : "—"}</td>
-                    <td>{row.end_date ? new Date(row.end_date).toLocaleString() : "—"}</td>
-                    <td>{row.reason || "—"}</td>
-                  </tr>
-                ))}
+                {(licenseHistory || []).map((row, idx) => {
+                  const seatsDisplay = formatSeatsValue(row);
+                  const labelDisplay = resolveLicenseLabel(row);
+                  const startRaw = pickFirst(row, [
+                    "start_date",
+                    "startDate",
+                    "starts_at",
+                    "startsAt",
+                    "created_at",
+                    "createdAt",
+                  ]);
+                  const endRaw = pickFirst(row, [
+                    "end_date",
+                    "endDate",
+                    "ends_at",
+                    "endsAt",
+                    "expires_at",
+                    "expiresAt",
+                  ]);
+                  const reasonDisplay =
+                    pickFirst(row, ["reason", "note", "notes", "description"]) ?? "—";
+
+                  return (
+                    <tr key={row.id || idx}>
+                      <td><strong>{seatsDisplay}</strong></td>
+                      <td>{labelDisplay}</td>
+                      <td>{formatDateValue(startRaw)}</td>
+                      <td>{formatDateValue(endRaw)}</td>
+                      <td>{String(reasonDisplay)}</td>
+                    </tr>
+                  );
+                })}
                 {(licenseHistory || []).length === 0 && (
                   <tr>
                     <td colSpan="5" style={{ color: "#64748b" }}>
