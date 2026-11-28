@@ -3,6 +3,27 @@ import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 
 export const dynamic = "force-dynamic";
 
+const FULL_ADMIN_ROLES = new Set(["super_admin", "tenant_admin"]);
+const ARCHIVE_ROLES = new Set([
+  "super_admin",
+  "tenant_admin",
+  "admin",
+  "manager",
+  "supervisor",
+  "team_leader",
+]);
+
+async function isMappedCampaignMember(supabase, projectId, userId) {
+  if (!projectId || !userId) return false;
+  const { data } = await supabase
+    .from("campaign_members")
+    .select("id")
+    .eq("project_id", projectId)
+    .eq("user_id", userId)
+    .limit(1);
+  return Array.isArray(data) && data.length > 0;
+}
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -46,7 +67,7 @@ export async function POST(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
     }
-    if (!["super_admin", "tenant_admin"].includes(caller.profile.role)) {
+    if (!FULL_ADMIN_ROLES.has(caller.profile.role)) {
       return NextResponse.json({ error: "Only admin can create campaigns" }, { status: 403 });
     }
 
@@ -94,8 +115,8 @@ export async function PATCH(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
     }
-    if (!["super_admin", "tenant_admin"].includes(caller.profile.role)) {
-      return NextResponse.json({ error: "Only admin can update campaigns" }, { status: 403 });
+    if (!ARCHIVE_ROLES.has(caller.profile.role)) {
+      return NextResponse.json({ error: "Not authorized to update campaigns" }, { status: 403 });
     }
 
     const { searchParams } = new URL(req.url);
@@ -131,6 +152,17 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "Not authorized for this campaign" }, { status: 403 });
     }
 
+    // Non-top-admins (manager, supervisor, team_leader) must be mapped to the campaign
+    if (!FULL_ADMIN_ROLES.has(caller.profile.role) && caller.profile.role !== "admin") {
+      const isMember = await isMappedCampaignMember(supabase, projectId, caller.profile.id);
+      if (!isMember) {
+        return NextResponse.json(
+          { error: "You are not assigned as a member of this campaign" },
+          { status: 403 }
+        );
+      }
+    }
+
     const updates = {};
     if (typeof body.status === "string" && body.status.trim()) {
       updates.status = body.status.trim().toLowerCase();
@@ -148,14 +180,17 @@ export async function PATCH(req) {
       updates.status = "active";
     }
 
-    if (typeof body.name === "string" && body.name.trim()) {
-      updates.name = body.name.trim();
-    }
-    if (body.description !== undefined) {
-      updates.description = body.description === null ? null : String(body.description).trim();
-    }
-    if (typeof body.hide_phone_numbers === "boolean") {
-      updates.hide_phone_numbers = body.hide_phone_numbers;
+    // Only full admins can rename or change masking settings; managers can archive/unarchive
+    if (FULL_ADMIN_ROLES.has(caller.profile.role) || caller.profile.role === "admin") {
+      if (typeof body.name === "string" && body.name.trim()) {
+        updates.name = body.name.trim();
+      }
+      if (body.description !== undefined) {
+        updates.description = body.description === null ? null : String(body.description).trim();
+      }
+      if (typeof body.hide_phone_numbers === "boolean") {
+        updates.hide_phone_numbers = body.hide_phone_numbers;
+      }
     }
 
     if (Object.keys(updates).length === 0) {
@@ -186,8 +221,11 @@ export async function DELETE(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
     }
-    if (!["super_admin", "tenant_admin"].includes(caller.profile.role)) {
-      return NextResponse.json({ error: "Only admin can delete campaigns" }, { status: 403 });
+    if (!FULL_ADMIN_ROLES.has(caller.profile.role)) {
+      return NextResponse.json(
+        { error: "Only Tenant Admin can delete campaigns" },
+        { status: 403 }
+      );
     }
 
     const { searchParams } = new URL(req.url);
