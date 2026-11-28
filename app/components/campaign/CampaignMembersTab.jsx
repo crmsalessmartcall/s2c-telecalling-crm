@@ -23,6 +23,8 @@ export default function CampaignMembersTab({
   const [distributing, setDistributing] = useState(false);
   const [transferTargetByUser, setTransferTargetByUser] = useState({});
 
+  const projectId = campaign?.id || "";
+
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = Array.isArray(teamUsers) ? teamUsers : [];
@@ -37,17 +39,19 @@ export default function CampaignMembersTab({
   }, [teamUsers, search]);
 
   async function handleRemoveOrToggleMember(user, currentlyAssigned) {
-    if (!campaign?.id || !user?.id) return;
+    if (!projectId || !user?.id) return;
 
     if (currentlyAssigned) {
-      const userAssignedLeads = (campaignLeads || []).filter((l) => l.assigned_to === user.id);
+      const userAssignedLeads = (campaignLeads || []).filter(
+        (l) => String(l.assigned_to) === String(user.id)
+      );
       const transferTo = transferTargetByUser[user.id] || "";
 
       if (userAssignedLeads.length > 0 && !transferTo) {
         onNotify?.(
           `Cannot remove ${user.full_name || user.email}: ${
             userAssignedLeads.length
-          } lead(s) are assigned to them. Select another user to transfer leads to first.`
+          } lead(s) are assigned to them. Select another campaign member to transfer leads to first.`
         );
         return;
       }
@@ -75,26 +79,59 @@ export default function CampaignMembersTab({
     const nextAssigned = !currentlyAssigned;
     try {
       if (session?.access_token) {
-        await safeJsonFetch("/api/campaigns/members", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            campaign_id: campaign.id,
+        if (nextAssigned) {
+          const res = await safeJsonFetch("/api/campaigns/members", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              project_id: projectId,
+              campaign_id: projectId,
+              user_id: user.id,
+              tenant_id:
+                profile?.role === "super_admin"
+                  ? selectedTenantScope || undefined
+                  : undefined,
+            }),
+          });
+          if (!res.ok) {
+            onNotify?.(res.data?.error || "Failed to add campaign member.");
+            return;
+          }
+        } else {
+          const params = new URLSearchParams({
+            project_id: projectId,
+            campaign_id: projectId,
             user_id: user.id,
-            action: nextAssigned ? "add" : "remove",
-            tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-          }),
-        });
+          });
+          if (profile?.role === "super_admin" && selectedTenantScope) {
+            params.set("tenant_id", selectedTenantScope);
+          }
+          const res = await safeJsonFetch(
+            `/api/campaigns/members?${params.toString()}`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${session.access_token}` },
+            }
+          );
+          if (!res.ok) {
+            onNotify?.(res.data?.error || "Failed to remove campaign member.");
+            return;
+          }
+        }
       }
 
       onLocalMemberChange?.(user.id, nextAssigned);
       onNotify?.(
         nextAssigned
-          ? `Added ${user.full_name || user.email} (${user.user_id || "—"}) to "${campaign.name}".`
-          : `Removed ${user.full_name || user.email} (${user.user_id || "—"}) from "${campaign.name}".`
+          ? `Added ${user.full_name || user.email} (${
+              user.user_id || "—"
+            }) to "${campaign?.name || "project"}".`
+          : `Removed ${user.full_name || user.email} (${
+              user.user_id || "—"
+            }) from "${campaign?.name || "project"}".`
       );
       await onReloadAll?.();
     } finally {
@@ -105,10 +142,12 @@ export default function CampaignMembersTab({
   async function handleDistributePendingLeads() {
     const memberIds = Array.from(assignedMemberIds);
     if (memberIds.length === 0) {
-      onNotify?.("Select at least one member in this campaign to distribute pending leads.");
+      onNotify?.(
+        "Select at least one member in this project to distribute pending leads."
+      );
       return;
     }
-    if (pendingCallLeads.length === 0) {
+    if (!Array.isArray(pendingCallLeads) || pendingCallLeads.length === 0) {
       onNotify?.("No pending leads available to distribute.");
       return;
     }
@@ -116,31 +155,46 @@ export default function CampaignMembersTab({
     setDistributing(true);
     try {
       const perMemberCounts = new Map(memberIds.map((id) => [id, 0]));
+      const updatesByAssignee = new Map(memberIds.map((id) => [id, []]));
+
       for (let i = 0; i < pendingCallLeads.length; i += 1) {
         const assigneeId = memberIds[i % memberIds.length];
         const lead = pendingCallLeads[i];
-        perMemberCounts.set(assigneeId, (perMemberCounts.get(assigneeId) || 0) + 1);
+        perMemberCounts.set(
+          assigneeId,
+          (perMemberCounts.get(assigneeId) || 0) + 1
+        );
+        updatesByAssignee.get(assigneeId).push(lead.id);
         onPatchLeads?.(lead.id, { assigned_to: assigneeId });
+      }
 
-        if (session?.access_token) {
-          await safeJsonFetch("/api/leads", {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${session.access_token}`,
-            },
-            body: JSON.stringify({
-              lead_id: lead.id,
-              assigned_to: assigneeId,
-            }),
-          });
+      if (session?.access_token) {
+        const patchPromises = [];
+        for (const [assigneeId, leadIds] of updatesByAssignee.entries()) {
+          if (leadIds.length === 0) continue;
+          patchPromises.push(
+            safeJsonFetch("/api/leads", {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${session.access_token}`,
+              },
+              body: JSON.stringify({
+                lead_ids: leadIds,
+                assigned_to: assigneeId,
+              }),
+            })
+          );
         }
+        await Promise.all(patchPromises);
       }
 
       const breakdown = memberIds
         .map((id) => {
-          const u = (teamUsers || []).find((x) => x.id === id);
-          const label = u?.user_id ? `${u.full_name || u.email} (${u.user_id})` : u?.full_name || u?.email || id;
+          const u = (teamUsers || []).find((x) => String(x.id) === String(id));
+          const label = u?.user_id
+            ? `${u.full_name || u.email} (${u.user_id})`
+            : u?.full_name || u?.email || id;
           return `${label}: ${perMemberCounts.get(id) || 0}`;
         })
         .join(", ");
@@ -175,12 +229,13 @@ export default function CampaignMembersTab({
       >
         <div>
           <h4 style={{ margin: 0 }}>
-            Members ({assignedMemberIds.size} of {(teamUsers || []).length} users mapped to{" "}
-            {campaign.name})
+            Members ({assignedMemberIds.size} of {(teamUsers || []).length}{" "}
+            users mapped to {campaign?.name || "project"})
           </h4>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-            Pending leads in campaign: <strong>{pendingCallLeads.length}</strong>. Use each
-            member&apos;s <strong>User ID</strong> in CSV/API <code>user_id</code> assignment.
+            Pending leads in project:{" "}
+            <strong>{pendingCallLeads.length}</strong>. Use each member&apos;s{" "}
+            <strong>User ID</strong> in CSV/API <code>user_id</code> assignment.
           </div>
         </div>
 
@@ -208,7 +263,8 @@ export default function CampaignMembersTab({
                 background: "#059669",
                 color: "#ffffff",
                 fontWeight: 700,
-                cursor: assignedMemberIds.size === 0 ? "not-allowed" : "pointer",
+                cursor:
+                  assignedMemberIds.size === 0 ? "not-allowed" : "pointer",
               }}
             >
               {distributing
@@ -219,7 +275,11 @@ export default function CampaignMembersTab({
         </div>
       </div>
 
-      <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+      <table
+        border="1"
+        cellPadding="8"
+        style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+      >
         <thead>
           <tr style={{ background: "#f8fafc" }}>
             <th>User ID</th>
@@ -234,18 +294,33 @@ export default function CampaignMembersTab({
         <tbody>
           {filteredUsers.map((u) => {
             const isAssigned = assignedMemberIds.has(u.id);
-            const userLeadCount = (campaignLeads || []).filter((l) => l.assigned_to === u.id).length;
-            const otherMembers = (teamUsers || []).filter((other) => other.id !== u.id);
+            const userLeadCount = (campaignLeads || []).filter(
+              (l) => String(l.assigned_to) === String(u.id)
+            ).length;
+            const otherMembers = (teamUsers || []).filter(
+              (other) =>
+                String(other.id) !== String(u.id) &&
+                assignedMemberIds.has(other.id)
+            );
 
             return (
-              <tr key={u.id} style={{ background: isAssigned ? "#f0fdf4" : "#ffffff" }}>
+              <tr
+                key={u.id}
+                style={{ background: isAssigned ? "#f0fdf4" : "#ffffff" }}
+              >
                 <td>
                   <code>{u.user_id || "—"}</code>
                 </td>
-                <td><strong>{u.full_name || u.email}</strong></td>
+                <td>
+                  <strong>{u.full_name || u.email}</strong>
+                </td>
                 <td>{u.email}</td>
-                <td><code>{u.role}</code></td>
-                <td><strong>{userLeadCount}</strong></td>
+                <td>
+                  <code>{u.role}</code>
+                </td>
+                <td>
+                  <strong>{userLeadCount}</strong>
+                </td>
                 <td>
                   {isAssigned && userLeadCount > 0 ? (
                     <select
@@ -258,7 +333,7 @@ export default function CampaignMembersTab({
                       }
                       style={{ padding: "4px 6px", borderRadius: 6 }}
                     >
-                      <option value="">-- Transfer to user --</option>
+                      <option value="">-- Transfer to member --</option>
                       {otherMembers.map((om) => (
                         <option key={om.id} value={om.id}>
                           {om.full_name || om.email} ({om.user_id || "—"})
