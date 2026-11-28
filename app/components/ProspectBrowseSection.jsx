@@ -1,0 +1,1185 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { safeJsonFetch } from "@/lib/crmHelpers";
+
+function getCustomFields(lead) {
+  return lead?.custom_fields && typeof lead.custom_fields === "object"
+    ? lead.custom_fields
+    : {};
+}
+
+function getLeadFieldValue(lead, key) {
+  if (!lead || !key) return "";
+  if (key in lead && lead[key] !== undefined && lead[key] !== null) {
+    return lead[key];
+  }
+  const cf = getCustomFields(lead);
+  if (key in cf && cf[key] !== undefined && cf[key] !== null) {
+    return cf[key];
+  }
+  return "";
+}
+
+function maskPhone(phone) {
+  const raw = String(phone || "");
+  if (!raw) return "—";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function toStartOfDayMs(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(`${dateStr}T00:00:00`);
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+}
+
+function toEndOfDayMs(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(`${dateStr}T23:59:59.999`);
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+}
+
+export default function ProspectBrowseSection({
+  session,
+  profile,
+  selectedTenantScope,
+  activeProjects = [],
+  teamUsers = [],
+  leads = [],
+  dispositions = [],
+  callFields = [],
+  onReload,
+  onNotify,
+  onDialLead,
+  onBulkAssign,
+  onBulkUpdateDisposition,
+  onBulkDeactivate,
+  onDownloadCsv,
+}) {
+  const isAgent = profile?.role === "agent";
+
+  // Collapsible Filter Drawer & Expandable Filter Sub-Groups
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
+  const [openGroups, setOpenGroups] = useState({
+    basic: true,
+    dates: false,
+    callState: false,
+    otherData: false,
+  });
+
+  // Draft filters (edited inside panel) vs Applied filters (active on table)
+  const emptyFilters = useMemo(
+    () => ({
+      search: "",
+      contact: "",
+      source: "",
+      project_id: "",
+      assignee: "all",
+      status: "all",
+      disposition: "all",
+      dueDate: "",
+      createdFrom: "",
+      createdTo: "",
+      lastCalledFrom: "",
+      lastCalledTo: "",
+      onlyFreshCalls: false,
+      onlyFollowUps: false,
+      includeDeactivated: false,
+      otherKey: "",
+      otherValue: "",
+    }),
+    []
+  );
+
+  const [draftFilters, setDraftFilters] = useState(emptyFilters);
+  const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
+
+  // Pagination & Selection
+  const [pageSize, setPageSize] = useState(10);
+  const [showAllRows, setShowAllRows] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState([]);
+
+  // Bottom Bulk Action Bar state
+  const [bulkAction, setBulkAction] = useState("assign"); // "assign" | "disposition" | "deactivate"
+  const [bulkAssigneeId, setBulkAssigneeId] = useState("");
+  const [bulkDisposition, setBulkDisposition] = useState("");
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+
+  const projectById = useMemo(() => {
+    const map = {};
+    for (const p of activeProjects || []) {
+      map[p.id] = p;
+    }
+    return map;
+  }, [activeProjects]);
+
+  const userById = useMemo(() => {
+    const map = {};
+    for (const u of teamUsers || []) {
+      map[u.id] = u;
+    }
+    return map;
+  }, [teamUsers]);
+
+  const otherFieldOptions = useMemo(() => {
+    const base = [
+      { key: "serial_number", label: "Serial Number (serial_number)" },
+      { key: "amount", label: "Amount (amount)" },
+      { key: "remark", label: "Remark (remark)" },
+      { key: "city", label: "City (city)" },
+    ];
+    const seen = new Set(base.map((b) => b.key));
+    for (const cf of callFields || []) {
+      if (cf?.field_key && !seen.has(cf.field_key)) {
+        seen.add(cf.field_key);
+        base.push({ key: cf.field_key, label: `${cf.label || cf.field_key} (${cf.field_key})` });
+      }
+    }
+    return base;
+  }, [callFields]);
+
+  const activeFilterCount = useMemo(() => {
+    let count = 0;
+    if (appliedFilters.search.trim()) count += 1;
+    if (appliedFilters.contact.trim()) count += 1;
+    if (appliedFilters.source.trim()) count += 1;
+    if (appliedFilters.project_id) count += 1;
+    if (appliedFilters.assignee !== "all") count += 1;
+    if (appliedFilters.status !== "all") count += 1;
+    if (appliedFilters.disposition !== "all") count += 1;
+    if (appliedFilters.dueDate) count += 1;
+    if (appliedFilters.createdFrom || appliedFilters.createdTo) count += 1;
+    if (appliedFilters.lastCalledFrom || appliedFilters.lastCalledTo) count += 1;
+    if (appliedFilters.onlyFreshCalls) count += 1;
+    if (appliedFilters.onlyFollowUps) count += 1;
+    if (appliedFilters.includeDeactivated) count += 1;
+    if (appliedFilters.otherKey && appliedFilters.otherValue.trim()) count += 1;
+    return count;
+  }, [appliedFilters]);
+
+  const filteredLeads = useMemo(() => {
+    return (leads || []).filter((lead) => {
+      const st = String(lead.status || "new").toLowerCase();
+      const isDeactivated =
+        Boolean(lead.is_closed) ||
+        Boolean(lead.is_deleted) ||
+        ["closed", "deactivated", "inactive", "archived"].includes(st);
+
+      if (!appliedFilters.includeDeactivated && isDeactivated) return false;
+
+      if (appliedFilters.project_id && lead.project_id !== appliedFilters.project_id) {
+        return false;
+      }
+
+      if (appliedFilters.search.trim()) {
+        const q = appliedFilters.search.trim().toLowerCase();
+        const nameMatch = String(lead.name || "").toLowerCase().includes(q);
+        const phoneMatch = String(lead.phone || "").toLowerCase().includes(q);
+        const emailMatch = String(lead.email || "").toLowerCase().includes(q);
+        const serialMatch = String(getLeadFieldValue(lead, "serial_number"))
+          .toLowerCase()
+          .includes(q);
+        if (!nameMatch && !phoneMatch && !emailMatch && !serialMatch) return false;
+      }
+
+      if (appliedFilters.contact.trim()) {
+        const c = appliedFilters.contact.trim().toLowerCase();
+        const hit =
+          String(lead.phone || "").toLowerCase().includes(c) ||
+          String(lead.email || "").toLowerCase().includes(c);
+        if (!hit) return false;
+      }
+
+      if (appliedFilters.source.trim()) {
+        const s = appliedFilters.source.trim().toLowerCase();
+        if (!String(lead.source || "").toLowerCase().includes(s)) return false;
+      }
+
+      if (appliedFilters.assignee !== "all") {
+        if (appliedFilters.assignee === "__unassigned__" && lead.assigned_to) return false;
+        if (
+          appliedFilters.assignee !== "__unassigned__" &&
+          lead.assigned_to !== appliedFilters.assignee
+        ) {
+          return false;
+        }
+      }
+
+      if (appliedFilters.status !== "all" && (lead.status || "new") !== appliedFilters.status) {
+        return false;
+      }
+
+      if (appliedFilters.disposition !== "all") {
+        if (appliedFilters.disposition === "__none__" && lead.disposition) return false;
+        if (
+          appliedFilters.disposition !== "__none__" &&
+          (lead.disposition || "") !== appliedFilters.disposition
+        ) {
+          return false;
+        }
+      }
+
+      if (appliedFilters.dueDate) {
+        if (!lead.follow_up_at) return false;
+        const fuDate = new Date(lead.follow_up_at).toISOString().slice(0, 10);
+        if (fuDate !== appliedFilters.dueDate) return false;
+      }
+
+      const createdStart = toStartOfDayMs(appliedFilters.createdFrom);
+      const createdEnd = toEndOfDayMs(appliedFilters.createdTo);
+      if (createdStart !== null || createdEnd !== null) {
+        const cMs = lead.created_at ? new Date(lead.created_at).getTime() : NaN;
+        if (Number.isNaN(cMs)) return false;
+        if (createdStart !== null && cMs < createdStart) return false;
+        if (createdEnd !== null && cMs > createdEnd) return false;
+      }
+
+      const calledStart = toStartOfDayMs(appliedFilters.lastCalledFrom);
+      const calledEnd = toEndOfDayMs(appliedFilters.lastCalledTo);
+      if (calledStart !== null || calledEnd !== null) {
+        const lcMs = lead.last_called_at ? new Date(lead.last_called_at).getTime() : NaN;
+        if (Number.isNaN(lcMs)) return false;
+        if (calledStart !== null && lcMs < calledStart) return false;
+        if (calledEnd !== null && lcMs > calledEnd) return false;
+      }
+
+      const hasFollowUp = Boolean(lead.follow_up_at);
+      const wasCalled = Boolean(lead.last_called_at) || st !== "new";
+      if (appliedFilters.onlyFreshCalls && (hasFollowUp || wasCalled)) return false;
+      if (appliedFilters.onlyFollowUps && !hasFollowUp && st !== "follow_up") return false;
+
+      if (appliedFilters.otherKey && appliedFilters.otherValue.trim()) {
+        const needle = appliedFilters.otherValue.trim().toLowerCase();
+        const val = getLeadFieldValue(lead, appliedFilters.otherKey);
+        if (!String(val).toLowerCase().includes(needle)) return false;
+      }
+
+      return true;
+    });
+  }, [leads, appliedFilters]);
+
+  const effectiveLimit = showAllRows ? Math.max(1, filteredLeads.length) : Number(pageSize) || 10;
+  const totalPages = Math.max(1, Math.ceil(filteredLeads.length / effectiveLimit));
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const visibleLeads = useMemo(() => {
+    if (showAllRows) return filteredLeads;
+    const start = (currentPage - 1) * effectiveLimit;
+    return filteredLeads.slice(start, start + effectiveLimit);
+  }, [filteredLeads, showAllRows, currentPage, effectiveLimit]);
+
+  const visibleIdSet = useMemo(() => new Set(visibleLeads.map((l) => l.id)), [visibleLeads]);
+  const allVisibleSelected =
+    visibleLeads.length > 0 && visibleLeads.every((l) => selectedIds.includes(l.id));
+
+  function toggleGroup(groupKey) {
+    setOpenGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  }
+
+  function handleApplyFilters(e) {
+    e?.preventDefault?.();
+    setAppliedFilters({ ...draftFilters });
+    setCurrentPage(1);
+    setSelectedIds([]);
+    onNotify?.("Applied prospect filters.");
+  }
+
+  function handleClearFilters() {
+    setDraftFilters(emptyFilters);
+    setAppliedFilters(emptyFilters);
+    setCurrentPage(1);
+    setSelectedIds([]);
+    onNotify?.("Cleared prospect filters.");
+  }
+
+  function toggleSelectAllVisible() {
+    if (allVisibleSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !visibleIdSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleLeads.map((l) => l.id)])));
+    }
+  }
+
+  function toggleSelectRow(id) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  async function runBulkApi(patchBody) {
+    if (!session?.access_token) {
+      return { ok: false, error: "Missing session token." };
+    }
+    return safeJsonFetch("/api/leads", {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        lead_ids: selectedIds,
+        ...patchBody,
+        ...(profile?.role === "super_admin" && selectedTenantScope
+          ? { tenant_id: selectedTenantScope }
+          : {}),
+      }),
+    });
+  }
+
+  async function handleExecuteBulkAction(e) {
+    e.preventDefault();
+    if (selectedIds.length === 0) {
+      onNotify?.("Select at least one prospect checkbox first.");
+      return;
+    }
+
+    setBulkSubmitting(true);
+    try {
+      if (bulkAction === "assign") {
+        if (onBulkAssign) {
+          await onBulkAssign(selectedIds, bulkAssigneeId || null);
+        } else {
+          const res = await runBulkApi({
+            assigned_to: bulkAssigneeId || null,
+          });
+          if (!res.ok) {
+            onNotify?.(res.data?.error || "Failed to assign selected prospects.");
+            return;
+          }
+        }
+        onNotify?.(`Updated assignment for ${selectedIds.length} prospect(s).`);
+      } else if (bulkAction === "disposition") {
+        if (!bulkDisposition) {
+          onNotify?.("Choose a disposition before applying.");
+          return;
+        }
+        if (onBulkUpdateDisposition) {
+          await onBulkUpdateDisposition(selectedIds, bulkDisposition);
+        } else {
+          const res = await runBulkApi({
+            disposition: bulkDisposition,
+            status: "contacted",
+          });
+          if (!res.ok) {
+            onNotify?.(res.data?.error || "Failed to update disposition.");
+            return;
+          }
+        }
+        onNotify?.(
+          `Updated disposition to "${bulkDisposition}" for ${selectedIds.length} prospect(s).`
+        );
+      } else if (bulkAction === "deactivate") {
+        if (onBulkDeactivate) {
+          await onBulkDeactivate(selectedIds);
+        } else {
+          const res = await runBulkApi({
+            status: "closed",
+            is_closed: true,
+          });
+          if (!res.ok) {
+            onNotify?.(res.data?.error || "Failed to deactivate selected prospects.");
+            return;
+          }
+        }
+        onNotify?.(`Deactivated ${selectedIds.length} prospect(s).`);
+      }
+
+      setSelectedIds([]);
+      await onReload?.();
+    } finally {
+      setBulkSubmitting(false);
+    }
+  }
+
+  return (
+    <section style={{ display: "grid", gap: 14 }}>
+      {/* Top Action Strip */}
+      <div
+        style={{
+          padding: "12px 16px",
+          border: "1px solid #cbd5e1",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 10,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h3 style={{ margin: 0, fontSize: 16 }}>Prospects Browse</h3>
+          <span
+            style={{
+              padding: "3px 10px",
+              borderRadius: 999,
+              fontSize: 12,
+              fontWeight: 700,
+              background: "#f1f5f9",
+              color: "#0f172a",
+            }}
+          >
+            {filteredLeads.length} matching
+          </span>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => setFilterDrawerOpen((prev) => !prev)}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 7,
+              border: filterDrawerOpen ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+              background: filterDrawerOpen ? "#eff6ff" : "#f8fafc",
+              color: filterDrawerOpen ? "#1d4ed8" : "#0f172a",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {filterDrawerOpen ? "Hide Filters" : "Filter"}
+            {activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onReload?.()}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Refresh
+          </button>
+
+          {onDownloadCsv && (
+            <button
+              type="button"
+              onClick={() => onDownloadCsv(filteredLeads)}
+              style={{
+                padding: "7px 12px",
+                borderRadius: 7,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Download Leads + Calling CSV
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible Filter Panel with Expandable Sub-Groups (Hidden by Default) */}
+      {filterDrawerOpen && (
+        <form
+          onSubmit={handleApplyFilters}
+          style={{
+            padding: 16,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#f8fafc",
+            display: "grid",
+            gap: 12,
+          }}
+        >
+          {/* Group 1: Name, Contact, Handler & Source */}
+          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+            <button
+              type="button"
+              onClick={() => toggleGroup("basic")}
+              style={{
+                width: "100%",
+                padding: "10px 14px",
+                background: "transparent",
+                border: "none",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              <span>Prospect, Contact, Handler &amp; Source</span>
+              <span>{openGroups.basic ? "−" : "+"}</span>
+            </button>
+
+            {openGroups.basic && (
+              <div
+                style={{
+                  padding: "0 14px 14px",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Name / Serial / Keyword
+                  <input
+                    placeholder="Customer name or SN..."
+                    value={draftFilters.search}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, search: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Contact (Phone or Email)
+                  <input
+                    placeholder="Phone or email..."
+                    value={draftFilters.contact}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, contact: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Source
+                  <input
+                    placeholder="e.g. online, referral..."
+                    value={draftFilters.source}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, source: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                {!isAgent && (
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                    Handler / Assignee
+                    <select
+                      value={draftFilters.assignee}
+                      onChange={(e) => setDraftFilters((f) => ({ ...f, assignee: e.target.value }))}
+                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    >
+                      <option value="all">All Handlers</option>
+                      <option value="__unassigned__">Unassigned</option>
+                      {(teamUsers || []).map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Campaign
+                  <select
+                    value={draftFilters.project_id}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, project_id: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  >
+                    <option value="">All Campaigns</option>
+                    {(activeProjects || []).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Group 2: Dates (Created Date, Last Called, Due Date) */}
+          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+            <button
+              type="button"
+              onClick={() => toggleGroup("dates")}
+              style={{
+                width: "100%",
+                padding: "10px 14px",
+                background: "transparent",
+                border: "none",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              <span>Created Date, Last Called &amp; Due Date</span>
+              <span>{openGroups.dates ? "−" : "+"}</span>
+            </button>
+
+            {openGroups.dates && (
+              <div
+                style={{
+                  padding: "0 14px 14px",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Created From
+                  <input
+                    type="date"
+                    value={draftFilters.createdFrom}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, createdFrom: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Created To
+                  <input
+                    type="date"
+                    value={draftFilters.createdTo}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, createdTo: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Last Called From
+                  <input
+                    type="date"
+                    value={draftFilters.lastCalledFrom}
+                    onChange={(e) =>
+                      setDraftFilters((f) => ({ ...f, lastCalledFrom: e.target.value }))
+                    }
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Last Called To
+                  <input
+                    type="date"
+                    value={draftFilters.lastCalledTo}
+                    onChange={(e) =>
+                      setDraftFilters((f) => ({ ...f, lastCalledTo: e.target.value }))
+                    }
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Follow-Up Due Date
+                  <input
+                    type="date"
+                    value={draftFilters.dueDate}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, dueDate: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Group 3: Status, Dispositions & Fresh Lead / Call Flags */}
+          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+            <button
+              type="button"
+              onClick={() => toggleGroup("callState")}
+              style={{
+                width: "100%",
+                padding: "10px 14px",
+                background: "transparent",
+                border: "none",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              <span>Status, Dispositions &amp; Fresh Lead Flags</span>
+              <span>{openGroups.callState ? "−" : "+"}</span>
+            </button>
+
+            {openGroups.callState && (
+              <div style={{ padding: "0 14px 14px", display: "grid", gap: 10 }}>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                    Status
+                    <select
+                      value={draftFilters.status}
+                      onChange={(e) => setDraftFilters((f) => ({ ...f, status: e.target.value }))}
+                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="new">new</option>
+                      <option value="contacted">contacted</option>
+                      <option value="follow_up">follow_up</option>
+                      <option value="converted">converted</option>
+                      <option value="closed">closed</option>
+                    </select>
+                  </label>
+
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                    Disposition
+                    <select
+                      value={draftFilters.disposition}
+                      onChange={(e) =>
+                        setDraftFilters((f) => ({ ...f, disposition: e.target.value }))
+                      }
+                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    >
+                      <option value="all">All Dispositions</option>
+                      <option value="__none__">No Disposition</option>
+                      {(dispositions || []).map((d) => (
+                        <option key={d.id} value={d.name}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12, fontWeight: 600 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={draftFilters.onlyFreshCalls}
+                      onChange={(e) =>
+                        setDraftFilters((f) => ({ ...f, onlyFreshCalls: e.target.checked }))
+                      }
+                    />
+                    Only Fresh Leads (Uncalled)
+                  </label>
+
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={draftFilters.onlyFollowUps}
+                      onChange={(e) =>
+                        setDraftFilters((f) => ({ ...f, onlyFollowUps: e.target.checked }))
+                      }
+                    />
+                    Scheduled Follow-Ups Only
+                  </label>
+
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={draftFilters.includeDeactivated}
+                      onChange={(e) =>
+                        setDraftFilters((f) => ({ ...f, includeDeactivated: e.target.checked }))
+                      }
+                    />
+                    Include Deactivated / Closed
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Group 4: Other Data / Custom Fields */}
+          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+            <button
+              type="button"
+              onClick={() => toggleGroup("otherData")}
+              style={{
+                width: "100%",
+                padding: "10px 14px",
+                background: "transparent",
+                border: "none",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              <span>Other Data &amp; Custom Fields</span>
+              <span>{openGroups.otherData ? "−" : "+"}</span>
+            </button>
+
+            {openGroups.otherData && (
+              <div
+                style={{
+                  padding: "0 14px 14px",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Field / Parameter
+                  <select
+                    value={draftFilters.otherKey}
+                    onChange={(e) => setDraftFilters((f) => ({ ...f, otherKey: e.target.value }))}
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  >
+                    <option value="">Select field...</option>
+                    {otherFieldOptions.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Field Value
+                  <input
+                    placeholder="Enter value to match..."
+                    value={draftFilters.otherValue}
+                    onChange={(e) =>
+                      setDraftFilters((f) => ({ ...f, otherValue: e.target.value }))
+                    }
+                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="submit"
+              style={{
+                padding: "7px 14px",
+                borderRadius: 7,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Apply Filter
+            </button>
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              style={{
+                padding: "7px 12px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#0f172a",
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Pagination & Display Mode Bar */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 10,
+          fontSize: 13,
+        }}
+      >
+        <div>
+          Displaying <strong>{visibleLeads.length}</strong> of{" "}
+          <strong>{filteredLeads.length}</strong> prospect(s)
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => {
+              setShowAllRows(false);
+              setCurrentPage(1);
+            }}
+            style={{
+              padding: "6px 11px",
+              borderRadius: 7,
+              border: !showAllRows ? "1px solid #0f172a" : "1px solid #cbd5e1",
+              background: !showAllRows ? "#0f172a" : "#ffffff",
+              color: !showAllRows ? "#ffffff" : "#0f172a",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Browse ({pageSize}/page)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowAllRows(true);
+              setCurrentPage(1);
+            }}
+            style={{
+              padding: "6px 11px",
+              borderRadius: 7,
+              border: showAllRows ? "1px solid #0f172a" : "1px solid #cbd5e1",
+              background: showAllRows ? "#0f172a" : "#ffffff",
+              color: showAllRows ? "#ffffff" : "#0f172a",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Display All ({filteredLeads.length})
+          </button>
+
+          <select
+            aria-label="Rows per page"
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              setShowAllRows(false);
+              setCurrentPage(1);
+            }}
+            style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12 }}
+          >
+            <option value={10}>10 / page</option>
+            <option value={25}>25 / page</option>
+            <option value={50}>50 / page</option>
+            <option value={100}>100 / page</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Prospects Table */}
+      <div style={{ overflowX: "auto", border: "1px solid #cbd5e1", borderRadius: 10, background: "#ffffff" }}>
+        <table
+          border="1"
+          cellPadding="8"
+          style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+        >
+          <thead>
+            <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+              <th style={{ width: 36 }}>
+                <input
+                  type="checkbox"
+                  aria-label="Select all visible prospects"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                />
+              </th>
+              <th>Customer</th>
+              <th>Phone</th>
+              <th>Amount</th>
+              <th>Remark</th>
+              <th>Serial</th>
+              <th>Assigned To</th>
+              <th>Status</th>
+              <th>Disposition</th>
+              <th>Call</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visibleLeads.map((lead) => {
+              const hidePhone = Boolean(projectById[lead.project_id]?.hide_phone_numbers);
+              const assignee = userById[lead.assigned_to];
+              const amountVal = getLeadFieldValue(lead, "amount");
+              const remarkVal = getLeadFieldValue(lead, "remark") || lead.notes;
+              const serialVal = getLeadFieldValue(lead, "serial_number");
+
+              return (
+                <tr key={lead.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${lead.name || lead.phone}`}
+                      checked={selectedIds.includes(lead.id)}
+                      onChange={() => toggleSelectRow(lead.id)}
+                    />
+                  </td>
+                  <td>
+                    <strong>{lead.name || "—"}</strong>
+                    {lead.email && (
+                      <div style={{ fontSize: 11, color: "#64748b" }}>{lead.email}</div>
+                    )}
+                  </td>
+                  <td>
+                    <strong>{hidePhone ? maskPhone(lead.phone) : lead.phone || "—"}</strong>
+                  </td>
+                  <td>{amountVal !== "" ? String(amountVal) : "—"}</td>
+                  <td>{remarkVal ? String(remarkVal) : "—"}</td>
+                  <td>{serialVal ? <code>{String(serialVal)}</code> : "—"}</td>
+                  <td>
+                    {assignee ? (
+                      <span>
+                        {assignee.full_name || assignee.email}
+                        {assignee.user_id ? ` (${assignee.user_id})` : ""}
+                      </span>
+                    ) : (
+                      "Unassigned"
+                    )}
+                  </td>
+                  <td>
+                    <code>{lead.status || "new"}</code>
+                  </td>
+                  <td>{lead.disposition || "—"}</td>
+                  <td>
+                    <button
+                      type="button"
+                      onClick={() => onDialLead?.(lead)}
+                      style={{
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #15803d",
+                        background: "#16a34a",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Call
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {visibleLeads.length === 0 && (
+              <tr>
+                <td colSpan="10" style={{ color: "#64748b" }}>
+                  No prospects match the active filters.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Pagination Controls */}
+      {!showAllRows && totalPages > 1 && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12,
+          }}
+        >
+          <button
+            type="button"
+            disabled={currentPage <= 1}
+            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+          >
+            ← Prev
+          </button>
+          <span>
+            Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>
+          </span>
+          <button
+            type="button"
+            disabled={currentPage >= totalPages}
+            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+            style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+          >
+            Next →
+          </button>
+        </div>
+      )}
+
+      {/* Bulk Action Bar Below Table (Assignment, Disposition & Deactivate) */}
+      {!isAgent && (
+        <form
+          onSubmit={handleExecuteBulkAction}
+          style={{
+            padding: "12px 16px",
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#f8fafc",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
+            <strong>Selected ({selectedIds.length}):</strong>
+
+            <select
+              value={bulkAction}
+              onChange={(e) => setBulkAction(e.target.value)}
+              style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+            >
+              <option value="assign">Assign / Change Handler</option>
+              <option value="disposition">Update Disposition</option>
+              <option value="deactivate">Deactivate Selected</option>
+            </select>
+
+            {bulkAction === "assign" && (
+              <select
+                value={bulkAssigneeId}
+                onChange={(e) => setBulkAssigneeId(e.target.value)}
+                style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+              >
+                <option value="">-- Unassign --</option>
+                {(teamUsers || []).map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {bulkAction === "disposition" && (
+              <select
+                value={bulkDisposition}
+                onChange={(e) => setBulkDisposition(e.target.value)}
+                style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+              >
+                <option value="">-- Select Disposition --</option>
+                {(dispositions || []).map((d) => (
+                  <option key={d.id} value={d.name}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={bulkSubmitting || selectedIds.length === 0}
+            style={{
+              padding: "7px 14px",
+              borderRadius: 7,
+              border: bulkAction === "deactivate" ? "1px solid #b91c1c" : "1px solid #1d4ed8",
+              background: bulkAction === "deactivate" ? "#dc2626" : "#2563eb",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: selectedIds.length === 0 ? "not-allowed" : "pointer",
+            }}
+          >
+            {bulkSubmitting ? "Applying..." : "Apply"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
