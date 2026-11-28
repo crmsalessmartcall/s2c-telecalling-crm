@@ -23,6 +23,10 @@ function escapeCsvCell(val) {
   return str;
 }
 
+function getDigits(val) {
+  return String(val || "").replace(/\D/g, "");
+}
+
 function buildDefaultTwoLeadPayload(teamUsers = []) {
   const { firstUserId, secondUserId } = getTenantSampleUserIds(teamUsers);
   return JSON.stringify(
@@ -56,16 +60,15 @@ function extractComparableRecord(rowObj, uniqueKey) {
       : {};
   const payload = {
     name: String(rowObj.name || "").trim(),
-    phone: String(rowObj.phone || "").trim(),
-    email: String(rowObj.email || "").trim(),
+    phone: getDigits(rowObj.phone) || String(rowObj.phone || "").trim(),
+    email: String(rowObj.email || "").trim().toLowerCase(),
     notes: String(rowObj.notes || "").trim(),
     user_id: String(rowObj.user_id || "").trim(),
     custom_fields: cf,
   };
   const uniqueVal =
     uniqueKey === "phone"
-      ? String(rowObj.phone || "").replace(/\D/g, "") ||
-        String(rowObj.phone || "").trim().toLowerCase()
+      ? getDigits(rowObj.phone)
       : uniqueKey === "email"
       ? String(rowObj.email || "").trim().toLowerCase()
       : uniqueKey === "name"
@@ -95,13 +98,13 @@ export default function CampaignProspectsTab({
 }) {
   const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
 
+  // Only top-level admins can delete previous import log entries; supervisors/managers are view-only
   const canDeleteImportLog = [
     "super_admin",
     "admin",
     "tenant_admin",
   ].includes(profile?.role);
 
-  // Add New form state
   const [leadForm, setLeadForm] = useState({
     name: "",
     phone: "",
@@ -111,7 +114,6 @@ export default function CampaignProspectsTab({
     custom_fields: {},
   });
 
-  // Active staged CSV file & mapping state
   const [activeFileName, setActiveFileName] = useState("");
   const [activeBatchId, setActiveBatchId] = useState(null);
   const [csvHeaders, setCsvHeaders] = useState([]);
@@ -120,12 +122,10 @@ export default function CampaignProspectsTab({
   const [uniqueFieldKey, setUniqueFieldKey] = useState("phone");
   const [importingRows, setImportingRows] = useState(false);
 
-  // Previous Imports log list & inspected/selected batch
   const [importLogs, setImportLogs] = useState([]);
   const [selectedLogId, setSelectedLogId] = useState(null);
   const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
 
-  // API state
   const [apiTestPayload, setApiTestPayload] = useState(() =>
     buildDefaultTwoLeadPayload(teamUsers)
   );
@@ -137,12 +137,12 @@ export default function CampaignProspectsTab({
     }
   }, [teamUsers, campaign?.id, apiPayloadCustomized]);
 
+  // Campaign-scoped key so all authorized staff in the campaign share the full import history
   const storageKey = useMemo(
-    () => `s2c_import_logs_${profile?.tenant_id || "global"}_${campaign?.id || "default"}`,
-    [profile?.tenant_id, campaign?.id]
+    () => `s2c_campaign_import_logs_${campaign?.id || "default"}`,
+    [campaign?.id]
   );
 
-  // Load persisted Previous Imports for this campaign
   useEffect(() => {
     if (typeof window === "undefined") return;
     try {
@@ -247,10 +247,10 @@ export default function CampaignProspectsTab({
       setSelectedLogId(batchId);
       setSelectedErrorRowNums([]);
 
-      // Record in Previous Imports immediately in "Pending Mapping" state so user never loses an un-initiated upload
       const pendingEntry = {
         id: batchId,
         fileName: file.name,
+        uploadedBy: profile?.email || profile?.full_name || "user",
         createdAt: new Date().toISOString(),
         status: "Pending Mapping",
         uniqueKey: uniqueFieldKey,
@@ -364,7 +364,6 @@ export default function CampaignProspectsTab({
         return rowObj;
       });
 
-      // Build lookup map of existing leads by the chosen unique parameter
       const existingByUnique = new Map();
       for (const existing of campaignLeads || []) {
         const exComp = extractComparableRecord(existing, uniqueFieldKey);
@@ -381,8 +380,25 @@ export default function CampaignProspectsTab({
       let errorCount = 0;
 
       for (const r of mappedRows) {
+        const rawPhone = String(r.phone || "").trim();
+        const phoneDigits = getDigits(rawPhone);
         const comp = extractComparableRecord(r, uniqueFieldKey);
-        const hasPhoneOrName = Boolean(String(r.phone || "").trim() || String(r.name || "").trim());
+        const hasName = Boolean(String(r.name || "").trim());
+
+        // Validate 10-digit phone number whenever phone is provided or used as unique key
+        if ((rawPhone || uniqueFieldKey === "phone") && phoneDigits.length !== 10) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: rawPhone,
+            email: r.email || "",
+            status: "Error",
+            errorReason: `Invalid phone "${rawPhone || "empty"}" (${phoneDigits.length} digits; must be 10 digits).`,
+          });
+          continue;
+        }
 
         if (!comp.uniqueVal) {
           errorCount += 1;
@@ -390,7 +406,7 @@ export default function CampaignProspectsTab({
             rowNumber: r._row_number,
             raw: r._raw,
             name: r.name || "",
-            phone: r.phone || "",
+            phone: rawPhone,
             email: r.email || "",
             status: "Error",
             errorReason: `Missing unique value for "${uniqueFieldKey}".`,
@@ -398,16 +414,16 @@ export default function CampaignProspectsTab({
           continue;
         }
 
-        if (!hasPhoneOrName) {
+        if (!hasName && phoneDigits.length !== 10) {
           errorCount += 1;
           rowAuditList.push({
             rowNumber: r._row_number,
             raw: r._raw,
             name: r.name || "",
-            phone: r.phone || "",
+            phone: rawPhone,
             email: r.email || "",
             status: "Error",
-            errorReason: "Customer name or phone is required.",
+            errorReason: "Customer name or valid 10-digit phone is required.",
           });
           continue;
         }
@@ -420,7 +436,7 @@ export default function CampaignProspectsTab({
             rowNumber: r._row_number,
             raw: r._raw,
             name: r.name || "",
-            phone: r.phone || "",
+            phone: rawPhone,
             email: r.email || "",
             status: "Created",
             errorReason: "",
@@ -433,7 +449,7 @@ export default function CampaignProspectsTab({
               rowNumber: r._row_number,
               raw: r._raw,
               name: r.name || matchedLead.name || "",
-              phone: r.phone || matchedLead.phone || "",
+              phone: rawPhone || matchedLead.phone || "",
               email: r.email || matchedLead.email || "",
               status: "No Change",
               errorReason: "",
@@ -445,7 +461,7 @@ export default function CampaignProspectsTab({
               rowNumber: r._row_number,
               raw: r._raw,
               name: r.name || matchedLead.name || "",
-              phone: r.phone || matchedLead.phone || "",
+              phone: rawPhone || matchedLead.phone || "",
               email: r.email || matchedLead.email || "",
               status: "Updated",
               errorReason: "",
@@ -480,6 +496,7 @@ export default function CampaignProspectsTab({
       const completedEntry = {
         id: batchId,
         fileName: activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`,
+        uploadedBy: profile?.email || profile?.full_name || "user",
         createdAt: new Date().toISOString(),
         status: "Imported",
         uniqueKey: uniqueFieldKey,
@@ -503,7 +520,6 @@ export default function CampaignProspectsTab({
         rowAuditList.filter((r) => r.status === "Error").map((r) => r.rowNumber)
       );
 
-      // Clear active mapping stage now that import is completed
       setActiveFileName("");
       setActiveBatchId(null);
       setCsvHeaders([]);
@@ -590,6 +606,10 @@ export default function CampaignProspectsTab({
   async function handleAddSingle(e) {
     e.preventDefault();
     if (!session?.access_token || !campaign?.id) return;
+    if (getDigits(leadForm.phone).length !== 10) {
+      onNotify?.("Phone number must be exactly 10 digits.");
+      return;
+    }
     const res = await safeJsonFetch("/api/leads", {
       method: "POST",
       headers: {
@@ -669,7 +689,6 @@ export default function CampaignProspectsTab({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      {/* Action Selector Bar */}
       <div
         style={{
           padding: 12,
@@ -724,7 +743,6 @@ export default function CampaignProspectsTab({
         </div>
       </div>
 
-      {/* Add New */}
       {prospectMode === "add_new" && (
         <div
           style={{
@@ -750,7 +768,7 @@ export default function CampaignProspectsTab({
               required
             />
             <input
-              placeholder="Phone *"
+              placeholder="10-Digit Phone *"
               value={leadForm.phone}
               onChange={(e) => setLeadForm((f) => ({ ...f, phone: e.target.value }))}
               required
@@ -809,7 +827,6 @@ export default function CampaignProspectsTab({
         </div>
       )}
 
-      {/* Upload CSV + Unique Parameter Validation + Previous Imports */}
       {prospectMode === "upload_csv" && (
         <div style={{ display: "grid", gap: 16 }}>
           <div
@@ -834,7 +851,8 @@ export default function CampaignProspectsTab({
               <div>
                 <h4 style={{ margin: 0 }}>Import Prospects — {campaign.name}</h4>
                 <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-                  Choose a unique parameter to detect Created, Updated, No Change, or Error rows.
+                  Validates 10-digit phone numbers and unique parameter to classify Created, Updated,
+                  No Change, or Error rows.
                 </div>
               </div>
 
@@ -865,7 +883,6 @@ export default function CampaignProspectsTab({
               </button>
             </div>
 
-            {/* Active Column Mapping Stage (shown only when a CSV is staged for mapping) */}
             {csvHeaders.length > 0 && (
               <form
                 onSubmit={handleImportCsv}
@@ -970,7 +987,6 @@ export default function CampaignProspectsTab({
             )}
           </div>
 
-          {/* Selected Import Summary & Row Audit (with Failed Row Selection + CSV Download) */}
           {selectedLog && selectedLog.status === "Imported" && (
             <div
               style={{
@@ -1102,7 +1118,6 @@ export default function CampaignProspectsTab({
             </div>
           )}
 
-          {/* Previous Imports Log Table */}
           <div
             style={{
               padding: 16,
@@ -1115,8 +1130,9 @@ export default function CampaignProspectsTab({
           >
             <h4 style={{ margin: 0 }}>Previous Imports</h4>
             <div style={{ fontSize: 12, color: "#64748b" }}>
-              Displaying <strong>{importLogs.length}</strong> prospect upload(s). Click a file to
-              view its summary or resume pending mapping.
+              Displaying <strong>{importLogs.length}</strong> prospect upload(s) for{" "}
+              <strong>{campaign.name}</strong>. Click a file to inspect its summary or resume
+              pending mapping.
             </div>
 
             <table
@@ -1215,7 +1231,6 @@ export default function CampaignProspectsTab({
         </div>
       )}
 
-      {/* API */}
       {prospectMode === "api" && (
         <div
           style={{
