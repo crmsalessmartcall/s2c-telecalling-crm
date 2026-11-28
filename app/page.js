@@ -195,7 +195,6 @@ export default function HomePage() {
     [visibleAllProjects]
   );
 
-  // Keep selectedProjectId aligned with visible projects after member additions/removals
   useEffect(() => {
     if (!profile?.id) return;
     const pool = activeProjects.length > 0 ? activeProjects : visibleAllProjects;
@@ -206,7 +205,9 @@ export default function HomePage() {
       }
       return;
     }
-    const stillValid = pool.some((p) => String(p.id) === String(selectedProjectIdRef.current));
+    const stillValid = pool.some(
+      (p) => String(p.id) === String(selectedProjectIdRef.current)
+    );
     if (!stillValid) {
       const nextId = pool[0].id;
       selectedProjectIdRef.current = nextId;
@@ -245,26 +246,31 @@ export default function HomePage() {
     [licenseInfo]
   );
 
-  const loadCampaignMembers = useCallback(async (token, currentProfile, tenantScope = "") => {
-    if (!token) return;
-    try {
-      const params = new URLSearchParams();
-      const targetTenant =
-        currentProfile?.role === "super_admin" ? tenantScope : currentProfile?.tenant_id;
-      if (targetTenant) params.set("tenant_id", targetTenant);
-      const qs = params.toString() ? `?${params.toString()}` : "";
+  const loadCampaignMembers = useCallback(
+    async (token, currentProfile, tenantScope = "") => {
+      if (!token) return;
+      try {
+        const params = new URLSearchParams();
+        const targetTenant =
+          currentProfile?.role === "super_admin"
+            ? tenantScope
+            : currentProfile?.tenant_id;
+        if (targetTenant) params.set("tenant_id", targetTenant);
+        const qs = params.toString() ? `?${params.toString()}` : "";
 
-      const res = await safeJsonFetch(`/api/campaigns/members${qs}`, {
-        cache: "no-store",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok && Array.isArray(res.data?.members)) {
-        setCampaignMembers(dedupeById(res.data.members));
+        const res = await safeJsonFetch(`/api/campaigns/members${qs}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok && Array.isArray(res.data?.members)) {
+          setCampaignMembers(dedupeById(res.data.members));
+        }
+      } catch {
+        // Ignore if optional campaign_members endpoint is not present
       }
-    } catch {
-      // Ignore if optional campaign_members endpoint is not present
-    }
-  }, []);
+    },
+    []
+  );
 
   const loadCampaignAndLeadsData = useCallback(
     async (token, currentProfile, projectId = "", tenantScope = "") => {
@@ -313,13 +319,20 @@ export default function HomePage() {
   );
 
   const loadRoleData = useCallback(
-    async (currentSession, currentProfile, overrideTenantScope = null, forceLandingTab = false) => {
+    async (
+      currentSession,
+      currentProfile,
+      overrideTenantScope = null,
+      forceLandingTab = false
+    ) => {
       if (!currentSession?.access_token || !currentProfile?.role) return;
       const token = currentSession.access_token;
       const role = currentProfile.role;
 
       let tenantScope =
-        overrideTenantScope !== null ? overrideTenantScope : selectedTenantScopeRef.current;
+        overrideTenantScope !== null
+          ? overrideTenantScope
+          : selectedTenantScopeRef.current;
 
       const tabs = ROLE_ACCESS[role] || ["Campaigns", "Dialer", "Follow-Ups"];
       const landingTab = DEFAULT_LANDING_TAB[role] || tabs[0];
@@ -347,7 +360,9 @@ export default function HomePage() {
       await loadCampaignMembers(token, currentProfile, tenantScope);
 
       if (
-        ["admin", "manager", "tenant_admin", "supervisor", "team_leader"].includes(role) &&
+        ["admin", "manager", "tenant_admin", "supervisor", "team_leader"].includes(
+          role
+        ) &&
         currentProfile.tenant_id
       ) {
         const uRes = await safeJsonFetch("/api/tenant/users", {
@@ -355,7 +370,8 @@ export default function HomePage() {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (uRes.ok) {
-          const activeSeats = uRes.data.active_seats ?? uRes.data.tenant?.max_licenses ?? 0;
+          const activeSeats =
+            uRes.data.active_seats ?? uRes.data.tenant?.max_licenses ?? 0;
           const used = uRes.data.used_licenses ?? 0;
           setTeamUsers(dedupeById(uRes.data.users || []));
           setTenantLicenseHistory(dedupeById(uRes.data.license_periods || []));
@@ -370,7 +386,8 @@ export default function HomePage() {
 
       if (role !== "platform_ops") {
         const effectiveScope =
-          tenantScope || (role === "super_admin" ? loadedTenants[0]?.id || "" : "");
+          tenantScope ||
+          (role === "super_admin" ? loadedTenants[0]?.id || "" : "");
         const pUrl =
           role === "super_admin" && effectiveScope
             ? `/api/projects?tenant_id=${encodeURIComponent(effectiveScope)}`
@@ -418,6 +435,17 @@ export default function HomePage() {
     [loadCampaignAndLeadsData, loadCampaignMembers]
   );
 
+  // Re-fetch latest campaign member mappings when switching to Campaigns
+  useEffect(() => {
+    if (session?.access_token && profile?.id && activeTab === "Campaigns") {
+      loadCampaignMembers(
+        session.access_token,
+        profile,
+        selectedTenantScopeRef.current
+      );
+    }
+  }, [activeTab, session?.access_token, profile, loadCampaignMembers]);
+
   const hydrateSession = useCallback(
     async (forceLandingTab = false) => {
       setLoading(true);
@@ -453,7 +481,8 @@ export default function HomePage() {
           setSession(null);
           setProfile(null);
           setAuthError(
-            seatCheck.data?.error || "Login blocked: no active seat license available."
+            seatCheck.data?.error ||
+              "Login blocked: no active seat license available."
           );
           return;
         }
@@ -476,15 +505,17 @@ export default function HomePage() {
       hydrateSession(true);
     }
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!nextSession?.user) {
-        hydratedOnceRef.current = false;
-        setSession(null);
-        setProfile(null);
-        setActiveTab("");
-        setLoading(false);
+    const { data: listener } = supabase.auth.onAuthStateChange(
+      (_event, nextSession) => {
+        if (!nextSession?.user) {
+          hydratedOnceRef.current = false;
+          setSession(null);
+          setProfile(null);
+          setActiveTab("");
+          setLoading(false);
+        }
       }
-    });
+    );
     return () => listener?.subscription?.unsubscribe();
   }, [hydrateSession]);
 
@@ -515,7 +546,9 @@ export default function HomePage() {
           });
         }
         setStatusMessage(
-          `Lead "${lead.name || lead.phone}" allocated to you (${profile.full_name || profile.email}).`
+          `Lead "${lead.name || lead.phone}" allocated to you (${
+            profile.full_name || profile.email
+          }).`
         );
       }
 
@@ -548,7 +581,9 @@ export default function HomePage() {
 
   if (loading) {
     return (
-      <div style={{ padding: 24, fontFamily: "system-ui, -apple-system, sans-serif" }}>
+      <div
+        style={{ padding: 24, fontFamily: "system-ui, -apple-system, sans-serif" }}
+      >
         Loading workspace...
       </div>
     );
@@ -575,7 +610,11 @@ export default function HomePage() {
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             required
-            style={{ padding: "8px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+            style={{
+              padding: "8px 10px",
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+            }}
           />
           <input
             type="password"
@@ -583,7 +622,11 @@ export default function HomePage() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
-            style={{ padding: "8px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+            style={{
+              padding: "8px 10px",
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+            }}
           />
           <button
             type="submit"
@@ -601,9 +644,15 @@ export default function HomePage() {
             {submittingLogin ? "Signing In..." : "Sign In"}
           </button>
         </form>
-        {authError && <p style={{ color: "#b91c1c", marginTop: 12, fontSize: 13 }}>{authError}</p>}
+        {authError && (
+          <p style={{ color: "#b91c1c", marginTop: 12, fontSize: 13 }}>
+            {authError}
+          </p>
+        )}
         {statusMessage && (
-          <p style={{ color: "#b91c1c", marginTop: 12, fontSize: 13 }}>{statusMessage}</p>
+          <p style={{ color: "#b91c1c", marginTop: 12, fontSize: 13 }}>
+            {statusMessage}
+          </p>
         )}
       </div>
     );
@@ -704,11 +753,15 @@ export default function HomePage() {
               session.access_token,
               profile,
               nextProj,
-              profile.role === "super_admin" ? selectedTenantScopeRef.current : ""
+              profile.role === "super_admin"
+                ? selectedTenantScopeRef.current
+                : ""
             );
           }}
           projectsCountAll={
-            ADMIN_ROLES.has(profile.role) ? projectsCountAll : visibleAllProjects.length
+            ADMIN_ROLES.has(profile.role)
+              ? projectsCountAll
+              : visibleAllProjects.length
           }
           callFields={callFields}
           dispositions={dispositions}
