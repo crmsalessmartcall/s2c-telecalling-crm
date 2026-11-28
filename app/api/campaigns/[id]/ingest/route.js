@@ -1,165 +1,196 @@
 import { NextResponse } from "next/server";
-import { getServiceSupabase } from "@/lib/supabaseServer";
+import { createClient } from "@supabase/supabase-js";
 
-export const dynamic = "force-dynamic";
+function getAdminSupabase() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+  return createClient(url, serviceKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
 
-export async function POST(req, { params }) {
-  try {
-    const supabase = getServiceSupabase();
-    if (!supabase) {
-      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
-    }
+async function getCallerProfile(req, supabase) {
+  const authHeader = req.headers.get("authorization") || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token) return { error: "Missing bearer token", status: 401 };
 
-    const resolvedParams = await params;
-    const campaignId =
-      resolvedParams?.campaignId || resolvedParams?.id || resolvedParams?.projectId;
+  const { data: userData, error: authErr } = await supabase.auth.getUser(token);
+  if (authErr || !userData?.user) {
+    return { error: "Unauthorized", status: 401 };
+  }
 
-    if (!campaignId) {
-      return NextResponse.json({ error: "Campaign ID is required in URL." }, { status: 400 });
-    }
+  const { data: profile, error: profErr } = await supabase
+    .from("profiles")
+    .select("id, role, tenant_id, full_name, email")
+    .eq("id", userData.user.id)
+    .maybeSingle();
 
-    const { data: project, error: projErr } = await supabase
+  if (profErr || !profile) {
+    return { error: "Profile not found", status: 403 };
+  }
+  return { profile };
+}
+
+export async function GET(req, context) {
+  const supabase = getAdminSupabase();
+  if (!supabase) {
+    return NextResponse.json({ error: "Server Supabase configuration missing" }, { status: 500 });
+  }
+
+  const caller = await getCallerProfile(req, supabase);
+  if (caller.error) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
+  }
+
+  const canView = [
+    "super_admin",
+    "admin",
+    "tenant_admin",
+    "supervisor",
+    "manager",
+    "team_leader",
+  ].includes(caller.profile.role);
+
+  if (!canView) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const params = await context.params;
+  const campaignId = params?.id;
+  if (!campaignId) {
+    return NextResponse.json({ error: "Missing campaign id" }, { status: 400 });
+  }
+
+  const { data, error } = await supabase
+    .from("campaign_import_logs")
+    .select("*")
+    .eq("project_id", campaignId)
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+
+  return NextResponse.json({ logs: data || [] });
+}
+
+export async function POST(req, context) {
+  const supabase = getAdminSupabase();
+  if (!supabase) {
+    return NextResponse.json({ error: "Server Supabase configuration missing" }, { status: 500 });
+  }
+
+  const caller = await getCallerProfile(req, supabase);
+  if (caller.error) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
+  }
+
+  const canUpload = [
+    "super_admin",
+    "admin",
+    "tenant_admin",
+    "supervisor",
+    "manager",
+    "team_leader",
+  ].includes(caller.profile.role);
+
+  if (!canUpload) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const params = await context.params;
+  const campaignId = params?.id;
+  if (!campaignId) {
+    return NextResponse.json({ error: "Missing campaign id" }, { status: 400 });
+  }
+
+  const body = await req.json().catch(() => ({}));
+  const uploaderName = caller.profile.full_name || caller.profile.email || "User";
+  const uploaderRole = caller.profile.role || "staff";
+
+  let tenantId =
+    caller.profile.role === "super_admin"
+      ? body.tenant_id || null
+      : caller.profile.tenant_id || null;
+
+  if (!tenantId) {
+    const { data: proj } = await supabase
       .from("projects")
-      .select("id, tenant_id, status")
+      .select("tenant_id")
       .eq("id", campaignId)
       .maybeSingle();
-
-    if (projErr) {
-      return NextResponse.json({ error: projErr.message }, { status: 400 });
-    }
-    if (!project) {
-      return NextResponse.json({ error: "Campaign not found." }, { status: 404 });
-    }
-
-    const body = await req.json().catch(() => null);
-    if (!body) {
-      return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
-    }
-
-    const rawItems = Array.isArray(body)
-      ? body
-      : Array.isArray(body.leads)
-        ? body.leads
-        : [body];
-
-    if (rawItems.length === 0) {
-      return NextResponse.json({ error: "At least one lead is required." }, { status: 400 });
-    }
-
-    const { data: tenantProfiles } = await supabase
-      .from("profiles")
-      .select("id, user_id")
-      .eq("tenant_id", project.tenant_id);
-
-    const profilePkByUserId = {};
-    for (const p of tenantProfiles || []) {
-      if (p.user_id) {
-        profilePkByUserId[String(p.user_id).trim().toLowerCase()] = p.id;
-      }
-    }
-    const availableUserIds = Object.keys(profilePkByUserId);
-
-    function resolveUserId(obj) {
-      const rawId = obj?.user_id ?? obj?.assigned_to ?? obj?.agent_id;
-      if (rawId === undefined || rawId === null || String(rawId).trim() === "") {
-        return { userId: null, profilePk: null };
-      }
-      const cleanId = String(rawId).trim().toLowerCase();
-      return {
-        userId: cleanId,
-        profilePk: profilePkByUserId[cleanId] || null,
-      };
-    }
-
-    const topLevelAgent = !Array.isArray(body)
-      ? resolveUserId(body)
-      : { userId: null, profilePk: null };
-
-    if (topLevelAgent.userId && !topLevelAgent.profilePk) {
-      return NextResponse.json(
-        {
-          error: `Unknown user_id "${topLevelAgent.userId}" in this tenant. Available user_ids: ${
-            availableUserIds.length ? availableUserIds.join(", ") : "none"
-          }`,
-        },
-        { status: 400 }
-      );
-    }
-
-    const rowsToInsert = [];
-    const errors = [];
-
-    rawItems.forEach((item, idx) => {
-      const name = String(item?.name || "").trim();
-      const phone = String(item?.phone || "").trim();
-
-      if (!name || !phone) {
-        errors.push({ index: idx, error: "Both name and phone are required." });
-        return;
-      }
-
-      const itemAgent = resolveUserId(item);
-      if (itemAgent.userId && !itemAgent.profilePk) {
-        errors.push({
-          index: idx,
-          error: `Unknown user_id "${itemAgent.userId}" in this tenant. Available user_ids: ${
-            availableUserIds.length ? availableUserIds.join(", ") : "none"
-          }`,
-        });
-        return;
-      }
-
-      const assignedProfilePk = itemAgent.profilePk || topLevelAgent.profilePk || null;
-
-      const customFields =
-        item?.custom_fields && typeof item.custom_fields === "object"
-          ? { ...item.custom_fields }
-          : {};
-
-      if (item?.serial_number !== undefined && item?.serial_number !== null) {
-        customFields.serial_number = String(item.serial_number).trim();
-      }
-
-      rowsToInsert.push({
-        tenant_id: project.tenant_id,
-        project_id: project.id,
-        name,
-        phone,
-        email: item?.email ? String(item.email).trim() : null,
-        status: item?.status ? String(item.status).trim() : "new",
-        notes: item?.notes ? String(item.notes).trim() : null,
-        assigned_to: assignedProfilePk,
-        custom_fields: customFields,
-      });
-    });
-
-    if (rowsToInsert.length === 0) {
-      return NextResponse.json(
-        { error: "No valid leads found in payload.", details: errors },
-        { status: 400 }
-      );
-    }
-
-    const { data: inserted, error: insErr } = await supabase
-      .from("leads")
-      .insert(rowsToInsert)
-      .select("*");
-
-    if (insErr) {
-      return NextResponse.json({ error: insErr.message }, { status: 400 });
-    }
-
-    return NextResponse.json(
-      {
-        ok: true,
-        inserted_count: (inserted || []).length,
-        skipped_count: errors.length,
-        errors: errors.length > 0 ? errors : undefined,
-        leads: inserted || [],
-      },
-      { status: 201 }
-    );
-  } catch (err) {
-    return NextResponse.json({ error: err?.message || "Failed to ingest leads." }, { status: 500 });
+    tenantId = proj?.tenant_id || null;
   }
+
+  const record = {
+    tenant_id: tenantId,
+    project_id: campaignId,
+    file_name: body.file_name || "upload.csv",
+    uploaded_by_id: caller.profile.id,
+    uploaded_by_name: uploaderName,
+    uploaded_by_role: uploaderRole,
+    status: body.status || "Imported",
+    unique_key: body.unique_key || "phone",
+    summary: body.summary || {},
+    rows: body.rows || [],
+    headers: body.headers || [],
+    raw_rows: body.raw_rows || [],
+    column_mapping: body.column_mapping || {},
+  };
+
+  const { data, error } = await supabase
+    .from("campaign_import_logs")
+    .insert(record)
+    .select("*")
+    .single();
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+
+  return NextResponse.json({ log: data });
+}
+
+export async function DELETE(req, context) {
+  const supabase = getAdminSupabase();
+  if (!supabase) {
+    return NextResponse.json({ error: "Server Supabase configuration missing" }, { status: 500 });
+  }
+
+  const caller = await getCallerProfile(req, supabase);
+  if (caller.error) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
+  }
+
+  // Only top-level admins can delete previous import log entries
+  const canDelete = ["super_admin", "admin", "tenant_admin"].includes(caller.profile.role);
+  if (!canDelete) {
+    return NextResponse.json(
+      { error: "Only Admin or Tenant Admin can delete import history." },
+      { status: 403 }
+    );
+  }
+
+  const params = await context.params;
+  const campaignId = params?.id;
+  const { searchParams } = new URL(req.url);
+  const body = await req.json().catch(() => ({}));
+  const logId = searchParams.get("log_id") || searchParams.get("id") || body.log_id || body.id;
+
+  if (!campaignId || !logId) {
+    return NextResponse.json({ error: "Missing campaign id or log id" }, { status: 400 });
+  }
+
+  const { error } = await supabase
+    .from("campaign_import_logs")
+    .delete()
+    .eq("id", logId)
+    .eq("project_id", campaignId);
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+
+  return NextResponse.json({ ok: true });
 }
