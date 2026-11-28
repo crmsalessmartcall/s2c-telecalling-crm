@@ -13,7 +13,7 @@ import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
-import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
+
 const ROLE_ACCESS = {
   super_admin: [
     "Tenants & Licenses",
@@ -73,6 +73,7 @@ const DEFAULT_LANDING_TAB = {
   agent: "Campaigns",
 };
 
+const ADMIN_ROLES = new Set(["super_admin", "admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
 
 function isArchivedStatus(status) {
@@ -158,48 +159,60 @@ export default function HomePage() {
     [profile?.role]
   );
 
-  // Strict campaign membership for agents: only campaigns where agent is in Members or has allocated leads
-  const assignedCampaignIdsForAgent = useMemo(() => {
-    if (profile?.role !== "agent" || !profile?.id) return null;
+  // Project IDs where the current non-admin user is a mapped member (or has an assigned lead)
+  const memberCampaignIdsForUser = useMemo(() => {
+    if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
     const ids = new Set(
       (campaignMembers || [])
-        .filter((m) => m.user_id === profile.id)
-        .map((m) => m.campaign_id)
+        .filter((m) => String(m.user_id) === String(profile.id))
+        .map((m) => String(m.project_id || m.campaign_id))
+        .filter(Boolean)
     );
     for (const l of leads || []) {
-      if (l.assigned_to === profile.id && l.project_id) {
-        ids.add(l.project_id);
+      if (String(l.assigned_to) === String(profile.id) && l.project_id) {
+        ids.add(String(l.project_id));
       }
     }
     return ids;
   }, [profile, campaignMembers, leads]);
 
+  // Admins see all projects in scope; managers, supervisors, team leaders, and agents see only mapped projects
   const visibleAllProjects = useMemo(() => {
     const base = dedupeById(allProjects || []);
-    if (profile?.role === "agent" && assignedCampaignIdsForAgent) {
-      return base.filter((p) => assignedCampaignIdsForAgent.has(p.id));
+    if (!profile?.id) return [];
+    if (ADMIN_ROLES.has(profile.role)) {
+      return base;
     }
-    return base;
-  }, [allProjects, profile?.role, assignedCampaignIdsForAgent]);
+    if (!memberCampaignIdsForUser || memberCampaignIdsForUser.size === 0) {
+      return [];
+    }
+    return base.filter((p) => memberCampaignIdsForUser.has(String(p.id)));
+  }, [allProjects, profile, memberCampaignIdsForUser]);
 
   const activeProjects = useMemo(
     () => visibleAllProjects.filter((p) => !isArchivedStatus(p.status)),
     [visibleAllProjects]
   );
 
-  // For agents: restrict leads to their allowed campaigns (allocated leads + unassigned leads for Pending Calls)
+  // Agents see only leads assigned to them or unassigned leads inside their mapped campaigns
   const scopedLeads = useMemo(() => {
     const uniqueLeads = dedupeById(leads || []);
     if (profile?.role !== "agent" || !profile?.id) return uniqueLeads;
-    const allowedIds = assignedCampaignIdsForAgent;
+    const allowedIds = memberCampaignIdsForUser;
     return uniqueLeads.filter((l) => {
-      if (l.assigned_to === profile.id) return true;
-      if (allowedIds && l.project_id && allowedIds.has(l.project_id) && !l.assigned_to) {
+      if (String(l.assigned_to) === String(profile.id)) return true;
+      if (
+        allowedIds &&
+        allowedIds.size > 0 &&
+        l.project_id &&
+        allowedIds.has(String(l.project_id)) &&
+        !l.assigned_to
+      ) {
         return true;
       }
       return false;
     });
-  }, [leads, profile, assignedCampaignIdsForAgent]);
+  }, [leads, profile, memberCampaignIdsForUser]);
 
   const scopedCallLogs = useMemo(() => dedupeById(callLogs || []), [callLogs]);
 
@@ -223,6 +236,7 @@ export default function HomePage() {
       const qs = params.toString() ? `?${params.toString()}` : "";
 
       const res = await safeJsonFetch(`/api/campaigns/members${qs}`, {
+        cache: "no-store",
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok && Array.isArray(res.data?.members)) {
@@ -656,7 +670,7 @@ export default function HomePage() {
             );
           }}
           projectsCountAll={
-            profile.role === "agent" ? visibleAllProjects.length : projectsCountAll
+            ADMIN_ROLES.has(profile.role) ? projectsCountAll : visibleAllProjects.length
           }
           callFields={callFields}
           dispositions={dispositions}
