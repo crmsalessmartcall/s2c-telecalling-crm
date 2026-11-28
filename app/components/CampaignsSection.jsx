@@ -59,7 +59,6 @@ export default function CampaignsSection({
     "team_leader",
   ].includes(profile?.role);
 
-  // Always start on the campaigns list unless user explicitly opens one
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
   const [activeCampaignTab, setActiveCampaignTab] = useState(
     isAgent ? "pending_calls" : "setting"
@@ -95,6 +94,27 @@ export default function CampaignsSection({
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
 
+  // Campaigns visible to the logged-in agent (strictly Member campaigns or campaigns with allocated leads)
+  const agentAllowedCampaignIds = useMemo(() => {
+    if (!isAgent || !profile?.id) return null;
+    const ids = new Set();
+    for (const m of campaignMembers || []) {
+      if (m.user_id === profile.id && m.campaign_id) {
+        ids.add(m.campaign_id);
+      }
+    }
+    for (const [cid, overrides] of Object.entries(localMemberMap)) {
+      if (overrides?.[profile.id] === true) ids.add(cid);
+      if (overrides?.[profile.id] === false) ids.delete(cid);
+    }
+    for (const l of leads || []) {
+      if (l.assigned_to === profile.id && l.project_id) {
+        ids.add(l.project_id);
+      }
+    }
+    return ids;
+  }, [isAgent, profile?.id, campaignMembers, localMemberMap, leads]);
+
   const combinedProjects = useMemo(() => {
     const deletedSet = new Set(localDeletedIds);
     const map = new Map();
@@ -112,7 +132,7 @@ export default function CampaignsSection({
       map.set(clone.id, { ...(map.get(clone.id) || {}), ...clone });
     }
 
-    return Array.from(map.values()).map((p) => {
+    let list = Array.from(map.values()).map((p) => {
       const patch = localCampaignPatches[p.id] || {};
       const status =
         localStatusById[p.id] !== undefined
@@ -122,6 +142,12 @@ export default function CampaignsSection({
           : p.status || "active";
       return { ...p, ...patch, status };
     });
+
+    if (isAgent && agentAllowedCampaignIds) {
+      list = list.filter((p) => agentAllowedCampaignIds.has(p.id));
+    }
+
+    return list;
   }, [
     allProjects,
     activeProjects,
@@ -129,6 +155,8 @@ export default function CampaignsSection({
     localCampaignPatches,
     localStatusById,
     localDeletedIds,
+    isAgent,
+    agentAllowedCampaignIds,
   ]);
 
   const activeList = useMemo(
@@ -209,26 +237,38 @@ export default function CampaignsSection({
       }));
   }, [leads, selectedProjectId, localLeadPatches, localDeletedLeadIds]);
 
+  // Agent sees only their allocated leads in Prospect Browse
+  const agentAllocatedLeads = useMemo(() => {
+    if (!isAgent || !profile?.id) return campaignLeads;
+    return campaignLeads.filter((l) => l.assigned_to === profile.id);
+  }, [campaignLeads, isAgent, profile?.id]);
+
+  // Agent sees leads allocated to them + unassigned leads in Pending Calls so dialing claims unassigned leads
+  const pendingCallLeads = useMemo(() => {
+    const open = campaignLeads.filter((l) => !isLeadClosed(l));
+    if (!isAgent || !profile?.id) return open;
+    return open.filter((l) => !l.assigned_to || l.assigned_to === profile.id);
+  }, [campaignLeads, isAgent, profile?.id]);
+
+  // Strict campaign membership set (only users explicitly added under Members tab)
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
       (campaignMembers || [])
         .filter((m) => m.campaign_id === selectedProjectId)
         .map((m) => m.user_id)
     );
-    for (const l of campaignLeads) {
-      if (l.assigned_to) set.add(l.assigned_to);
-    }
     const overrides = localMemberMap[selectedProjectId] || {};
     for (const [uid, isMember] of Object.entries(overrides)) {
       if (isMember) set.add(uid);
       else set.delete(uid);
     }
     return set;
-  }, [campaignMembers, selectedProjectId, campaignLeads, localMemberMap]);
+  }, [campaignMembers, selectedProjectId, localMemberMap]);
 
-  const pendingCallLeads = useMemo(
-    () => campaignLeads.filter((l) => !isLeadClosed(l)),
-    [campaignLeads]
+  // Only users present in this campaign's Members tab are eligible for lead allocation
+  const campaignMemberUsers = useMemo(
+    () => (teamUsers || []).filter((u) => assignedMemberIds.has(u.id)),
+    [teamUsers, assignedMemberIds]
   );
 
   function openCampaign(projectId) {
@@ -251,6 +291,54 @@ export default function CampaignsSection({
         updated_at: new Date().toISOString(),
       },
     }));
+  }
+
+  function patchLeadsLocal(leadIds, patch) {
+    const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
+    setLocalLeadPatches((prev) => {
+      const next = { ...prev };
+      for (const id of ids) {
+        if (!id) continue;
+        next[id] = { ...(next[id] || {}), ...patch };
+      }
+      return next;
+    });
+  }
+
+  function deleteLeadsLocal(leadIds) {
+    const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
+    setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
+  }
+
+  // Auto-allocate unassigned lead to agent when agent dials it
+  async function handleDialWithAutoAssign(lead) {
+    if (!lead) return;
+    let targetLead = lead;
+
+    if (isAgent && profile?.id && !lead.assigned_to) {
+      targetLead = { ...lead, assigned_to: profile.id };
+      patchLeadsLocal([lead.id], { assigned_to: profile.id });
+
+      if (session?.access_token) {
+        await safeJsonFetch("/api/leads", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            lead_ids: [lead.id],
+            assigned_to: profile.id,
+          }),
+        });
+      }
+      onNotify?.(
+        `Lead "${lead.name || lead.phone}" allocated to you (${profile.full_name || profile.email}).`
+      );
+      onReloadAll?.();
+    }
+
+    onDialLead?.(targetLead);
   }
 
   async function handleCreateCampaign(e) {
@@ -363,7 +451,6 @@ export default function CampaignsSection({
     }
   }
 
-  // Deep copy: copies dispositions (primary & secondary), custom fields, and created forms — excludes leads
   async function handleDeepCopyCampaign(sourceProject) {
     if (!sourceProject) return;
     setBusyProjectId(sourceProject.id);
@@ -490,26 +577,11 @@ export default function CampaignsSection({
     }));
   }
 
-  function patchLeadsLocal(leadIds, patch) {
-    const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
-    setLocalLeadPatches((prev) => {
-      const next = { ...prev };
-      for (const id of ids) {
-        if (!id) continue;
-        next[id] = { ...(next[id] || {}), ...patch };
-      }
-      return next;
-    });
-  }
-
-  function deleteLeadsLocal(leadIds) {
-    const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
-    setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
-  }
-
-  // 1. Campaigns List View (Shown first; user must click to open a specific campaign)
+  // 1. Campaigns List View
   if (!isWorkspaceOpen || !activeCampaign) {
-    const totalCount = projectsCountAll || combinedProjects.length;
+    const totalCount = isAgent
+      ? combinedProjects.length
+      : projectsCountAll || combinedProjects.length;
     return (
       <section style={{ display: "grid", gap: 14 }}>
         <div
@@ -640,23 +712,25 @@ export default function CampaignsSection({
             >
               Active ({activeList.length})
             </button>
-            <button
-              type="button"
-              onClick={() => setListTab("archived")}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 8,
-                border: "1px solid",
-                borderColor: listTab === "archived" ? "#475569" : "#cbd5e1",
-                background: listTab === "archived" ? "#f1f5f9" : "#ffffff",
-                color: listTab === "archived" ? "#0f172a" : "#475569",
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
-            >
-              Archived ({archivedList.length})
-            </button>
+            {!isAgent && (
+              <button
+                type="button"
+                onClick={() => setListTab("archived")}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 8,
+                  border: "1px solid",
+                  borderColor: listTab === "archived" ? "#475569" : "#cbd5e1",
+                  background: listTab === "archived" ? "#f1f5f9" : "#ffffff",
+                  color: listTab === "archived" ? "#0f172a" : "#475569",
+                  fontWeight: 700,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                Archived ({archivedList.length})
+              </button>
+            )}
           </div>
 
           <input
@@ -837,7 +911,9 @@ export default function CampaignsSection({
 
           {paginatedCampaigns.length === 0 && (
             <div style={{ padding: 20, fontSize: 13, color: "#64748b", textAlign: "center" }}>
-              No {listTab} campaigns match your view.
+              {isAgent
+                ? "No campaigns have been allocated to you yet."
+                : `No ${listTab} campaigns match your view.`}
             </div>
           )}
         </div>
@@ -897,16 +973,17 @@ export default function CampaignsSection({
     );
   }
 
-  // 2. Selected Campaign Detail View (4 Tabs: Setting, Members, Prospects, Pending Calls)
+  // 2. Selected Campaign Detail View
+  const prospectTabCount = isAgent ? agentAllocatedLeads.length : campaignLeads.length;
   const tabs = isAgent
     ? [
-        { id: "prospects", label: "Prospects", count: campaignLeads.length },
+        { id: "prospects", label: "Prospects", count: prospectTabCount },
         { id: "pending_calls", label: "Pending Calls", count: pendingCallLeads.length, badge: true },
       ]
     : [
         { id: "setting", label: "Setting" },
         { id: "members", label: "Members", count: assignedMemberIds.size },
-        { id: "prospects", label: "Prospects", count: campaignLeads.length },
+        { id: "prospects", label: "Prospects", count: prospectTabCount },
         { id: "pending_calls", label: "Pending Calls", count: pendingCallLeads.length, badge: true },
       ];
 
@@ -1039,56 +1116,61 @@ export default function CampaignsSection({
 
       {activeCampaignTab === "prospects" && (
         <div style={{ display: "grid", gap: 12 }}>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              onClick={() => setProspectsSubView("browse")}
-              style={{
-                padding: "6px 12px",
-                borderRadius: 7,
-                border: "1px solid",
-                borderColor: prospectsSubView === "browse" ? "#047857" : "#cbd5e1",
-                background: prospectsSubView === "browse" ? "#ecfdf5" : "#ffffff",
-                color: prospectsSubView === "browse" ? "#047857" : "#334155",
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              Prospect Browse (Filter &amp; Bulk)
-            </button>
-            <button
-              type="button"
-              onClick={() => setProspectsSubView("manage")}
-              style={{
-                padding: "6px 12px",
-                borderRadius: 7,
-                border: "1px solid",
-                borderColor: prospectsSubView === "manage" ? "#047857" : "#cbd5e1",
-                background: prospectsSubView === "manage" ? "#ecfdf5" : "#ffffff",
-                color: prospectsSubView === "manage" ? "#047857" : "#334155",
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              Upload / Lead Actions
-            </button>
-          </div>
+          {!isAgent && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                onClick={() => setProspectsSubView("browse")}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid",
+                  borderColor: prospectsSubView === "browse" ? "#047857" : "#cbd5e1",
+                  background: prospectsSubView === "browse" ? "#ecfdf5" : "#ffffff",
+                  color: prospectsSubView === "browse" ? "#047857" : "#334155",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                Prospect Browse (Filter &amp; Bulk)
+              </button>
+              <button
+                type="button"
+                onClick={() => setProspectsSubView("manage")}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid",
+                  borderColor: prospectsSubView === "manage" ? "#047857" : "#cbd5e1",
+                  background: prospectsSubView === "manage" ? "#ecfdf5" : "#ffffff",
+                  color: prospectsSubView === "manage" ? "#047857" : "#334155",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                Upload / Lead Actions
+              </button>
+            </div>
+          )}
 
-          {prospectsSubView === "browse" ? (
+          {isAgent || prospectsSubView === "browse" ? (
             <ProspectBrowseSection
               session={session}
               profile={profile}
               selectedTenantScope={selectedTenantScope}
-              activeProjects={[activeCampaign, ...activeProjects.filter((p) => p.id !== activeCampaign.id)]}
+              activeProjects={[activeCampaign]}
               teamUsers={teamUsers}
-              leads={campaignLeads}
+              eligibleAssignees={campaignMemberUsers}
+              leads={isAgent ? agentAllocatedLeads : campaignLeads}
               dispositions={effectiveCampaignConfig.dispositions}
               callFields={effectiveCampaignConfig.fields}
               onReload={onReloadAll}
               onNotify={onNotify}
-              onDialLead={onDialLead}
+              onDialLead={handleDialWithAutoAssign}
+              onPatchLeads={patchLeadsLocal}
+              onDeleteLeads={deleteLeadsLocal}
             />
           ) : (
             <CampaignProspectsTab
@@ -1096,7 +1178,7 @@ export default function CampaignsSection({
               profile={profile}
               selectedTenantScope={selectedTenantScope}
               campaign={activeCampaign}
-              teamUsers={teamUsers}
+              teamUsers={campaignMemberUsers}
               callFields={effectiveCampaignConfig.fields}
               dispositions={effectiveCampaignConfig.dispositions}
               forms={effectiveCampaignConfig.forms}
@@ -1106,7 +1188,7 @@ export default function CampaignsSection({
               canManageCampaign={canManageCampaign}
               onReloadAll={onReloadAll}
               onNotify={onNotify}
-              onDialLead={onDialLead}
+              onDialLead={handleDialWithAutoAssign}
               onPatchLeads={patchLeadsLocal}
               onDeleteLeads={deleteLeadsLocal}
             />
@@ -1125,7 +1207,7 @@ export default function CampaignsSection({
           isAgent={isAgent}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
-          onDialLead={onDialLead}
+          onDialLead={handleDialWithAutoAssign}
         />
       )}
     </section>
