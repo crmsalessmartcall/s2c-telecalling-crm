@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { parseCsvRows, safeJsonFetch } from "@/lib/crmHelpers";
 import {
   buildLeadCsvSample,
@@ -84,6 +84,29 @@ function extractComparableRecord(rowObj, uniqueKey) {
   };
 }
 
+function normalizeDbLog(row) {
+  return {
+    id: row.id,
+    fileName: row.file_name || row.fileName || "upload.csv",
+    uploadedByName: row.uploaded_by_name || row.uploadedByName || "Unknown",
+    uploadedByRole: row.uploaded_by_role || row.uploadedByRole || "staff",
+    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
+    status: row.status || "Imported",
+    uniqueKey: row.unique_key || row.uniqueKey || "phone",
+    headers: Array.isArray(row.headers) ? row.headers : [],
+    rawRows: Array.isArray(row.raw_rows) ? row.raw_rows : row.rawRows || [],
+    columnMapping:
+      row.column_mapping && typeof row.column_mapping === "object"
+        ? row.column_mapping
+        : row.columnMapping || {},
+    summary:
+      row.summary && typeof row.summary === "object"
+        ? row.summary
+        : { total: 0, created: 0, updated: 0, errors: 0, noChange: 0 },
+    rows: Array.isArray(row.rows) ? row.rows : [],
+  };
+}
+
 export default function CampaignProspectsTab({
   session,
   profile,
@@ -98,7 +121,6 @@ export default function CampaignProspectsTab({
 }) {
   const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
 
-  // Only top-level admins can delete previous import log entries; supervisors/managers are view-only
   const canDeleteImportLog = [
     "super_admin",
     "admin",
@@ -123,6 +145,7 @@ export default function CampaignProspectsTab({
   const [importingRows, setImportingRows] = useState(false);
 
   const [importLogs, setImportLogs] = useState([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
   const [selectedLogId, setSelectedLogId] = useState(null);
   const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
 
@@ -137,39 +160,27 @@ export default function CampaignProspectsTab({
     }
   }, [teamUsers, campaign?.id, apiPayloadCustomized]);
 
-  // Campaign-scoped key so all authorized staff in the campaign share the full import history
-  const storageKey = useMemo(
-    () => `s2c_campaign_import_logs_${campaign?.id || "default"}`,
-    [campaign?.id]
-  );
+  const loadImportLogsFromDb = useCallback(async () => {
+    if (!session?.access_token || !campaign?.id) return;
+    setLoadingLogs(true);
+    try {
+      const res = await safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+        {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        }
+      );
+      if (res.ok && Array.isArray(res.data?.logs)) {
+        setImportLogs(res.data.logs.map(normalizeDbLog));
+      }
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, [session?.access_token, campaign?.id]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setImportLogs(parsed);
-          return;
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-    setImportLogs([]);
-  }, [storageKey]);
-
-  function persistImportLogs(nextLogs) {
-    setImportLogs(nextLogs);
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(storageKey, JSON.stringify(nextLogs));
-      } catch {
-        // ignore quota errors
-      }
-    }
-  }
+    loadImportLogsFromDb();
+  }, [loadImportLogsFromDb]);
 
   const uniqueKeyOptions = useMemo(() => {
     const base = [
@@ -230,6 +241,29 @@ export default function CampaignProspectsTab({
     return nextMap;
   }
 
+  async function saveImportLogToDb(payload) {
+    if (!session?.access_token || !campaign?.id) return null;
+    const res = await safeJsonFetch(
+      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          ...payload,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        }),
+      }
+    );
+    if (res.ok && res.data?.log) {
+      return normalizeDbLog(res.data.log);
+    }
+    return null;
+  }
+
   function handleCsvFileChange(e) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -237,7 +271,7 @@ export default function CampaignProspectsTab({
     reader.onload = () => {
       const parsed = parseCsvRows(String(reader.result || ""));
       const nextMap = buildAutoMapping(parsed.headers);
-      const batchId = `imp_${Date.now()}`;
+      const batchId = `staged_${Date.now()}`;
 
       setActiveFileName(file.name);
       setActiveBatchId(batchId);
@@ -250,7 +284,8 @@ export default function CampaignProspectsTab({
       const pendingEntry = {
         id: batchId,
         fileName: file.name,
-        uploadedBy: profile?.email || profile?.full_name || "user",
+        uploadedByName: profile?.full_name || profile?.email || "User",
+        uploadedByRole: profile?.role || "staff",
         createdAt: new Date().toISOString(),
         status: "Pending Mapping",
         uniqueKey: uniqueFieldKey,
@@ -266,7 +301,10 @@ export default function CampaignProspectsTab({
         },
         rows: [],
       };
-      persistImportLogs([pendingEntry, ...importLogs]);
+      setImportLogs((prev) => [
+        pendingEntry,
+        ...prev.filter((item) => item.status !== "Pending Mapping"),
+      ]);
       onNotify?.(
         `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import.`
       );
@@ -275,13 +313,7 @@ export default function CampaignProspectsTab({
   }
 
   function handleCancelStagedUpload() {
-    if (activeBatchId) {
-      persistImportLogs(
-        importLogs.filter(
-          (item) => !(item.id === activeBatchId && item.status === "Pending Mapping")
-        )
-      );
-    }
+    setImportLogs((prev) => prev.filter((item) => item.id !== activeBatchId));
     setActiveFileName("");
     setActiveBatchId(null);
     setCsvHeaders([]);
@@ -304,21 +336,35 @@ export default function CampaignProspectsTab({
     }
   }
 
-  function handleDeleteImportLog(entryId) {
-    if (!canDeleteImportLog) return;
-    persistImportLogs(importLogs.filter((item) => item.id !== entryId));
+  async function handleDeleteImportLog(entryId) {
+    if (!canDeleteImportLog || !campaign?.id) return;
+    if (String(entryId).startsWith("staged_")) {
+      setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
+      return;
+    }
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs?log_id=${encodeURIComponent(
+          entryId
+        )}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        }
+      );
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete import log.");
+        return;
+      }
+    }
+
+    setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
     if (selectedLogId === entryId) {
       setSelectedLogId(null);
       setSelectedErrorRowNums([]);
     }
-    if (activeBatchId === entryId) {
-      setActiveFileName("");
-      setActiveBatchId(null);
-      setCsvHeaders([]);
-      setCsvRawRows([]);
-      setColumnMapping({});
-    }
-    onNotify?.("Deleted import log entry.");
+    onNotify?.("Deleted import log from database.");
   }
 
   async function handleImportCsv(e) {
@@ -385,7 +431,6 @@ export default function CampaignProspectsTab({
         const comp = extractComparableRecord(r, uniqueFieldKey);
         const hasName = Boolean(String(r.name || "").trim());
 
-        // Validate 10-digit phone number whenever phone is provided or used as unique key
         if ((rawPhone || uniqueFieldKey === "phone") && phoneDigits.length !== 10) {
           errorCount += 1;
           rowAuditList.push({
@@ -492,30 +537,47 @@ export default function CampaignProspectsTab({
         }
       }
 
-      const batchId = activeBatchId || `imp_${Date.now()}`;
-      const completedEntry = {
-        id: batchId,
-        fileName: activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`,
-        uploadedBy: profile?.email || profile?.full_name || "user",
+      const fileName =
+        activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
+      const summaryObj = {
+        total: mappedRows.length,
+        created: createdCount,
+        updated: updatedCount,
+        errors: errorCount,
+        noChange: noChangeCount,
+      };
+
+      const savedDbLog = await saveImportLogToDb({
+        file_name: fileName,
+        status: "Imported",
+        unique_key: uniqueFieldKey,
+        summary: summaryObj,
+        rows: rowAuditList,
+        headers: csvHeaders,
+        raw_rows: csvRawRows,
+        column_mapping: columnMapping,
+      });
+
+      const completedEntry = savedDbLog || {
+        id: `imp_${Date.now()}`,
+        fileName,
+        uploadedByName: profile?.full_name || profile?.email || "User",
+        uploadedByRole: profile?.role || "staff",
         createdAt: new Date().toISOString(),
         status: "Imported",
         uniqueKey: uniqueFieldKey,
         headers: csvHeaders,
         rawRows: csvRawRows,
         columnMapping,
-        summary: {
-          total: mappedRows.length,
-          created: createdCount,
-          updated: updatedCount,
-          errors: errorCount,
-          noChange: noChangeCount,
-        },
+        summary: summaryObj,
         rows: rowAuditList,
       };
 
-      const filteredExisting = importLogs.filter((item) => item.id !== batchId);
-      persistImportLogs([completedEntry, ...filteredExisting]);
-      setSelectedLogId(batchId);
+      setImportLogs((prev) => [
+        completedEntry,
+        ...prev.filter((item) => item.id !== activeBatchId),
+      ]);
+      setSelectedLogId(completedEntry.id);
       setSelectedErrorRowNums(
         rowAuditList.filter((r) => r.status === "Error").map((r) => r.rowNumber)
       );
@@ -527,9 +589,10 @@ export default function CampaignProspectsTab({
       setColumnMapping({});
 
       onNotify?.(
-        `Imported "${completedEntry.fileName}" — Total: ${completedEntry.summary.total}, Created: ${completedEntry.summary.created}, Updated: ${completedEntry.summary.updated}, Errors: ${completedEntry.summary.errors}, No Change: ${completedEntry.summary.noChange}.`
+        `Imported "${completedEntry.fileName}" — Total: ${summaryObj.total}, Created: ${summaryObj.created}, Updated: ${summaryObj.updated}, Errors: ${summaryObj.errors}, No Change: ${summaryObj.noChange}.`
       );
       await onReloadAll?.();
+      await loadImportLogsFromDb();
     } finally {
       setImportingRows(false);
     }
@@ -1010,7 +1073,9 @@ export default function CampaignProspectsTab({
                 <div>
                   <h4 style={{ margin: 0 }}>Import Summary — {selectedLog.fileName}</h4>
                   <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-                    Unique key: <code>{selectedLog.uniqueKey || "phone"}</code>
+                    Uploaded by <strong>{selectedLog.uploadedByName}</strong> (
+                    <code>{selectedLog.uploadedByRole}</code>) · Unique key:{" "}
+                    <code>{selectedLog.uniqueKey || "phone"}</code>
                   </div>
                 </div>
 
@@ -1128,11 +1193,20 @@ export default function CampaignProspectsTab({
               gap: 10,
             }}
           >
-            <h4 style={{ margin: 0 }}>Previous Imports</h4>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h4 style={{ margin: 0 }}>Previous Imports</h4>
+              <button
+                type="button"
+                disabled={loadingLogs}
+                onClick={loadImportLogsFromDb}
+                style={{ padding: "5px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
+              >
+                {loadingLogs ? "Loading..." : "Refresh History"}
+              </button>
+            </div>
             <div style={{ fontSize: 12, color: "#64748b" }}>
               Displaying <strong>{importLogs.length}</strong> prospect upload(s) for{" "}
-              <strong>{campaign.name}</strong>. Click a file to inspect its summary or resume
-              pending mapping.
+              <strong>{campaign.name}</strong> across all campaign staff.
             </div>
 
             <table
@@ -1143,6 +1217,7 @@ export default function CampaignProspectsTab({
               <thead>
                 <tr style={{ background: "#f8fafc", textAlign: "left" }}>
                   <th>File</th>
+                  <th>Uploaded By</th>
                   <th>Created</th>
                   <th>Summary</th>
                   <th>Status</th>
@@ -1170,6 +1245,12 @@ export default function CampaignProspectsTab({
                         >
                           {entry.fileName}
                         </button>
+                      </td>
+                      <td>
+                        <strong>{entry.uploadedByName}</strong>{" "}
+                        <span style={{ fontSize: 11, color: "#64748b" }}>
+                          ({entry.uploadedByRole})
+                        </span>
                       </td>
                       <td>{new Date(entry.createdAt).toLocaleString()}</td>
                       <td>
@@ -1220,8 +1301,8 @@ export default function CampaignProspectsTab({
                 })}
                 {importLogs.length === 0 && (
                   <tr>
-                    <td colSpan={canDeleteImportLog ? "5" : "4"} style={{ color: "#64748b" }}>
-                      No previous CSV uploads recorded for this campaign yet.
+                    <td colSpan={canDeleteImportLog ? "6" : "5"} style={{ color: "#64748b" }}>
+                      No previous CSV uploads recorded in the database for this campaign yet.
                     </td>
                   </tr>
                 )}
