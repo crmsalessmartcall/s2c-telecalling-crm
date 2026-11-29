@@ -41,6 +41,23 @@ function toEndOfDayMs(dateStr) {
   return Number.isNaN(d.getTime()) ? null : d.getTime();
 }
 
+function getStatusBadgeStyle(status) {
+  const normalized = String(status || "new").toLowerCase();
+  if (normalized === "converted") {
+    return { background: "#dcfce7", color: "#166534", border: "1px solid #bbf7d0" };
+  }
+  if (normalized === "follow_up") {
+    return { background: "#fef3c7", color: "#92400e", border: "1px solid #fde68a" };
+  }
+  if (normalized === "contacted") {
+    return { background: "#dbeafe", color: "#1e40af", border: "1px solid #bfdbfe" };
+  }
+  if (normalized === "closed") {
+    return { background: "#f1f5f9", color: "#475569", border: "1px solid #cbd5e1" };
+  }
+  return { background: "#ecfdf5", color: "#047857", border: "1px solid #a7f3d0" };
+}
+
 function downloadFilteredCsv(rows, userById, projectById) {
   const headers = [
     "Name",
@@ -98,6 +115,33 @@ function downloadFilteredCsv(rows, userById, projectById) {
   URL.revokeObjectURL(url);
 }
 
+const filterInputStyle = {
+  width: "100%",
+  marginTop: 5,
+  padding: "7px 10px",
+  borderRadius: 7,
+  border: "1px solid #cbd5e1",
+  background: "#ffffff",
+  color: "#0f172a",
+  fontSize: 12.5,
+  boxSizing: "border-box",
+};
+
+const filterGroupHeaderStyle = {
+  width: "100%",
+  padding: "10px 14px",
+  background: "#f8fafc",
+  border: "none",
+  borderBottom: "1px solid #f1f5f9",
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "center",
+  fontWeight: 700,
+  fontSize: 12.5,
+  color: "#0f172a",
+  cursor: "pointer",
+};
+
 export default function ProspectBrowseSection({
   session,
   profile,
@@ -120,16 +164,14 @@ export default function ProspectBrowseSection({
 }) {
   const isAgent = profile?.role === "agent";
 
-  // Collapsible Filter Drawer & Expandable Filter Sub-Groups
   const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
   const [openGroups, setOpenGroups] = useState({
     basic: true,
-    dates: false,
-    callState: false,
-    otherData: false,
+    dates: true,
+    callState: true,
+    otherData: true,
   });
 
-  // Draft filters (edited inside panel) vs Applied filters (active on table)
   const emptyFilters = useMemo(
     () => ({
       search: "",
@@ -155,13 +197,11 @@ export default function ProspectBrowseSection({
   const [draftFilters, setDraftFilters] = useState(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
 
-  // Pagination & Selection
   const [pageSize, setPageSize] = useState(10);
   const [showAllRows, setShowAllRows] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState([]);
 
-  // Bottom Bulk Action Bar state
   const [bulkAction, setBulkAction] = useState("assign"); // "assign" | "disposition" | "delete"
   const [bulkAssigneeId, setBulkAssigneeId] = useState("");
   const [bulkDisposition, setBulkDisposition] = useState("");
@@ -183,7 +223,6 @@ export default function ProspectBrowseSection({
     return map;
   }, [teamUsers]);
 
-  // Only campaign members are eligible for allocation when eligibleAssignees is provided
   const allocationUsers = useMemo(() => {
     if (Array.isArray(eligibleAssignees)) {
       return eligibleAssignees;
@@ -228,7 +267,6 @@ export default function ProspectBrowseSection({
 
   const filteredLeads = useMemo(() => {
     return (leads || []).filter((lead) => {
-      // Agents only see leads explicitly allocated to them in Prospect Browse
       if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
         return false;
       }
@@ -327,7 +365,9 @@ export default function ProspectBrowseSection({
     });
   }, [leads, appliedFilters, isAgent, profile?.id]);
 
-  const effectiveLimit = showAllRows ? Math.max(1, filteredLeads.length) : Number(pageSize) || 10;
+  const effectiveLimit = showAllRows
+    ? Math.max(1, filteredLeads.length)
+    : Number(pageSize) || 10;
   const totalPages = Math.max(1, Math.ceil(filteredLeads.length / effectiveLimit));
 
   useEffect(() => {
@@ -345,6 +385,9 @@ export default function ProspectBrowseSection({
   const visibleIdSet = useMemo(() => new Set(visibleLeads.map((l) => l.id)), [visibleLeads]);
   const allVisibleSelected =
     visibleLeads.length > 0 && visibleLeads.every((l) => selectedIds.includes(l.id));
+
+  const hasSelection = selectedIds.length > 0;
+  const isDeleteBulk = bulkAction === "delete";
 
   function toggleGroup(groupKey) {
     setOpenGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -419,7 +462,6 @@ export default function ProspectBrowseSection({
     });
     if (res.ok) return res;
 
-    // Fallback if DELETE expects query param id
     for (const id of idsToDelete) {
       const params = new URLSearchParams({ id });
       if (profile?.role === "super_admin" && selectedTenantScope) {
@@ -520,7 +562,7 @@ export default function ProspectBrowseSection({
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
-      {/* Top Action Strip: Filter, Refresh, and Download CSV */}
+      {/* Header Toolbar: Filter Toggle, Refresh, and CSV Export */}
       <div
         style={{
           padding: "12px 16px",
@@ -535,7 +577,9 @@ export default function ProspectBrowseSection({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <h3 style={{ margin: 0, fontSize: 16 }}>Prospects Browse</h3>
+          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
+            Prospects Browse
+          </h3>
           <span
             style={{
               padding: "3px 10px",
@@ -543,7 +587,8 @@ export default function ProspectBrowseSection({
               fontSize: 12,
               fontWeight: 700,
               background: "#f1f5f9",
-              color: "#0f172a",
+              color: "#334155",
+              border: "1px solid #e2e8f0",
             }}
           >
             {filteredLeads.length} matching
@@ -555,9 +600,9 @@ export default function ProspectBrowseSection({
             type="button"
             onClick={() => setFilterDrawerOpen((prev) => !prev)}
             style={{
-              padding: "7px 12px",
+              padding: "7px 13px",
               borderRadius: 7,
-              border: filterDrawerOpen ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+              border: filterDrawerOpen ? "1px solid #2563eb" : "1px solid #cbd5e1",
               background: filterDrawerOpen ? "#eff6ff" : "#f8fafc",
               color: filterDrawerOpen ? "#1d4ed8" : "#0f172a",
               fontWeight: 700,
@@ -573,10 +618,11 @@ export default function ProspectBrowseSection({
             type="button"
             onClick={() => onReload?.()}
             style={{
-              padding: "7px 12px",
+              padding: "7px 13px",
               borderRadius: 7,
               border: "1px solid #cbd5e1",
               background: "#ffffff",
+              color: "#334155",
               fontWeight: 600,
               fontSize: 12,
               cursor: "pointer",
@@ -589,7 +635,7 @@ export default function ProspectBrowseSection({
             type="button"
             onClick={handleExportCsvClick}
             style={{
-              padding: "7px 12px",
+              padding: "7px 14px",
               borderRadius: 7,
               border: "1px solid #15803d",
               background: "#16a34a",
@@ -604,36 +650,32 @@ export default function ProspectBrowseSection({
         </div>
       </div>
 
-      {/* Collapsible Filter Panel with Expandable Sub-Groups (Hidden by Default) */}
+      {/* Collapsible Filter Drawer */}
       {filterDrawerOpen && (
         <form
           onSubmit={handleApplyFilters}
           style={{
-            padding: 16,
+            padding: 14,
             border: "1px solid #cbd5e1",
             borderRadius: 10,
             background: "#f8fafc",
             display: "grid",
-            gap: 12,
+            gap: 10,
           }}
         >
-          {/* Group 1: Name, Contact, Handler & Source */}
-          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+          {/* Group 1: Prospect, Contact, Handler & Source */}
+          <div
+            style={{
+              border: "1px solid #e2e8f0",
+              borderRadius: 8,
+              background: "#ffffff",
+              overflow: "hidden",
+            }}
+          >
             <button
               type="button"
               onClick={() => toggleGroup("basic")}
-              style={{
-                width: "100%",
-                padding: "10px 14px",
-                background: "transparent",
-                border: "none",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
+              style={filterGroupHeaderStyle}
             >
               <span>Prospect, Contact, Handler &amp; Source</span>
               <span>{openGroups.basic ? "−" : "+"}</span>
@@ -642,49 +684,49 @@ export default function ProspectBrowseSection({
             {openGroups.basic && (
               <div
                 style={{
-                  padding: "0 14px 14px",
+                  padding: 12,
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                  gap: 10,
+                  gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))",
+                  gap: 12,
                 }}
               >
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Name / Serial / Keyword
                   <input
                     placeholder="Customer name or SN..."
                     value={draftFilters.search}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, search: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Contact (Phone or Email)
                   <input
                     placeholder="Phone or email..."
                     value={draftFilters.contact}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, contact: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Source
                   <input
                     placeholder="e.g. online, referral..."
                     value={draftFilters.source}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, source: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
                 {!isAgent && (
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                     Handler / Assignee
                     <select
                       value={draftFilters.assignee}
                       onChange={(e) => setDraftFilters((f) => ({ ...f, assignee: e.target.value }))}
-                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                      style={filterInputStyle}
                     >
                       <option value="all">All Handlers</option>
                       <option value="__unassigned__">Unassigned</option>
@@ -698,12 +740,12 @@ export default function ProspectBrowseSection({
                 )}
 
                 {activeProjects.length > 1 && (
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                     Campaign
                     <select
                       value={draftFilters.project_id}
                       onChange={(e) => setDraftFilters((f) => ({ ...f, project_id: e.target.value }))}
-                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                      style={filterInputStyle}
                     >
                       <option value="">All Campaigns</option>
                       {activeProjects.map((p) => (
@@ -718,23 +760,19 @@ export default function ProspectBrowseSection({
             )}
           </div>
 
-          {/* Group 2: Dates (Created Date, Last Called, Due Date) */}
-          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+          {/* Group 2: Created Date, Last Called & Due Date */}
+          <div
+            style={{
+              border: "1px solid #e2e8f0",
+              borderRadius: 8,
+              background: "#ffffff",
+              overflow: "hidden",
+            }}
+          >
             <button
               type="button"
               onClick={() => toggleGroup("dates")}
-              style={{
-                width: "100%",
-                padding: "10px 14px",
-                background: "transparent",
-                border: "none",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
+              style={filterGroupHeaderStyle}
             >
               <span>Created Date, Last Called &amp; Due Date</span>
               <span>{openGroups.dates ? "−" : "+"}</span>
@@ -743,33 +781,33 @@ export default function ProspectBrowseSection({
             {openGroups.dates && (
               <div
                 style={{
-                  padding: "0 14px 14px",
+                  padding: 12,
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                  gap: 10,
+                  gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+                  gap: 12,
                 }}
               >
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Created From
                   <input
                     type="date"
                     value={draftFilters.createdFrom}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, createdFrom: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Created To
                   <input
                     type="date"
                     value={draftFilters.createdTo}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, createdTo: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Last Called From
                   <input
                     type="date"
@@ -777,11 +815,11 @@ export default function ProspectBrowseSection({
                     onChange={(e) =>
                       setDraftFilters((f) => ({ ...f, lastCalledFrom: e.target.value }))
                     }
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Last Called To
                   <input
                     type="date"
@@ -789,60 +827,56 @@ export default function ProspectBrowseSection({
                     onChange={(e) =>
                       setDraftFilters((f) => ({ ...f, lastCalledTo: e.target.value }))
                     }
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Follow-Up Due Date
                   <input
                     type="date"
                     value={draftFilters.dueDate}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, dueDate: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
               </div>
             )}
           </div>
 
-          {/* Group 3: Status, Dispositions & Fresh Lead / Call Flags */}
-          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+          {/* Group 3: Status, Dispositions & Fresh Lead Flags */}
+          <div
+            style={{
+              border: "1px solid #e2e8f0",
+              borderRadius: 8,
+              background: "#ffffff",
+              overflow: "hidden",
+            }}
+          >
             <button
               type="button"
               onClick={() => toggleGroup("callState")}
-              style={{
-                width: "100%",
-                padding: "10px 14px",
-                background: "transparent",
-                border: "none",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
+              style={filterGroupHeaderStyle}
             >
               <span>Status, Dispositions &amp; Fresh Lead Flags</span>
               <span>{openGroups.callState ? "−" : "+"}</span>
             </button>
 
             {openGroups.callState && (
-              <div style={{ padding: "0 14px 14px", display: "grid", gap: 10 }}>
+              <div style={{ padding: 12, display: "grid", gap: 10 }}>
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                    gap: 10,
+                    gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                    gap: 12,
                   }}
                 >
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                     Status
                     <select
                       value={draftFilters.status}
                       onChange={(e) => setDraftFilters((f) => ({ ...f, status: e.target.value }))}
-                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                      style={filterInputStyle}
                     >
                       <option value="all">All Statuses</option>
                       <option value="new">new</option>
@@ -853,14 +887,14 @@ export default function ProspectBrowseSection({
                     </select>
                   </label>
 
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                     Disposition
                     <select
                       value={draftFilters.disposition}
                       onChange={(e) =>
                         setDraftFilters((f) => ({ ...f, disposition: e.target.value }))
                       }
-                      style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                      style={filterInputStyle}
                     >
                       <option value="all">All Dispositions</option>
                       <option value="__none__">No Disposition</option>
@@ -873,7 +907,16 @@ export default function ProspectBrowseSection({
                   </label>
                 </div>
 
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12, fontWeight: 600 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 18,
+                    flexWrap: "wrap",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "#334155",
+                  }}
+                >
                   <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                     <input
                       type="checkbox"
@@ -900,23 +943,19 @@ export default function ProspectBrowseSection({
             )}
           </div>
 
-          {/* Group 4: Other Data / Custom Fields */}
-          <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#ffffff" }}>
+          {/* Group 4: Other Data & Custom Fields */}
+          <div
+            style={{
+              border: "1px solid #e2e8f0",
+              borderRadius: 8,
+              background: "#ffffff",
+              overflow: "hidden",
+            }}
+          >
             <button
               type="button"
               onClick={() => toggleGroup("otherData")}
-              style={{
-                width: "100%",
-                padding: "10px 14px",
-                background: "transparent",
-                border: "none",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
+              style={filterGroupHeaderStyle}
             >
               <span>Other Data &amp; Custom Fields</span>
               <span>{openGroups.otherData ? "−" : "+"}</span>
@@ -925,18 +964,18 @@ export default function ProspectBrowseSection({
             {openGroups.otherData && (
               <div
                 style={{
-                  padding: "0 14px 14px",
+                  padding: 12,
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
-                  gap: 10,
+                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                  gap: 12,
                 }}
               >
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Field / Parameter
                   <select
                     value={draftFilters.otherKey}
                     onChange={(e) => setDraftFilters((f) => ({ ...f, otherKey: e.target.value }))}
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   >
                     <option value="">Select field...</option>
                     {otherFieldOptions.map((opt) => (
@@ -947,7 +986,7 @@ export default function ProspectBrowseSection({
                   </select>
                 </label>
 
-                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
                   Field Value
                   <input
                     placeholder="Enter value to match..."
@@ -955,18 +994,18 @@ export default function ProspectBrowseSection({
                     onChange={(e) =>
                       setDraftFilters((f) => ({ ...f, otherValue: e.target.value }))
                     }
-                    style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    style={filterInputStyle}
                   />
                 </label>
               </div>
             )}
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
             <button
               type="submit"
               style={{
-                padding: "7px 14px",
+                padding: "7px 15px",
                 borderRadius: 7,
                 border: "1px solid #15803d",
                 background: "#16a34a",
@@ -982,11 +1021,11 @@ export default function ProspectBrowseSection({
               type="button"
               onClick={handleClearFilters}
               style={{
-                padding: "7px 12px",
+                padding: "7px 13px",
                 borderRadius: 7,
                 border: "1px solid #cbd5e1",
                 background: "#ffffff",
-                color: "#0f172a",
+                color: "#334155",
                 fontWeight: 600,
                 fontSize: 12,
                 cursor: "pointer",
@@ -998,7 +1037,7 @@ export default function ProspectBrowseSection({
         </form>
       )}
 
-      {/* Pagination & Display Mode Bar */}
+      {/* Summary & View Mode Bar */}
       <div
         style={{
           display: "flex",
@@ -1007,11 +1046,17 @@ export default function ProspectBrowseSection({
           flexWrap: "wrap",
           gap: 10,
           fontSize: 13,
+          color: "#334155",
         }}
       >
         <div>
           Displaying <strong>{visibleLeads.length}</strong> of{" "}
           <strong>{filteredLeads.length}</strong> prospect(s)
+          {!isAgent && hasSelection && (
+            <span style={{ marginLeft: 10, color: "#1d4ed8", fontWeight: 700 }}>
+              · {selectedIds.length} selected
+            </span>
+          )}
         </div>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -1063,7 +1108,14 @@ export default function ProspectBrowseSection({
               setShowAllRows(false);
               setCurrentPage(1);
             }}
-            style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12 }}
+            style={{
+              padding: "6px 9px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12,
+              fontWeight: 600,
+            }}
           >
             <option value={10}>10 / page</option>
             <option value={25}>25 / page</option>
@@ -1074,21 +1126,29 @@ export default function ProspectBrowseSection({
       </div>
 
       {/* Prospects Table */}
-      <div style={{ overflowX: "auto", border: "1px solid #cbd5e1", borderRadius: 10, background: "#ffffff" }}>
+      <div
+        style={{
+          overflowX: "auto",
+          border: "1px solid #cbd5e1",
+          borderRadius: 10,
+          background: "#ffffff",
+        }}
+      >
         <table
           border="1"
           cellPadding="8"
           style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
         >
           <thead>
-            <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+            <tr style={{ background: "#f8fafc", textAlign: "left", color: "#0f172a" }}>
               {!isAgent && (
-                <th style={{ width: 36 }}>
+                <th style={{ width: 38, textAlign: "center" }}>
                   <input
                     type="checkbox"
                     aria-label="Select all visible prospects"
                     checked={allVisibleSelected}
                     onChange={toggleSelectAllVisible}
+                    style={{ cursor: "pointer" }}
                   />
                 </th>
               )}
@@ -1100,7 +1160,7 @@ export default function ProspectBrowseSection({
               <th>Assigned To</th>
               <th>Status</th>
               <th>Disposition</th>
-              <th>Call</th>
+              <th style={{ textAlign: "center" }}>Call</th>
             </tr>
           </thead>
           <tbody>
@@ -1110,27 +1170,39 @@ export default function ProspectBrowseSection({
               const amountVal = getLeadFieldValue(lead, "amount");
               const remarkVal = getLeadFieldValue(lead, "remark") || lead.notes;
               const serialVal = getLeadFieldValue(lead, "serial_number");
+              const isSelected = selectedIds.includes(lead.id);
+              const badgeStyle = getStatusBadgeStyle(lead.status);
 
               return (
-                <tr key={lead.id}>
+                <tr
+                  key={lead.id}
+                  style={{
+                    background: isSelected ? "#eff6ff" : "#ffffff",
+                  }}
+                >
                   {!isAgent && (
-                    <td>
+                    <td style={{ textAlign: "center" }}>
                       <input
                         type="checkbox"
                         aria-label={`Select ${lead.name || lead.phone}`}
-                        checked={selectedIds.includes(lead.id)}
+                        checked={isSelected}
                         onChange={() => toggleSelectRow(lead.id)}
+                        style={{ cursor: "pointer" }}
                       />
                     </td>
                   )}
                   <td>
-                    <strong>{lead.name || "—"}</strong>
+                    <strong style={{ color: "#0f172a" }}>{lead.name || "—"}</strong>
                     {lead.email && (
-                      <div style={{ fontSize: 11, color: "#64748b" }}>{lead.email}</div>
+                      <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>
+                        {lead.email}
+                      </div>
                     )}
                   </td>
                   <td>
-                    <strong>{hidePhone ? maskPhone(lead.phone) : lead.phone || "—"}</strong>
+                    <strong style={{ color: "#0f172a" }}>
+                      {hidePhone ? maskPhone(lead.phone) : lead.phone || "—"}
+                    </strong>
                   </td>
                   <td>{amountVal !== "" ? String(amountVal) : "—"}</td>
                   <td>{remarkVal ? String(remarkVal) : "—"}</td>
@@ -1142,19 +1214,30 @@ export default function ProspectBrowseSection({
                         {assignee.user_id ? ` (${assignee.user_id})` : ""}
                       </span>
                     ) : (
-                      "Unassigned"
+                      <span style={{ color: "#64748b" }}>Unassigned</span>
                     )}
                   </td>
                   <td>
-                    <code>{lead.status || "new"}</code>
+                    <span
+                      style={{
+                        display: "inline-block",
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        ...badgeStyle,
+                      }}
+                    >
+                      {lead.status || "new"}
+                    </span>
                   </td>
                   <td>{lead.disposition || "—"}</td>
-                  <td>
+                  <td style={{ textAlign: "center" }}>
                     <button
                       type="button"
                       onClick={() => onDialLead?.(lead)}
                       style={{
-                        padding: "5px 10px",
+                        padding: "5px 11px",
                         borderRadius: 6,
                         border: "1px solid #15803d",
                         background: "#16a34a",
@@ -1172,7 +1255,10 @@ export default function ProspectBrowseSection({
             })}
             {visibleLeads.length === 0 && (
               <tr>
-                <td colSpan={isAgent ? "9" : "10"} style={{ color: "#64748b" }}>
+                <td
+                  colSpan={isAgent ? "9" : "10"}
+                  style={{ color: "#64748b", padding: 18, textAlign: "center" }}
+                >
                   {isAgent
                     ? "No prospects are currently allocated to you in this campaign."
                     : "No prospects match the active filters."}
@@ -1216,15 +1302,19 @@ export default function ProspectBrowseSection({
         </div>
       )}
 
-      {/* Bulk Action Bar Below Table: Assign (Campaign Members Only), Disposition & Permanent Delete */}
+      {/* Enhanced Bulk Action Bar */}
       {!isAgent && (
         <form
           onSubmit={handleExecuteBulkAction}
           style={{
             padding: "12px 16px",
-            border: "1px solid #cbd5e1",
+            border: hasSelection
+              ? isDeleteBulk
+                ? "1px solid #fca5a5"
+                : "1px solid #93c5fd"
+              : "1px solid #cbd5e1",
             borderRadius: 10,
-            background: "#f8fafc",
+            background: hasSelection ? (isDeleteBulk ? "#fef2f2" : "#eff6ff") : "#f8fafc",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -1232,13 +1322,39 @@ export default function ProspectBrowseSection({
             gap: 10,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
-            <strong>Selected ({selectedIds.length}):</strong>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              fontSize: 13,
+            }}
+          >
+            <span
+              style={{
+                padding: "3px 9px",
+                borderRadius: 999,
+                fontSize: 12,
+                fontWeight: 700,
+                background: hasSelection ? "#1d4ed8" : "#e2e8f0",
+                color: hasSelection ? "#ffffff" : "#334155",
+              }}
+            >
+              Selected: {selectedIds.length}
+            </span>
 
             <select
               value={bulkAction}
               onChange={(e) => setBulkAction(e.target.value)}
-              style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+                fontWeight: 600,
+              }}
             >
               <option value="assign">Assign / Change Handler</option>
               <option value="disposition">Update Disposition</option>
@@ -1249,7 +1365,13 @@ export default function ProspectBrowseSection({
               <select
                 value={bulkAssigneeId}
                 onChange={(e) => setBulkAssigneeId(e.target.value)}
-                style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 12.5,
+                }}
               >
                 <option value="">-- Unassign --</option>
                 {allocationUsers.map((u) => (
@@ -1264,7 +1386,13 @@ export default function ProspectBrowseSection({
               <select
                 value={bulkDisposition}
                 onChange={(e) => setBulkDisposition(e.target.value)}
-                style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 12.5,
+                }}
               >
                 <option value="">-- Select Disposition --</option>
                 {(dispositions || []).map((d) => (
@@ -1273,6 +1401,25 @@ export default function ProspectBrowseSection({
                   </option>
                 ))}
               </select>
+            )}
+
+            {hasSelection && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                style={{
+                  padding: "5px 9px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  color: "#475569",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Clear Selection
+              </button>
             )}
 
             {bulkAction === "assign" && allocationUsers.length === 0 && (
@@ -1284,21 +1431,22 @@ export default function ProspectBrowseSection({
 
           <button
             type="submit"
-            disabled={bulkSubmitting || selectedIds.length === 0}
+            disabled={bulkSubmitting || !hasSelection}
             style={{
-              padding: "7px 14px",
+              padding: "7px 15px",
               borderRadius: 7,
-              border: bulkAction === "delete" ? "1px solid #b91c1c" : "1px solid #1d4ed8",
-              background: bulkAction === "delete" ? "#dc2626" : "#2563eb",
+              border: isDeleteBulk ? "1px solid #b91c1c" : "1px solid #1d4ed8",
+              background: isDeleteBulk ? "#dc2626" : "#2563eb",
               color: "#ffffff",
               fontWeight: 700,
               fontSize: 12,
-              cursor: selectedIds.length === 0 ? "not-allowed" : "pointer",
+              cursor: !hasSelection ? "not-allowed" : "pointer",
+              opacity: !hasSelection ? 0.6 : 1,
             }}
           >
             {bulkSubmitting
               ? "Working..."
-              : bulkAction === "delete"
+              : isDeleteBulk
               ? "Delete Permanently"
               : "Apply"}
           </button>
