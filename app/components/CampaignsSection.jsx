@@ -71,6 +71,7 @@ export default function CampaignsSection({
     isAgent ? "pending_calls" : "setting"
   );
   const [prospectsSubView, setProspectsSubView] = useState("browse"); // "browse" | "manage"
+  const [singleCallLead, setSingleCallLead] = useState(null);
 
   const [listTab, setListTab] = useState("active");
   const [searchQuery, setSearchQuery] = useState("");
@@ -100,6 +101,10 @@ export default function CampaignsSection({
   useEffect(() => {
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
+
+  useEffect(() => {
+    setSingleCallLead(null);
+  }, [selectedProjectId, activeCampaignTab]);
 
   // Campaigns visible to the logged-in agent (strictly Member campaigns or campaigns with allocated leads)
   const agentAllowedCampaignIds = useMemo(() => {
@@ -250,11 +255,17 @@ export default function CampaignsSection({
     return campaignLeads.filter((l) => l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
 
+  // Pending calls: agents only see their own assigned open leads here;
+  // unassigned open leads are claimed one by one when their assigned queue is exhausted.
   const pendingCallLeads = useMemo(() => {
     const open = campaignLeads.filter((l) => !isLeadClosed(l));
     if (!isAgent || !profile?.id) return open;
-    return open.filter((l) => !l.assigned_to || l.assigned_to === profile.id);
+    return open.filter((l) => l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
+
+  const unassignedOpenLeads = useMemo(() => {
+    return campaignLeads.filter((l) => !isLeadClosed(l) && !l.assigned_to);
+  }, [campaignLeads]);
 
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
@@ -276,12 +287,14 @@ export default function CampaignsSection({
   );
 
   function openCampaign(projectId) {
+    setSingleCallLead(null);
     onSelectProject?.(projectId);
     setIsWorkspaceOpen(true);
     setActiveCampaignTab(isAgent ? "pending_calls" : "setting");
   }
 
   function backToCampaignList() {
+    setSingleCallLead(null);
     setIsWorkspaceOpen(false);
   }
 
@@ -312,6 +325,42 @@ export default function CampaignsSection({
   function deleteLeadsLocal(leadIds) {
     const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
     setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
+  }
+
+  async function allocateNextUnassignedLeadToCurrentUser() {
+    if (!profile?.id) return null;
+    const nextUnassigned = unassignedOpenLeads[0];
+    if (!nextUnassigned) return null;
+
+    const assignedLead = { ...nextUnassigned, assigned_to: profile.id };
+    patchLeadsLocal([nextUnassigned.id], { assigned_to: profile.id });
+
+    if (session?.access_token) {
+      await safeJsonFetch("/api/leads", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          lead_ids: [nextUnassigned.id],
+          assigned_to: profile.id,
+        }),
+      });
+    }
+
+    onNotify?.(
+      `Unassigned lead "${nextUnassigned.name || nextUnassigned.phone}" has been allocated to you.`
+    );
+    await onReloadAll?.();
+    return assignedLead;
+  }
+
+  // Opens single-lead calling workspace inside Pending Calls (never switches to top-level Dialer)
+  function handleOpenSingleProspectCall(lead) {
+    if (!lead) return;
+    setSingleCallLead(lead);
+    setActiveCampaignTab("pending_calls");
   }
 
   async function handleDialWithAutoAssign(lead) {
@@ -1048,7 +1097,10 @@ export default function CampaignsSection({
               type="button"
               role="tab"
               aria-selected={isSelected}
-              onClick={() => setActiveCampaignTab(tab.id)}
+              onClick={() => {
+                setSingleCallLead(null);
+                setActiveCampaignTab(tab.id);
+              }}
               style={{
                 padding: "9px 14px",
                 borderTopLeftRadius: 8,
@@ -1179,6 +1231,7 @@ export default function CampaignsSection({
               callFields={effectiveCampaignConfig.fields}
               onReload={onReloadAll}
               onNotify={onNotify}
+              onStartProspectCall={handleOpenSingleProspectCall}
               onDialLead={handleDialWithAutoAssign}
               onPatchLeads={patchLeadsLocal}
               onDeleteLeads={deleteLeadsLocal}
@@ -1214,8 +1267,14 @@ export default function CampaignsSection({
           campaign={activeCampaign}
           callFields={effectiveCampaignConfig.fields}
           dispositions={effectiveCampaignConfig.dispositions}
+          forms={effectiveCampaignConfig.forms}
           pendingCallLeads={pendingCallLeads}
+          unassignedOpenLeads={unassignedOpenLeads}
+          onAllocateNextUnassignedLead={allocateNextUnassignedLeadToCurrentUser}
           isAgent={isAgent}
+          mode={singleCallLead ? "single" : "pending"}
+          initialLead={singleCallLead}
+          onExitSingleCall={() => setSingleCallLead(null)}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
           onDialLead={handleDialWithAutoAssign}
