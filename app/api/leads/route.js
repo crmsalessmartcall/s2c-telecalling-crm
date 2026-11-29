@@ -89,7 +89,7 @@ function resolveTenantScope(profile, requestedTenantId) {
   return profile.tenant_id || null;
 }
 
-async function resolveAssigneeProfileId(supabase, tenantId, rawValue) {
+async function resolveAssigneeProfileId(supabase, tenantId, rawValue, actorProfileId = null) {
   if (rawValue === undefined || rawValue === null) {
     return { profileId: null, error: null };
   }
@@ -97,6 +97,10 @@ async function resolveAssigneeProfileId(supabase, tenantId, rawValue) {
   const trimmed = String(rawValue).trim();
   if (!trimmed) {
     return { profileId: null, error: null };
+  }
+
+  if (UUID_REGEX.test(trimmed) && actorProfileId && trimmed === String(actorProfileId)) {
+    return { profileId: trimmed, error: null };
   }
 
   let profileQuery = supabase.from("profiles").select("id, user_id, email");
@@ -156,6 +160,7 @@ export async function GET(req) {
     const { searchParams } = new URL(req.url);
     const projectId =
       searchParams.get("project_id") || searchParams.get("campaign_id") || "";
+    const assignedTo = searchParams.get("assigned_to") || "";
     const requestedTenantId = searchParams.get("tenant_id") || "";
     const tenantId = resolveTenantScope(profile, requestedTenantId);
 
@@ -169,6 +174,9 @@ export async function GET(req) {
     }
     if (projectId) {
       query = query.eq("project_id", projectId);
+    }
+    if (assignedTo) {
+      query = query.eq("assigned_to", assignedTo);
     }
 
     const { data, error } = await query;
@@ -219,7 +227,8 @@ export async function POST(req) {
     const assigneeCheck = await resolveAssigneeProfileId(
       supabase,
       tenantId,
-      rawAssigneeInput
+      rawAssigneeInput,
+      profile.id
     );
     if (assigneeCheck.error) {
       return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
@@ -315,7 +324,8 @@ export async function PATCH(req) {
       const assigneeCheck = await resolveAssigneeProfileId(
         supabase,
         tenantId,
-        rawAssigneeInput
+        rawAssigneeInput,
+        profile.id
       );
       if (assigneeCheck.error) {
         return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
