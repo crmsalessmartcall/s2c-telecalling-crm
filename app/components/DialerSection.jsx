@@ -68,22 +68,37 @@ function isLeadClosedOrDone(lead) {
   return disp === "close" || disp === "closed";
 }
 
-function isFollowUpDueOrActive(lead, nowMs = Date.now()) {
+function isFutureFollowUp(lead, nowMs = Date.now()) {
+  if (!lead?.follow_up_at) return false;
+  const fuMs = new Date(lead.follow_up_at).getTime();
+  if (Number.isNaN(fuMs)) return false;
+  return fuMs > nowMs + 60000;
+}
+
+function isOverdueOrDueFollowUp(lead, nowMs = Date.now()) {
   if (isLeadClosedOrDone(lead)) return false;
+  if (isFutureFollowUp(lead, nowMs)) return false;
   const st = String(lead?.status || "").toLowerCase();
   const disp = String(lead?.disposition || "").toLowerCase();
   const hasFuFlag = st === "follow_up" || disp.includes("call back") || disp.includes("follow");
-  if (!lead?.follow_up_at) return hasFuFlag;
+  if (!lead?.follow_up_at) return false;
   const fuMs = new Date(lead.follow_up_at).getTime();
-  if (Number.isNaN(fuMs)) return hasFuFlag;
-  return fuMs <= nowMs + 60000 || hasFuFlag;
+  if (Number.isNaN(fuMs)) return false;
+  return fuMs <= nowMs + 60000 || (hasFuFlag && fuMs <= nowMs + 60000);
 }
 
-function isFreshLead(lead, nowMs = Date.now()) {
+function isFreshDialableLead(lead, nowMs = Date.now()) {
   if (isLeadClosedOrDone(lead)) return false;
-  if (isFollowUpDueOrActive(lead, nowMs)) return false;
+  if (isFutureFollowUp(lead, nowMs)) return false;
+  if (isOverdueOrDueFollowUp(lead, nowMs)) return false;
   const st = String(lead?.status || "new").toLowerCase();
-  return !lead?.last_called_at && !lead?.disposition && st === "new";
+  return st === "new" || (!lead?.last_called_at && !lead?.disposition && st !== "follow_up");
+}
+
+function isDialableNow(lead, nowMs = Date.now()) {
+  if (isLeadClosedOrDone(lead)) return false;
+  if (isFutureFollowUp(lead, nowMs)) return false;
+  return isOverdueOrDueFollowUp(lead, nowMs) || isFreshDialableLead(lead, nowMs);
 }
 
 function dispositionRequiresFollowUp(dispObj, dispName) {
@@ -145,7 +160,7 @@ function getLeadHistory(lead, matchingLogs = []) {
 }
 
 function matchesFilter(lead, filter, nowMs) {
-  if (isLeadClosedOrDone(lead)) return false;
+  if (!isDialableNow(lead, nowMs)) return false;
 
   if (Array.isArray(filter.campaignIds) && filter.campaignIds.length > 0) {
     const allowed = new Set(filter.campaignIds.map(String));
@@ -175,21 +190,16 @@ function matchesFilter(lead, filter, nowMs) {
 
   if (filter.status !== "all" && (lead.status || "new") !== filter.status) return false;
 
-  const isFresh = isFreshLead(lead, nowMs);
-  const isFollowup = isFollowUpDueOrActive(lead, nowMs);
+  const isFresh = isFreshDialableLead(lead, nowMs);
+  const isOverdueFu = isOverdueOrDueFollowUp(lead, nowMs);
 
   if (filter.callKind === "fresh" && !isFresh) return false;
-  if (filter.callKind === "followup" && !isFollowup) return false;
-  if (filter.callKind === "fresh_and_followup" && !isFresh && !isFollowup) return false;
+  if (filter.callKind === "followup" && !isOverdueFu) return false;
+  if (filter.callKind === "fresh_and_followup" && !isFresh && !isOverdueFu) return false;
 
   return true;
 }
 
-/**
- * Interleaves leads in round-robin order across selected campaigns:
- * 1st from Campaign A, 1st from Campaign B, 1st from Campaign C,
- * then 2nd from each, and continues through remaining leads of any campaign.
- */
 function buildRoundRobinCampaignQueue(leadsList, orderedCampaignIds) {
   const buckets = new Map();
   const discoveredOrder = [];
@@ -262,7 +272,6 @@ export default function DialerSection({
     [activeProjects]
   );
 
-  // Default to all active campaigns so multi-campaign queue totals render immediately
   const [filter, setFilter] = useState(() => ({
     campaignIds: allActiveIds.length > 0 ? allActiveIds : selectedProjectId ? [selectedProjectId] : [],
     customerName: "",
@@ -287,7 +296,6 @@ export default function DialerSection({
   const [queueIndex, setQueueIndex] = useState(0);
   const [liveSeconds, setLiveSeconds] = useState(0);
 
-  // Pending-calls-style calling workspace state
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [primaryPhoneVal, setPrimaryPhoneVal] = useState("");
@@ -699,10 +707,6 @@ export default function DialerSection({
 
       const effectiveFollowUpIso =
         showFollowUpInput && form.follow_up_at
-          ? new Date(form.follow_up_at).toISOString()
-          : form.follow_up_at && !showFollowUpInput
-          ? null
-          : form.follow_up_at
           ? new Date(form.follow_up_at).toISOString()
           : null;
 
@@ -1971,7 +1975,7 @@ export default function DialerSection({
           </thead>
           <tbody>
             {computedQueueLeads.map((lead, idx) => {
-              const isFu = isFollowUpDueOrActive(lead, nowTick);
+              const isFu = isOverdueOrDueFollowUp(lead, nowTick);
               const projName = projectById[lead.project_id]?.name || "—";
               const rowHidePhone = Boolean(projectById[lead.project_id]?.hide_phone_numbers);
               return (
@@ -2007,9 +2011,9 @@ export default function DialerSection({
                     <td style={{ padding: "10px 14px", color: "#334155", fontSize: 12 }}>
                       {isFu ? (
                         <span>
-                          Follow-Up
+                          Follow-Up (Due)
                           {lead.follow_up_at
-                            ? ` (${new Date(lead.follow_up_at).toLocaleString()})`
+                            ? ` · ${new Date(lead.follow_up_at).toLocaleString()}`
                             : ""}
                         </span>
                       ) : (
