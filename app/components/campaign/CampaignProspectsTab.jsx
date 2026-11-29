@@ -149,14 +149,14 @@ export default function CampaignProspectsTab({
   const [selectedLogId, setSelectedLogId] = useState(null);
   const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
 
-  const [apiTestPayload, setApiTestPayload] = useState(() =>
+  const [apiSamplePayload, setApiSamplePayload] = useState(() =>
     buildDefaultTwoLeadPayload(teamUsers)
   );
   const [apiPayloadCustomized, setApiPayloadCustomized] = useState(false);
 
   useEffect(() => {
     if (!apiPayloadCustomized) {
-      setApiTestPayload(buildDefaultTwoLeadPayload(teamUsers));
+      setApiSamplePayload(buildDefaultTwoLeadPayload(teamUsers));
     }
   }, [teamUsers, campaign?.id, apiPayloadCustomized]);
 
@@ -704,33 +704,6 @@ export default function CampaignProspectsTab({
     await onReloadAll?.();
   }
 
-  async function handleTestApi(e) {
-    e.preventDefault();
-    if (!campaign?.id) return;
-    let body = {};
-    try {
-      body = JSON.parse(apiTestPayload);
-    } catch {
-      onNotify?.("Invalid JSON payload.");
-      return;
-    }
-    const res = await safeJsonFetch(
-      `/api/campaigns/${encodeURIComponent(campaign.id)}/ingest`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }
-    );
-    if (!res.ok) {
-      onNotify?.(res.data?.error || "API ingest failed.");
-      return;
-    }
-    const count = res.data.inserted_count ?? (res.data.lead ? 1 : 0);
-    onNotify?.(`Ingested ${count} lead(s) into ${campaign.name}.`);
-    await onReloadAll?.();
-  }
-
   if (isAgent) {
     return null;
   }
@@ -741,9 +714,9 @@ export default function CampaignProspectsTab({
     : "/api/campaigns/<campaign_id>/ingest";
 
   const curlCommand = (() => {
-    let compact = apiTestPayload.replace(/\s+/g, " ").trim();
+    let compact = apiSamplePayload.replace(/\s+/g, " ").trim();
     try {
-      compact = JSON.stringify(JSON.parse(apiTestPayload));
+      compact = JSON.stringify(JSON.parse(apiSamplePayload));
     } catch {
       // keep trimmed payload
     }
@@ -777,33 +750,6 @@ export default function CampaignProspectsTab({
             <option value="api">API</option>
           </select>
         </label>
-
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {[
-            { id: "add_new", label: "Add New" },
-            { id: "upload_csv", label: "Upload CSV" },
-            { id: "api", label: "API" },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setProspectMode(item.id)}
-              style={{
-                padding: "6px 11px",
-                borderRadius: 7,
-                border: "1px solid",
-                borderColor: prospectMode === item.id ? "#047857" : "#cbd5e1",
-                background: prospectMode === item.id ? "#ecfdf5" : "#f8fafc",
-                color: prospectMode === item.id ? "#047857" : "#334155",
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
       </div>
 
       {prospectMode === "add_new" && (
@@ -1333,18 +1279,9 @@ export default function CampaignProspectsTab({
             }}
           >
             <h4 style={{ margin: 0 }}>API Ingest — {campaign.name}</h4>
-            <button
-              type="button"
-              onClick={() => {
-                setApiPayloadCustomized(false);
-                setApiTestPayload(buildDefaultTwoLeadPayload(teamUsers));
-              }}
-              style={{ padding: "4px 8px", borderRadius: 6, fontSize: 11, cursor: "pointer" }}
-            >
-              Reset 2-Lead Sample
-            </button>
           </div>
           <div style={{ fontSize: 12, color: "#64748b" }}>
+            Send leads directly from your external tool or system via POST.{" "}
             <code>user_id</code> is optional per lead; sample uses this campaign&apos;s member IDs.
           </div>
           <div
@@ -1357,13 +1294,6 @@ export default function CampaignProspectsTab({
             }}
           >
             <code>POST {campaignIngestUrl}</code>
-            <button
-              type="button"
-              onClick={() => handleCopy(campaignIngestUrl, "campaign POST URL")}
-              style={{ padding: "4px 8px", borderRadius: 6, cursor: "pointer" }}
-            >
-              📋 Copy URL
-            </button>
             <button
               type="button"
               onClick={() => handleCopy(curlCommand, "POST cURL command")}
@@ -1380,38 +1310,21 @@ export default function CampaignProspectsTab({
               📋 Copy cURL (POST)
             </button>
           </div>
-          <form onSubmit={handleTestApi} style={{ display: "grid", gap: 8 }}>
-            <textarea
-              rows={10}
-              value={apiTestPayload}
-              onChange={(e) => {
-                setApiPayloadCustomized(true);
-                setApiTestPayload(e.target.value);
-              }}
-              style={{
-                padding: 8,
-                borderRadius: 6,
-                border: "1px solid #cbd5e1",
-                fontFamily: "monospace",
-                fontSize: 12,
-              }}
-            />
-            <button
-              type="submit"
-              style={{
-                width: "fit-content",
-                padding: "6px 12px",
-                borderRadius: 6,
-                border: "1px solid #15803d",
-                background: "#16a34a",
-                color: "#ffffff",
-                fontWeight: 700,
-                cursor: "pointer",
-              }}
-            >
-              ▶ Send Test Leads
-            </button>
-          </form>
+          <textarea
+            rows={10}
+            value={apiSamplePayload}
+            onChange={(e) => {
+              setApiPayloadCustomized(true);
+              setApiSamplePayload(e.target.value);
+            }}
+            style={{
+              padding: 8,
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+              fontFamily: "monospace",
+              fontSize: 12,
+            }}
+          />
         </div>
       )}
     </div>
