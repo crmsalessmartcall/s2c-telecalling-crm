@@ -28,7 +28,8 @@ function getDigits(val) {
 }
 
 function buildDefaultTwoLeadPayload(teamUsers = []) {
-  const { firstUserId, secondUserId } = getTenantSampleUserIds(teamUsers);
+  const safeUsers = Array.isArray(teamUsers) ? teamUsers : [];
+  const { firstUserId, secondUserId } = getTenantSampleUserIds(safeUsers);
   return JSON.stringify(
     {
       leads: [
@@ -54,26 +55,27 @@ function buildDefaultTwoLeadPayload(teamUsers = []) {
 }
 
 function extractComparableRecord(rowObj, uniqueKey) {
+  const safeRow = rowObj && typeof rowObj === "object" ? rowObj : {};
   const cf =
-    rowObj.custom_fields && typeof rowObj.custom_fields === "object"
-      ? rowObj.custom_fields
+    safeRow.custom_fields && typeof safeRow.custom_fields === "object"
+      ? safeRow.custom_fields
       : {};
   const payload = {
-    name: String(rowObj.name || "").trim(),
-    phone: getDigits(rowObj.phone) || String(rowObj.phone || "").trim(),
-    email: String(rowObj.email || "").trim().toLowerCase(),
-    notes: String(rowObj.notes || "").trim(),
-    user_id: String(rowObj.user_id || "").trim(),
+    name: String(safeRow.name || "").trim(),
+    phone: getDigits(safeRow.phone) || String(safeRow.phone || "").trim(),
+    email: String(safeRow.email || "").trim().toLowerCase(),
+    notes: String(safeRow.notes || "").trim(),
+    user_id: String(safeRow.user_id || "").trim(),
     custom_fields: cf,
   };
   const uniqueVal =
     uniqueKey === "phone"
-      ? getDigits(rowObj.phone)
+      ? getDigits(safeRow.phone)
       : uniqueKey === "email"
-      ? String(rowObj.email || "").trim().toLowerCase()
+      ? String(safeRow.email || "").trim().toLowerCase()
       : uniqueKey === "name"
-      ? String(rowObj.name || "").trim().toLowerCase()
-      : String(rowObj[uniqueKey] ?? cf[uniqueKey] ?? "")
+      ? String(safeRow.name || "").trim().toLowerCase()
+      : String(safeRow[uniqueKey] ?? cf[uniqueKey] ?? "")
           .trim()
           .toLowerCase();
 
@@ -85,25 +87,32 @@ function extractComparableRecord(rowObj, uniqueKey) {
 }
 
 function normalizeDbLog(row) {
+  const safeRow = row && typeof row === "object" ? row : {};
   return {
-    id: row.id,
-    fileName: row.file_name || row.fileName || "upload.csv",
-    uploadedByName: row.uploaded_by_name || row.uploadedByName || "Unknown",
-    uploadedByRole: row.uploaded_by_role || row.uploadedByRole || "staff",
-    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
-    status: row.status || "Imported",
-    uniqueKey: row.unique_key || row.uniqueKey || "phone",
-    headers: Array.isArray(row.headers) ? row.headers : [],
-    rawRows: Array.isArray(row.raw_rows) ? row.raw_rows : row.rawRows || [],
+    id: safeRow.id,
+    fileName: safeRow.file_name || safeRow.fileName || "upload.csv",
+    uploadedByName: safeRow.uploaded_by_name || safeRow.uploadedByName || "Unknown",
+    uploadedByRole: safeRow.uploaded_by_role || safeRow.uploadedByRole || "staff",
+    createdAt: safeRow.created_at || safeRow.createdAt || new Date().toISOString(),
+    status: safeRow.status || "Imported",
+    uniqueKey: safeRow.unique_key || safeRow.uniqueKey || "phone",
+    headers: Array.isArray(safeRow.headers) ? safeRow.headers : [],
+    rawRows: Array.isArray(safeRow.raw_rows)
+      ? safeRow.raw_rows
+      : Array.isArray(safeRow.rawRows)
+      ? safeRow.rawRows
+      : [],
     columnMapping:
-      row.column_mapping && typeof row.column_mapping === "object"
-        ? row.column_mapping
-        : row.columnMapping || {},
+      safeRow.column_mapping && typeof safeRow.column_mapping === "object"
+        ? safeRow.column_mapping
+        : safeRow.columnMapping && typeof safeRow.columnMapping === "object"
+        ? safeRow.columnMapping
+        : {},
     summary:
-      row.summary && typeof row.summary === "object"
-        ? row.summary
+      safeRow.summary && typeof safeRow.summary === "object"
+        ? safeRow.summary
         : { total: 0, created: 0, updated: 0, errors: 0, noChange: 0 },
-    rows: Array.isArray(row.rows) ? row.rows : [],
+    rows: Array.isArray(safeRow.rows) ? safeRow.rows : [],
   };
 }
 
@@ -139,6 +148,11 @@ export default function CampaignProspectsTab({
   onReloadAll,
   onNotify,
 }) {
+  const safeTeamUsers = Array.isArray(teamUsers) ? teamUsers : [];
+  const safeCallFields = Array.isArray(callFields) ? callFields : [];
+  const safeCampaignLeads = Array.isArray(campaignLeads) ? campaignLeads : [];
+  const campaignName = campaign?.name || "Campaign";
+
   const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
 
   const canDeleteImportLog = [
@@ -170,18 +184,31 @@ export default function CampaignProspectsTab({
   const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
 
   const [apiSamplePayload, setApiSamplePayload] = useState(() =>
-    buildDefaultTwoLeadPayload(teamUsers)
+    buildDefaultTwoLeadPayload(safeTeamUsers)
   );
   const [apiPayloadCustomized, setApiPayloadCustomized] = useState(false);
 
   useEffect(() => {
+    setSelectedLogId(null);
+    setSelectedErrorRowNums([]);
+    setActiveFileName("");
+    setActiveBatchId(null);
+    setCsvHeaders([]);
+    setCsvRawRows([]);
+    setColumnMapping({});
+  }, [campaign?.id]);
+
+  useEffect(() => {
     if (!apiPayloadCustomized) {
-      setApiSamplePayload(buildDefaultTwoLeadPayload(teamUsers));
+      setApiSamplePayload(buildDefaultTwoLeadPayload(safeTeamUsers));
     }
-  }, [teamUsers, campaign?.id, apiPayloadCustomized]);
+  }, [safeTeamUsers, campaign?.id, apiPayloadCustomized]);
 
   const loadImportLogsFromDb = useCallback(async () => {
-    if (!session?.access_token || !campaign?.id) return;
+    if (!session?.access_token || !campaign?.id) {
+      setImportLogs([]);
+      return;
+    }
     setLoadingLogs(true);
     try {
       const res = await safeJsonFetch(
@@ -190,9 +217,11 @@ export default function CampaignProspectsTab({
           headers: { Authorization: `Bearer ${session.access_token}` },
         }
       );
-      if (res.ok && Array.isArray(res.data?.logs)) {
+      if (res?.ok && Array.isArray(res.data?.logs)) {
         setImportLogs(res.data.logs.map(normalizeDbLog));
       }
+    } catch (err) {
+      console.error("Failed to load import logs:", err);
     } finally {
       setLoadingLogs(false);
     }
@@ -210,7 +239,7 @@ export default function CampaignProspectsTab({
       { key: "serial_number", label: "Serial Number (serial_number)" },
     ];
     const seen = new Set(base.map((o) => o.key));
-    for (const cf of callFields || []) {
+    for (const cf of safeCallFields) {
       if (cf?.field_key && !seen.has(cf.field_key)) {
         seen.add(cf.field_key);
         base.push({
@@ -220,7 +249,7 @@ export default function CampaignProspectsTab({
       }
     }
     return base;
-  }, [callFields]);
+  }, [safeCallFields]);
 
   const selectedLog = useMemo(
     () => importLogs.find((item) => item.id === selectedLogId) || null,
@@ -229,10 +258,11 @@ export default function CampaignProspectsTab({
 
   const errorRowsInSelectedLog = useMemo(() => {
     if (!selectedLog || !Array.isArray(selectedLog.rows)) return [];
-    return selectedLog.rows.filter((r) => r.status === "Error");
+    return selectedLog.rows.filter((r) => r?.status === "Error");
   }, [selectedLog]);
 
   function buildAutoMapping(headers = []) {
+    const safeHeaders = Array.isArray(headers) ? headers : [];
     const stdMap = {
       name: "std:name",
       customer_name: "std:name",
@@ -250,9 +280,9 @@ export default function CampaignProspectsTab({
       agent_user_id: "std:user_id",
       handler: "std:user_id",
     };
-    const fieldKeys = new Set((callFields || []).map((f) => f.field_key));
+    const fieldKeys = new Set(safeCallFields.map((f) => f?.field_key).filter(Boolean));
     const nextMap = {};
-    for (const h of headers) {
+    for (const h of safeHeaders) {
       const k = toKey(h);
       if (stdMap[k]) nextMap[h] = { target: stdMap[k], newFieldName: h };
       else if (fieldKeys.has(k)) nextMap[h] = { target: `custom:${k}`, newFieldName: h };
@@ -263,23 +293,27 @@ export default function CampaignProspectsTab({
 
   async function saveImportLogToDb(payload) {
     if (!session?.access_token || !campaign?.id) return null;
-    const res = await safeJsonFetch(
-      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          ...payload,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-        }),
+    try {
+      const res = await safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            ...payload,
+            tenant_id:
+              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          }),
+        }
+      );
+      if (res?.ok && res.data?.log) {
+        return normalizeDbLog(res.data.log);
       }
-    );
-    if (res.ok && res.data?.log) {
-      return normalizeDbLog(res.data.log);
+    } catch (err) {
+      console.error("Failed to save import log:", err);
     }
     return null;
   }
@@ -289,14 +323,16 @@ export default function CampaignProspectsTab({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const parsed = parseCsvRows(String(reader.result || ""));
-      const nextMap = buildAutoMapping(parsed.headers);
+      const parsed = parseCsvRows(String(reader.result || "")) || {};
+      const parsedHeaders = Array.isArray(parsed.headers) ? parsed.headers : [];
+      const parsedRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+      const nextMap = buildAutoMapping(parsedHeaders);
       const batchId = `staged_${Date.now()}`;
 
       setActiveFileName(file.name);
       setActiveBatchId(batchId);
-      setCsvHeaders(parsed.headers);
-      setCsvRawRows(parsed.rows);
+      setCsvHeaders(parsedHeaders);
+      setCsvRawRows(parsedRows);
       setColumnMapping(nextMap);
       setSelectedLogId(batchId);
       setSelectedErrorRowNums([]);
@@ -309,11 +345,11 @@ export default function CampaignProspectsTab({
         createdAt: new Date().toISOString(),
         status: "Pending Mapping",
         uniqueKey: uniqueFieldKey,
-        headers: parsed.headers,
-        rawRows: parsed.rows,
+        headers: parsedHeaders,
+        rawRows: parsedRows,
         columnMapping: nextMap,
         summary: {
-          total: parsed.rows.length,
+          total: parsedRows.length,
           created: 0,
           updated: 0,
           errors: 0,
@@ -326,7 +362,7 @@ export default function CampaignProspectsTab({
         ...prev.filter((item) => item.status !== "Pending Mapping"),
       ]);
       onNotify?.(
-        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import.`
+        `Selected "${file.name}" (${parsedRows.length} rows). Complete mapping and click Upload to import.`
       );
     };
     reader.readAsText(file);
@@ -344,14 +380,16 @@ export default function CampaignProspectsTab({
   }
 
   function handleSelectPreviousImport(entry) {
+    if (!entry) return;
     setSelectedLogId(entry.id);
     setSelectedErrorRowNums([]);
     if (entry.status === "Pending Mapping") {
-      setActiveFileName(entry.fileName);
+      const headersList = Array.isArray(entry.headers) ? entry.headers : [];
+      setActiveFileName(entry.fileName || "upload.csv");
       setActiveBatchId(entry.id);
-      setCsvHeaders(entry.headers || []);
-      setCsvRawRows(entry.rawRows || []);
-      setColumnMapping(entry.columnMapping || buildAutoMapping(entry.headers || []));
+      setCsvHeaders(headersList);
+      setCsvRawRows(Array.isArray(entry.rawRows) ? entry.rawRows : []);
+      setColumnMapping(entry.columnMapping || buildAutoMapping(headersList));
       if (entry.uniqueKey) setUniqueFieldKey(entry.uniqueKey);
     }
   }
@@ -363,20 +401,25 @@ export default function CampaignProspectsTab({
       return;
     }
 
-    if (session?.access_token) {
-      const res = await safeJsonFetch(
-        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs?log_id=${encodeURIComponent(
-          entryId
-        )}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${session.access_token}` },
+    try {
+      if (session?.access_token) {
+        const res = await safeJsonFetch(
+          `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs?log_id=${encodeURIComponent(
+            entryId
+          )}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${session.access_token}` },
+          }
+        );
+        if (!res?.ok) {
+          onNotify?.(res?.data?.error || "Failed to delete import log.");
+          return;
         }
-      );
-      if (!res.ok) {
-        onNotify?.(res.data?.error || "Failed to delete import log.");
-        return;
       }
+    } catch (err) {
+      onNotify?.(err?.message || "Failed to delete import log.");
+      return;
     }
 
     setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
@@ -394,7 +437,7 @@ export default function CampaignProspectsTab({
     try {
       const newFields = [];
       for (const h of csvHeaders) {
-        const entry = columnMapping[h];
+        const entry = columnMapping?.[h];
         if (entry?.target === "new_field") {
           const cleanKey = toKey(entry.newFieldName || h);
           if (cleanKey) {
@@ -408,30 +451,35 @@ export default function CampaignProspectsTab({
       }
 
       const mappedRows = csvRawRows.map((rawRow, idx) => {
+        const safeRaw = rawRow && typeof rawRow === "object" ? rawRow : {};
         const rowObj = {
           _row_number: idx + 1,
-          _raw: rawRow,
+          _raw: safeRaw,
           custom_fields: {},
         };
         for (const h of csvHeaders) {
-          const val = rawRow[h];
-          const entry = columnMapping[h] || { target: "ignore" };
+          const val = safeRaw[h];
+          const entry = columnMapping?.[h] || { target: "ignore" };
           if (entry.target === "ignore") continue;
           if (entry.target.startsWith("std:")) {
             rowObj[entry.target.replace("std:", "")] = val;
           } else if (entry.target.startsWith("custom:")) {
             const cKey = entry.target.replace("custom:", "");
-            if (val !== "") rowObj.custom_fields[cKey] = val;
+            if (val !== "" && val !== undefined && val !== null) {
+              rowObj.custom_fields[cKey] = val;
+            }
           } else if (entry.target === "new_field") {
             const nKey = toKey(entry.newFieldName || h);
-            if (nKey && val !== "") rowObj.custom_fields[nKey] = val;
+            if (nKey && val !== "" && val !== undefined && val !== null) {
+              rowObj.custom_fields[nKey] = val;
+            }
           }
         }
         return rowObj;
       });
 
       const existingByUnique = new Map();
-      for (const existing of campaignLeads || []) {
+      for (const existing of safeCampaignLeads) {
         const exComp = extractComparableRecord(existing, uniqueFieldKey);
         if (exComp.uniqueVal && !existingByUnique.has(exComp.uniqueVal)) {
           existingByUnique.set(exComp.uniqueVal, existing);
@@ -551,8 +599,8 @@ export default function CampaignProspectsTab({
             rows: validRowsToSend.map(({ _raw, ...rest }) => rest),
           }),
         });
-        if (!res.ok) {
-          onNotify?.(res.data?.error || "CSV import failed.");
+        if (!res?.ok) {
+          onNotify?.(res?.data?.error || "CSV import failed.");
           return;
         }
       }
@@ -613,6 +661,8 @@ export default function CampaignProspectsTab({
       );
       await onReloadAll?.();
       await loadImportLogsFromDb();
+    } catch (err) {
+      onNotify?.(err?.message || "CSV import encountered an unexpected error.");
     } finally {
       setImportingRows(false);
     }
@@ -629,7 +679,7 @@ export default function CampaignProspectsTab({
     }
 
     const headers = [
-      ...(selectedLog?.headers && selectedLog.headers.length > 0
+      ...(Array.isArray(selectedLog?.headers) && selectedLog.headers.length > 0
         ? selectedLog.headers
         : ["name", "phone", "email"]),
       "error_reason",
@@ -640,8 +690,8 @@ export default function CampaignProspectsTab({
       ...targetRows.map((r) =>
         headers
           .map((h) => {
-            if (h === "error_reason") return escapeCsvCell(r.errorReason || "Validation failed");
-            return escapeCsvCell(r.raw?.[h] ?? r[h] ?? "");
+            if (h === "error_reason") return escapeCsvCell(r?.errorReason || "Validation failed");
+            return escapeCsvCell(r?.raw?.[h] ?? r?.[h] ?? "");
           })
           .join(",")
       ),
@@ -661,11 +711,11 @@ export default function CampaignProspectsTab({
   }
 
   function handleDownloadSampleWithUserId() {
-    const csv = buildLeadCsvSample(teamUsers);
+    const csv = buildLeadCsvSample(safeTeamUsers);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    const safeSlug = String(campaign?.name || "campaign")
+    const safeSlug = String(campaignName)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "_");
     link.href = url;
@@ -693,35 +743,39 @@ export default function CampaignProspectsTab({
       onNotify?.("Phone number must be exactly 10 digits.");
       return;
     }
-    const res = await safeJsonFetch("/api/leads", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${session.access_token}`,
-      },
-      body: JSON.stringify({
-        ...leadForm,
-        assigned_to: leadForm.assigned_to || null,
-        source: "manual",
-        project_id: campaign.id,
-        tenant_id:
-          profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-      }),
-    });
-    if (!res.ok) {
-      onNotify?.(res.data?.error || "Failed to add prospect.");
-      return;
+    try {
+      const res = await safeJsonFetch("/api/leads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          ...leadForm,
+          assigned_to: leadForm.assigned_to || null,
+          source: "manual",
+          project_id: campaign.id,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        }),
+      });
+      if (!res?.ok) {
+        onNotify?.(res?.data?.error || "Failed to add prospect.");
+        return;
+      }
+      setLeadForm({
+        name: "",
+        phone: "",
+        email: "",
+        notes: "",
+        assigned_to: "",
+        custom_fields: {},
+      });
+      onNotify?.(`Added prospect "${res.data?.lead?.name || leadForm.name}".`);
+      await onReloadAll?.();
+    } catch (err) {
+      onNotify?.(err?.message || "Failed to add prospect.");
     }
-    setLeadForm({
-      name: "",
-      phone: "",
-      email: "",
-      notes: "",
-      assigned_to: "",
-      custom_fields: {},
-    });
-    onNotify?.(`Added prospect "${res.data.lead?.name || leadForm.name}".`);
-    await onReloadAll?.();
   }
 
   if (isAgent) {
@@ -797,7 +851,7 @@ export default function CampaignProspectsTab({
           >
             <div>
               <h4 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
-                Add New Prospect — {campaign.name}
+                Add New Prospect — {campaignName}
               </h4>
               <div style={{ fontSize: 12, color: "#64748b", marginTop: 3 }}>
                 Enter prospect contact details and optional campaign fields below.
@@ -863,7 +917,7 @@ export default function CampaignProspectsTab({
                   style={fieldInputStyle}
                 >
                   <option value="">Unassigned Pool</option>
-                  {teamUsers.map((u) => (
+                  {safeTeamUsers.map((u) => (
                     <option key={u.id} value={u.id}>
                       {u.full_name || u.email} ({u.user_id || "—"})
                     </option>
@@ -871,24 +925,26 @@ export default function CampaignProspectsTab({
                 </select>
               </label>
 
-              {(callFields || []).map((cf) => (
-                <label key={cf.id || cf.field_key} style={fieldLabelStyle}>
-                  <span>{cf.label}</span>
+              {safeCallFields.map((cf) => (
+                <label key={cf?.id || cf?.field_key} style={fieldLabelStyle}>
+                  <span>{cf?.label || cf?.field_key}</span>
                   <input
                     type="text"
-                    placeholder={`Enter ${cf.label.toLowerCase()}`}
-                    disabled={cf.is_editable === false}
-                    value={leadForm.custom_fields[cf.field_key] || ""}
+                    placeholder={`Enter ${String(cf?.label || cf?.field_key || "value").toLowerCase()}`}
+                    disabled={cf?.is_editable === false}
+                    value={leadForm.custom_fields?.[cf?.field_key] || ""}
                     onChange={(e) => {
                       const val = e.target.value;
+                      const fk = cf?.field_key;
+                      if (!fk) return;
                       setLeadForm((f) => ({
                         ...f,
-                        custom_fields: { ...f.custom_fields, [cf.field_key]: val },
+                        custom_fields: { ...f.custom_fields, [fk]: val },
                       }));
                     }}
                     style={{
                       ...fieldInputStyle,
-                      ...(cf.is_editable === false
+                      ...(cf?.is_editable === false
                         ? { background: "#f1f5f9", color: "#94a3b8", cursor: "not-allowed" }
                         : {}),
                     }}
@@ -959,7 +1015,7 @@ export default function CampaignProspectsTab({
               }}
             >
               <div>
-                <h4 style={{ margin: 0 }}>Import Prospects — {campaign.name}</h4>
+                <h4 style={{ margin: 0 }}>Import Prospects — {campaignName}</h4>
                 <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
                   Validates 10-digit phone numbers and unique parameter to classify Created, Updated,
                   No Change, or Error rows.
@@ -1008,7 +1064,7 @@ export default function CampaignProspectsTab({
                 </div>
 
                 {csvHeaders.map((h) => {
-                  const entry = columnMapping[h] || { target: "ignore", newFieldName: h };
+                  const entry = columnMapping?.[h] || { target: "ignore", newFieldName: h };
                   return (
                     <div
                       key={h}
@@ -1036,9 +1092,9 @@ export default function CampaignProspectsTab({
                         <option value="std:email">Email</option>
                         <option value="std:user_id">Assigned User ID (user_id)</option>
                         <option value="std:notes">Notes</option>
-                        {(callFields || []).map((cf) => (
-                          <option key={cf.id || cf.field_key} value={`custom:${cf.field_key}`}>
-                            {cf.label} ({cf.field_key})
+                        {safeCallFields.map((cf) => (
+                          <option key={cf?.id || cf?.field_key} value={`custom:${cf?.field_key}`}>
+                            {cf?.label || cf?.field_key} ({cf?.field_key})
                           </option>
                         ))}
                         <option value="new_field">Create New Field</option>
@@ -1191,10 +1247,10 @@ export default function CampaignProspectsTab({
                   </tr>
                 </thead>
                 <tbody>
-                  {(selectedLog.rows || []).map((r) => {
-                    const isErr = r.status === "Error";
+                  {(Array.isArray(selectedLog.rows) ? selectedLog.rows : []).map((r, i) => {
+                    const isErr = r?.status === "Error";
                     return (
-                      <tr key={r.rowNumber}>
+                      <tr key={r?.rowNumber ?? i}>
                         <td style={{ textAlign: "center" }}>
                           {isErr ? (
                             <input
@@ -1212,15 +1268,15 @@ export default function CampaignProspectsTab({
                             "—"
                           )}
                         </td>
-                        <td>{r.rowNumber}</td>
-                        <td>{r.name || "—"}</td>
-                        <td>{r.phone || "—"}</td>
-                        <td>{r.email || "—"}</td>
+                        <td>{r?.rowNumber ?? i + 1}</td>
+                        <td>{r?.name || "—"}</td>
+                        <td>{r?.phone || "—"}</td>
+                        <td>{r?.email || "—"}</td>
                         <td>
-                          <strong>{r.status}</strong>
+                          <strong>{r?.status || "—"}</strong>
                         </td>
                         <td style={{ color: isErr ? "#b91c1c" : "#64748b" }}>
-                          {r.errorReason || "—"}
+                          {r?.errorReason || "—"}
                         </td>
                       </tr>
                     );
@@ -1253,7 +1309,7 @@ export default function CampaignProspectsTab({
             </div>
             <div style={{ fontSize: 12, color: "#64748b" }}>
               Displaying <strong>{importLogs.length}</strong> prospect upload(s) for{" "}
-              <strong>{campaign.name}</strong> across all campaign staff.
+              <strong>{campaignName}</strong> across all campaign staff.
             </div>
 
             <table
@@ -1379,7 +1435,7 @@ export default function CampaignProspectsTab({
               gap: 8,
             }}
           >
-            <h4 style={{ margin: 0 }}>API Ingest — {campaign.name}</h4>
+            <h4 style={{ margin: 0 }}>API Ingest — {campaignName}</h4>
           </div>
           <div style={{ fontSize: 12, color: "#64748b" }}>
             Send leads directly from your external tool or system via POST.{" "}
