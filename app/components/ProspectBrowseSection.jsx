@@ -356,11 +356,13 @@ export default function ProspectBrowseSection({
     source: "",
     status: "new",
     disposition: "",
+    follow_up_at: "",
     amount: "",
     remark: "",
     serial_number: "",
     customFields: {},
   });
+  const [editValidationError, setEditValidationError] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Direct single-lead calling workspace inside Prospect Browse
@@ -705,6 +707,8 @@ export default function ProspectBrowseSection({
         mappedCustom[item.field_key] = getLeadFieldValue(lead, item.field_key);
       }
     }
+    setCallingLeadId(null);
+    setEditValidationError("");
     setEditingLead(lead);
     setEditForm({
       name: lead.name || "",
@@ -713,6 +717,9 @@ export default function ProspectBrowseSection({
       source: lead.source || "",
       status: lead.status || "new",
       disposition: lead.disposition || "",
+      follow_up_at: lead.follow_up_at
+        ? toLocalDateTimeInputValue(lead.follow_up_at)
+        : "",
       amount: String(getLeadFieldValue(lead, "amount") || ""),
       remark: String(getLeadFieldValue(lead, "remark") || lead.notes || ""),
       serial_number: String(getLeadFieldValue(lead, "serial_number") || ""),
@@ -723,6 +730,22 @@ export default function ProspectBrowseSection({
   async function handleSaveEditedLead(e) {
     e.preventDefault();
     if (!editingLead?.id) return;
+
+    const trimmedFollowUp = String(editForm.follow_up_at || "").trim();
+    let nextFollowUpIso = null;
+    if (trimmedFollowUp) {
+      const selectedMs = new Date(trimmedFollowUp).getTime();
+      const earliestMs = new Date(toLocalDateTimeInputValue(Date.now())).getTime();
+      if (Number.isNaN(selectedMs) || selectedMs < earliestMs) {
+        setEditValidationError(
+          "Backdated follow-ups are not allowed. Choose current time or a future time, or clear the field."
+        );
+        return;
+      }
+      nextFollowUpIso = new Date(selectedMs).toISOString();
+    }
+
+    setEditValidationError("");
     setSavingEdit(true);
     try {
       const mergedCustom = {
@@ -733,13 +756,20 @@ export default function ProspectBrowseSection({
         ...(editForm.serial_number !== "" ? { serial_number: editForm.serial_number } : {}),
       };
 
+      const nextStatus = nextFollowUpIso
+        ? "follow_up"
+        : editForm.status === "follow_up"
+        ? "contacted"
+        : editForm.status || "new";
+
       const patchPayload = {
         name: editForm.name.trim() || editingLead.name,
         phone: editForm.phone.trim() || editingLead.phone,
         email: editForm.email.trim() || null,
         source: editForm.source.trim() || null,
-        status: editForm.status || "new",
+        status: nextStatus,
         disposition: editForm.disposition || null,
+        follow_up_at: nextFollowUpIso,
         notes: editForm.remark.trim() || null,
         amount: editForm.amount,
         remark: editForm.remark,
@@ -1271,9 +1301,14 @@ export default function ProspectBrowseSection({
               </div>
 
               <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Follow-Up Time</strong>
-                <span style={{ color: activeFollowUpLabel ? "#b45309" : "#64748b" }}>
-                  {activeFollowUpLabel || "Not scheduled"}
+                <strong style={{ color: "#334155" }}>Follow-Up Detail</strong>
+                <span
+                  style={{
+                    color: activeFollowUpLabel ? "#b45309" : "#64748b",
+                    fontWeight: activeFollowUpLabel ? 700 : 400,
+                  }}
+                >
+                  {activeFollowUpLabel ? `Follow-up on ${activeFollowUpLabel}` : "No follow-up set"}
                 </span>
               </div>
 
@@ -2015,6 +2050,9 @@ export default function ProspectBrowseSection({
     );
     const fixedUploadType = getUploadTypeLabel(editingLead);
     const fixedCreatedAt = formatCreatedDateTime(editingLead);
+    const currentFollowUpDisplay = editForm.follow_up_at
+      ? new Date(editForm.follow_up_at).toLocaleString()
+      : formatFollowUpLabel(editingLead);
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -2038,6 +2076,18 @@ export default function ProspectBrowseSection({
             <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
               Update prospect fields below and save to return to Prospects Browse.
             </div>
+            {currentFollowUpDisplay && (
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: "#b45309",
+                  marginTop: 4,
+                }}
+              >
+                Follow-up scheduled for: {currentFollowUpDisplay}
+              </div>
+            )}
           </div>
 
           <button
@@ -2179,6 +2229,55 @@ export default function ProspectBrowseSection({
               </select>
             </label>
 
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                <span>Follow-Up Date &amp; Time</span>
+                {editForm.follow_up_at && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditForm((f) => ({ ...f, follow_up_at: "" }));
+                      setEditValidationError("");
+                    }}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "#b91c1c",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <input
+                type="datetime-local"
+                min={minAllowedFollowUpInput}
+                value={editForm.follow_up_at}
+                onChange={(e) => {
+                  const picked = e.target.value;
+                  const earliest = toLocalDateTimeInputValue(Date.now());
+                  if (picked && picked < earliest) {
+                    setEditForm((f) => ({ ...f, follow_up_at: earliest }));
+                    setEditValidationError(
+                      "Cannot pick a past date/time. Reset to current time."
+                    );
+                    return;
+                  }
+                  setEditValidationError("");
+                  setEditForm((f) => ({
+                    ...f,
+                    follow_up_at: picked,
+                    ...(picked ? { status: "follow_up" } : {}),
+                  }));
+                }}
+                style={filterInputStyle}
+              />
+            </div>
+
             <label
               style={{
                 fontSize: 12.5,
@@ -2196,6 +2295,23 @@ export default function ProspectBrowseSection({
               />
             </label>
           </div>
+
+          {editValidationError && (
+            <div
+              role="alert"
+              style={{
+                padding: "8px 12px",
+                borderRadius: 7,
+                border: "1px solid #fca5a5",
+                background: "#fef2f2",
+                color: "#b91c1c",
+                fontSize: 12.5,
+                fontWeight: 700,
+              }}
+            >
+              {editValidationError}
+            </div>
+          )}
 
           {editableCustomFields.length > 0 && (
             <div
@@ -3236,3 +3352,4 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
+
