@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { exportLeadsWithFormDataToCsv } from "@/lib/leadSampleHelpers";
 
@@ -286,9 +286,9 @@ export default function ProspectBrowseSection({
   onDownloadCsv,
 }) {
   const isAgent = profile?.role === "agent";
-  const canEditPrimaryPhone =
+  const canEditPrimaryPhoneBase =
     !isAgent &&
-    ["admin", "super_admin", "manager"].includes(
+    ["admin", "super_admin", "manager", "tenant_admin"].includes(
       String(profile?.role || "").toLowerCase()
     );
 
@@ -380,6 +380,8 @@ export default function ProspectBrowseSection({
   const [callValidationError, setCallValidationError] = useState("");
   const [savingCall, setSavingCall] = useState(false);
 
+  const hydratedCallLeadKeyRef = useRef("");
+
   useEffect(() => {
     const timer = setInterval(() => {
       setNowTick(Date.now());
@@ -389,6 +391,7 @@ export default function ProspectBrowseSection({
 
   useEffect(() => {
     if (!initialCallLead?.id) return;
+    hydratedCallLeadKeyRef.current = "";
     setEditingLead(null);
     setCallingLeadId(initialCallLead.id);
     if (typeof onStartProspectCall === "function") {
@@ -446,7 +449,18 @@ export default function ProspectBrowseSection({
   }, [leads, callingLeadId, initialCallLead]);
 
   useEffect(() => {
-    if (!activeCallingLead) return;
+    const leadId = activeCallingLead?.id || "";
+    const campId = activeCallingLead?.project_id || activeCallingLead?.campaign_id || "";
+    if (!leadId) {
+      hydratedCallLeadKeyRef.current = "";
+      return;
+    }
+    const sessionKey = `${leadId}:${campId}`;
+    if (hydratedCallLeadKeyRef.current === sessionKey) {
+      return;
+    }
+    hydratedCallLeadKeyRef.current = sessionKey;
+
     const cf = getCustomFields(activeCallingLead);
     const savedFormData = getSavedFormDataMap(activeCallingLead);
 
@@ -514,7 +528,8 @@ export default function ProspectBrowseSection({
     );
     setDynamicFormValues(savedFormData);
     setCallValidationError("");
-  }, [activeCallingLead, displayedCustomFields, campaignDispositions]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCallingLead?.id, activeCallingLead?.project_id, activeCallingLead?.campaign_id]);
 
   const selectedDispositionObj = useMemo(() => {
     return (
@@ -767,6 +782,7 @@ export default function ProspectBrowseSection({
         mappedCustom[item.field_key] = getLeadFieldValue(lead, item.field_key);
       }
     }
+    hydratedCallLeadKeyRef.current = "";
     setCallingLeadId(null);
     setEditValidationError("");
     setEditingLead(lead);
@@ -791,6 +807,10 @@ export default function ProspectBrowseSection({
   async function handleSaveEditedLead(e) {
     e.preventDefault();
     if (!editingLead?.id) return;
+
+    const editingHidePhone = Boolean(
+      projectById[editingLead.project_id || editingLead.campaign_id]?.hide_phone_numbers
+    );
 
     const trimmedFollowUp = String(editForm.follow_up_at || "").trim();
     let nextFollowUpIso = null;
@@ -828,7 +848,9 @@ export default function ProspectBrowseSection({
 
       const patchPayload = {
         name: editForm.name.trim() || editingLead.name,
-        phone: editForm.phone.trim() || editingLead.phone,
+        phone: editingHidePhone
+          ? editingLead.phone
+          : editForm.phone.trim() || editingLead.phone,
         email: editForm.email.trim() || null,
         source: editForm.source.trim() || null,
         status: nextStatus,
@@ -862,7 +884,11 @@ export default function ProspectBrowseSection({
       }
 
       onPatchLeads?.([editingLead.id], patchPayload);
-      onNotify?.(`Updated details for ${patchPayload.name || patchPayload.phone}.`);
+      onNotify?.(
+        `Updated details for ${
+          patchPayload.name || (editingHidePhone ? maskPhone(patchPayload.phone) : patchPayload.phone)
+        }.`
+      );
       setEditingLead(null);
       await onReload?.();
     } finally {
@@ -872,6 +898,7 @@ export default function ProspectBrowseSection({
 
   function handleCallRowClick(lead) {
     if (!lead) return;
+    hydratedCallLeadKeyRef.current = "";
     setEditingLead(null);
     setCallingLeadId(lead.id);
     if (typeof onStartProspectCall === "function") {
@@ -900,6 +927,13 @@ export default function ProspectBrowseSection({
 
   async function handleSaveSingleLeadCall() {
     if (!activeCallingLead) return;
+
+    const activeCallingHidePhone = Boolean(
+      projectById[activeCallingLead.project_id || activeCallingLead.campaign_id]
+        ?.hide_phone_numbers
+    );
+    const canEditThisLeadPrimaryPhone =
+      canEditPrimaryPhoneBase && !activeCallingHidePhone;
 
     if (showFollowUpField && !followUpDateTime) {
       setCallValidationError(
@@ -996,7 +1030,7 @@ export default function ProspectBrowseSection({
 
       const patchPayload = {
         name: leadNameVal.trim() || activeCallingLead.name,
-        phone: canEditPrimaryPhone
+        phone: canEditThisLeadPrimaryPhone
           ? primaryPhoneVal.trim() || activeCallingLead.phone
           : activeCallingLead.phone,
         status: nextStatus,
@@ -1031,8 +1065,14 @@ export default function ProspectBrowseSection({
         });
       }
 
+      hydratedCallLeadKeyRef.current = "";
       onPatchLeads?.([activeCallingLead.id], patchPayload);
-      onNotify?.(`Saved call details for ${patchPayload.name || patchPayload.phone}.`);
+      onNotify?.(
+        `Saved call details for ${
+          patchPayload.name ||
+          (activeCallingHidePhone ? maskPhone(patchPayload.phone) : patchPayload.phone)
+        }.`
+      );
       setCallingLeadId(null);
       await onReload?.();
     } finally {
@@ -1220,6 +1260,12 @@ export default function ProspectBrowseSection({
   }
 
   if (activeCallingLead) {
+    const activeCallingHidePhone = Boolean(
+      projectById[activeCallingLead.project_id || activeCallingLead.campaign_id]
+        ?.hide_phone_numbers
+    );
+    const canEditPrimaryPhone =
+      canEditPrimaryPhoneBase && !activeCallingHidePhone;
     const existingCustom = getCustomFields(activeCallingLead);
     const savedFormData = getSavedFormDataMap(activeCallingLead);
     const allHistory = getInteractionHistory(activeCallingLead);
@@ -1247,12 +1293,19 @@ export default function ProspectBrowseSection({
           <div>
             Single Lead Calling ·{" "}
             <strong>
-              {leadNameVal || activeCallingLead.name || activeCallingLead.phone}
+              {leadNameVal ||
+                activeCallingLead.name ||
+                (activeCallingHidePhone
+                  ? maskPhone(activeCallingLead.phone)
+                  : activeCallingLead.phone)}
             </strong>
           </div>
           <button
             type="button"
-            onClick={() => setCallingLeadId(null)}
+            onClick={() => {
+              hydratedCallLeadKeyRef.current = "";
+              setCallingLeadId(null);
+            }}
             style={{
               padding: "5px 11px",
               borderRadius: 7,
@@ -1459,6 +1512,9 @@ export default function ProspectBrowseSection({
                       key in customFieldEdits
                         ? customFieldEdits[key]
                         : existingCustom[key] ?? "";
+                    const isPhoneField =
+                      key === "phone" ||
+                      String(cf.label || "").toLowerCase().includes("phone");
 
                     return (
                       <div
@@ -1472,7 +1528,7 @@ export default function ProspectBrowseSection({
                       >
                         <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
 
-                        {isEditingThis ? (
+                        {isEditingThis && !(activeCallingHidePhone && isPhoneField) ? (
                           <div
                             style={{
                               display: "flex",
@@ -1553,8 +1609,14 @@ export default function ProspectBrowseSection({
                               flexWrap: "wrap",
                             }}
                           >
-                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                            {editable && (
+                            <span>
+                              {currentVal !== ""
+                                ? activeCallingHidePhone && isPhoneField
+                                  ? maskPhone(currentVal)
+                                  : String(currentVal)
+                                : "N/A"}
+                            </span>
+                            {editable && !(activeCallingHidePhone && isPhoneField) && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1606,7 +1668,11 @@ export default function ProspectBrowseSection({
                           style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
                         >
                           <strong style={{ color: "#334155" }}>{fk}</strong>
-                          <span>{String(fv)}</span>
+                          <span>
+                            {activeCallingHidePhone && fk.toLowerCase().includes("phone")
+                              ? maskPhone(fv)
+                              : String(fv)}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -1805,7 +1871,13 @@ export default function ProspectBrowseSection({
                 </>
               ) : (
                 <>
-                  <span>{primaryPhoneVal || "No primary number"}</span>
+                  <span>
+                    {primaryPhoneVal
+                      ? activeCallingHidePhone
+                        ? maskPhone(primaryPhoneVal)
+                        : primaryPhoneVal
+                      : "No primary number"}
+                  </span>
                   {primaryPhoneVal && (
                     <button
                       type="button"
@@ -1822,8 +1894,16 @@ export default function ProspectBrowseSection({
                       }}
                     >
                       {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Dialing ${primaryPhoneVal} (Ready)`
-                        : `Call ${primaryPhoneVal}`}
+                        ? `Dialing ${
+                            activeCallingHidePhone
+                              ? maskPhone(primaryPhoneVal)
+                              : primaryPhoneVal
+                          } (Ready)`
+                        : `Call ${
+                            activeCallingHidePhone
+                              ? maskPhone(primaryPhoneVal)
+                              : primaryPhoneVal
+                          }`}
                     </button>
                   )}
                   {canEditPrimaryPhone && (
@@ -1860,7 +1940,7 @@ export default function ProspectBrowseSection({
                 }}
               >
                 <span>
-                  {secNum}{" "}
+                  {activeCallingHidePhone ? maskPhone(secNum) : secNum}{" "}
                   <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
                 </span>
                 <button
@@ -1878,8 +1958,10 @@ export default function ProspectBrowseSection({
                   }}
                 >
                   {callPlacedForLead && callTargetPhone === secNum
-                    ? `Dialing ${secNum} (Ready)`
-                    : `Call ${secNum}`}
+                    ? `Dialing ${
+                        activeCallingHidePhone ? maskPhone(secNum) : secNum
+                      } (Ready)`
+                    : `Call ${activeCallingHidePhone ? maskPhone(secNum) : secNum}`}
                 </button>
               </div>
             ))}
@@ -2280,7 +2362,10 @@ export default function ProspectBrowseSection({
             <button
               type="button"
               disabled={savingCall}
-              onClick={() => setCallingLeadId(null)}
+              onClick={() => {
+                hydratedCallLeadKeyRef.current = "";
+                setCallingLeadId(null);
+              }}
               style={{
                 padding: "7px 14px",
                 borderRadius: 6,
@@ -2301,6 +2386,9 @@ export default function ProspectBrowseSection({
   }
 
   if (editingLead) {
+    const editingHidePhone = Boolean(
+      projectById[editingLead.project_id || editingLead.campaign_id]?.hide_phone_numbers
+    );
     const editableCustomFields = (callFields || []).filter(
       (cf) => !["amount", "remark", "serial_number"].includes(cf?.field_key)
     );
@@ -2327,7 +2415,9 @@ export default function ProspectBrowseSection({
         >
           <div>
             <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
-              Edit Prospect — {editingLead.name || editingLead.phone}
+              Edit Prospect —{" "}
+              {editingLead.name ||
+                (editingHidePhone ? maskPhone(editingLead.phone) : editingLead.phone)}
             </h3>
             <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
               Update prospect fields below and save to return to Prospects Browse.
@@ -2393,16 +2483,23 @@ export default function ProspectBrowseSection({
               />
             </label>
 
-            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
-              Phone Number
-              <input
-                type="tel"
-                required
-                value={editForm.phone}
-                onChange={(e) => setEditForm((f) => ({ ...f, phone: e.target.value }))}
-                style={filterInputStyle}
-              />
-            </label>
+            {editingHidePhone ? (
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                <div>Phone Number (Hidden)</div>
+                <div style={readOnlyInfoStyle}>{maskPhone(editingLead.phone)}</div>
+              </div>
+            ) : (
+              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                Phone Number
+                <input
+                  type="tel"
+                  required
+                  value={editForm.phone}
+                  onChange={(e) => setEditForm((f) => ({ ...f, phone: e.target.value }))}
+                  style={filterInputStyle}
+                />
+              </label>
+            )}
 
             <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
               Email
@@ -3683,4 +3780,3 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
-
