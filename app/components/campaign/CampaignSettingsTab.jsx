@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { exportLeadsWithFormDataToCsv } from "@/lib/leadSampleHelpers";
 
 function toKey(raw) {
   return String(raw || "")
@@ -17,6 +16,10 @@ function normalizeSecondaryList(disp) {
     ? disp.secondary_options
     : Array.isArray(disp?.sub_dispositions)
     ? disp.sub_dispositions
+    : typeof disp?.secondary_options === "string"
+    ? disp.secondary_options.split(",")
+    : typeof disp?.sub_dispositions === "string"
+    ? disp.sub_dispositions.split(",")
     : [];
   return raw.map((s) => String(s || "").trim()).filter(Boolean);
 }
@@ -36,7 +39,6 @@ export default function CampaignSettingsTab({
   callFields = [],
   dispositions = [],
   forms = [],
-  leads = [],
   canManageCampaign,
   onReloadAll,
   onNotify,
@@ -97,7 +99,13 @@ export default function CampaignSettingsTab({
       auto_dial: Boolean(campaign?.auto_dial),
     });
     setEditingDetails(false);
-  }, [campaign?.id, campaign?.name, campaign?.description, campaign?.hide_phone_numbers, campaign?.auto_dial]);
+  }, [
+    campaign?.id,
+    campaign?.name,
+    campaign?.description,
+    campaign?.hide_phone_numbers,
+    campaign?.auto_dial,
+  ]);
 
   useEffect(() => {
     const nextFlags = {};
@@ -122,14 +130,10 @@ export default function CampaignSettingsTab({
   const visibleFormsForDisposition = (forms || []).filter((fm) => {
     if (!selectedTestDisposition) return false;
     const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
-    return linked.includes(selectedTestDisposition);
+    return linked.some(
+      (item) => String(item || "").trim().toLowerCase() === selectedTestDisposition.toLowerCase()
+    );
   });
-
-  const campaignLeads = (leads || []).filter(
-    (l) =>
-      !campaign?.id ||
-      String(l.campaign_id || l.project_id || "") === String(campaign.id)
-  );
 
   async function handleSaveDetails(e) {
     e.preventDefault();
@@ -157,7 +161,8 @@ export default function CampaignSettingsTab({
             campaign_id: campaign.id,
             project_id: campaign.id,
             ...nextPatch,
-            tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            tenant_id:
+              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
           }),
         });
       }
@@ -208,7 +213,8 @@ export default function CampaignSettingsTab({
           requires_followup: requiresFollowup,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
       if (!res.ok) {
@@ -216,9 +222,11 @@ export default function CampaignSettingsTab({
         return;
       }
       if (res.data?.disposition) {
+        const list = normalizeSecondaryList(res.data.disposition);
         savedDisp = {
           ...res.data.disposition,
-          secondary_options: normalizeSecondaryList(res.data.disposition),
+          secondary_options: list,
+          sub_dispositions: list,
         };
       }
     }
@@ -327,7 +335,8 @@ export default function CampaignSettingsTab({
           is_displayed: createdField.is_displayed,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
       if (!res.ok) {
@@ -477,7 +486,8 @@ export default function CampaignSettingsTab({
           fields: createdForm.fields,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
       if (!res.ok) {
@@ -532,14 +542,17 @@ export default function CampaignSettingsTab({
           source: "linked_campaign_form",
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
     }
 
     setFormValues({ customer_name: "", phone: "", dynamic: {} });
     setActiveSection("forms");
-    onNotify?.(`Saved "${activeForm.name}" submission under disposition "${selectedTestDisposition}".`);
+    onNotify?.(
+      `Saved "${activeForm.name}" submission under disposition "${selectedTestDisposition}".`
+    );
     await onReloadAll?.();
   }
 
@@ -550,7 +563,7 @@ export default function CampaignSettingsTab({
         aria-label="Campaign Settings Sections"
         style={{
           display: "flex",
-          justifyContent: "space-between",
+          justifyContent: "flex-start",
           alignItems: "center",
           gap: 8,
           flexWrap: "wrap",
@@ -560,72 +573,48 @@ export default function CampaignSettingsTab({
           background: "#f8fafc",
         }}
       >
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {SETTINGS_SECTIONS.map((sec) => {
-            const isActive = activeSection === sec.id;
-            const count = sectionCounts[sec.id];
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setActiveSection(sec.id)}
-                style={{
-                  padding: "8px 14px",
-                  borderRadius: 8,
-                  border: isActive ? "1px solid #047857" : "1px solid #cbd5e1",
-                  background: isActive ? "#ecfdf5" : "#ffffff",
-                  color: isActive ? "#047857" : "#334155",
-                  fontWeight: isActive ? 700 : 600,
-                  fontSize: 13,
-                  cursor: "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                }}
-              >
-                <span>{sec.label}</span>
-                {typeof count === "number" && (
-                  <span
-                    style={{
-                      padding: "1px 7px",
-                      borderRadius: 999,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      background: isActive ? "#d1fae5" : "#e2e8f0",
-                      color: isActive ? "#065f46" : "#334155",
-                    }}
-                  >
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <button
-          type="button"
-          onClick={() =>
-            exportLeadsWithFormDataToCsv(
-              campaignLeads,
-              `${(campaign?.name || "campaign").replace(/\s+/g, "-").toLowerCase()}-forms.csv`
-            )
-          }
-          style={{
-            padding: "6px 12px",
-            borderRadius: 7,
-            border: "1px solid #0284c7",
-            background: "#f0f9ff",
-            color: "#0369a1",
-            fontWeight: 700,
-            fontSize: 12,
-            cursor: "pointer",
-          }}
-        >
-          Export CSV (With Form Data)
-        </button>
+        {SETTINGS_SECTIONS.map((sec) => {
+          const isActive = activeSection === sec.id;
+          const count = sectionCounts[sec.id];
+          return (
+            <button
+              key={sec.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveSection(sec.id)}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 8,
+                border: isActive ? "1px solid #047857" : "1px solid #cbd5e1",
+                background: isActive ? "#ecfdf5" : "#ffffff",
+                color: isActive ? "#047857" : "#334155",
+                fontWeight: isActive ? 700 : 600,
+                fontSize: 13,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <span>{sec.label}</span>
+              {typeof count === "number" && (
+                <span
+                  style={{
+                    padding: "1px 7px",
+                    borderRadius: 999,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background: isActive ? "#d1fae5" : "#e2e8f0",
+                    color: isActive ? "#065f46" : "#334155",
+                  }}
+                >
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {activeSection === "details" && (
@@ -692,7 +681,7 @@ export default function CampaignSettingsTab({
                 Hide phone numbers
               </div>
               <div>
-                <strong>{campaign.hide_phone_numbers ? "Enabled" : "Disabled"}</strong>
+                <strong>{campaign?.hide_phone_numbers ? "Enabled" : "Disabled"}</strong>
               </div>
 
               <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>
@@ -703,11 +692,11 @@ export default function CampaignSettingsTab({
               </div>
 
               <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>Auto Dial</div>
-              <div>{campaign.auto_dial ? "Enabled" : "Disabled"}</div>
+              <div>{campaign?.auto_dial ? "Enabled" : "Disabled"}</div>
 
               <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>Started At</div>
               <div>
-                {campaign.created_at
+                {campaign?.created_at
                   ? new Date(campaign.created_at).toLocaleString()
                   : "Active Campaign"}
               </div>
@@ -1295,7 +1284,9 @@ export default function CampaignSettingsTab({
                   gap: 8,
                 }}
               >
-                <strong style={{ fontSize: 12 }}>Add Field to &ldquo;{formName || "Form"}&rdquo;</strong>
+                <strong style={{ fontSize: 12 }}>
+                  Add Field to &ldquo;{formName || "Form"}&rdquo;
+                </strong>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
                     placeholder="Field label (e.g. Quantity, City)"
