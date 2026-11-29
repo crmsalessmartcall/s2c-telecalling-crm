@@ -155,6 +155,7 @@ export default function ProspectBrowseSection({
   onReload,
   onNotify,
   onDialLead,
+  onStartProspectCall,
   onPatchLeads,
   onDeleteLeads,
   onBulkAssign,
@@ -202,10 +203,26 @@ export default function ProspectBrowseSection({
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState([]);
 
-  const [bulkAction, setBulkAction] = useState("assign"); // "assign" | "disposition" | "delete"
+  const [bulkAction, setBulkAction] = useState("assign");
   const [bulkAssigneeId, setBulkAssigneeId] = useState("");
   const [bulkDisposition, setBulkDisposition] = useState("");
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
+
+  // Full Edit Page state for a selected prospect row
+  const [editingLead, setEditingLead] = useState(null);
+  const [editForm, setEditForm] = useState({
+    name: "",
+    phone: "",
+    email: "",
+    source: "",
+    status: "new",
+    disposition: "",
+    amount: "",
+    remark: "",
+    serial_number: "",
+    customFields: {},
+  });
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const projectById = useMemo(() => {
     const map = {};
@@ -389,6 +406,93 @@ export default function ProspectBrowseSection({
   const hasSelection = selectedIds.length > 0;
   const isDeleteBulk = bulkAction === "delete";
 
+  function openEditView(lead) {
+    if (!lead) return;
+    const cf = getCustomFields(lead);
+    const mappedCustom = {};
+    for (const item of callFields || []) {
+      if (item?.field_key) {
+        mappedCustom[item.field_key] = getLeadFieldValue(lead, item.field_key);
+      }
+    }
+    setEditingLead(lead);
+    setEditForm({
+      name: lead.name || "",
+      phone: lead.phone || "",
+      email: lead.email || "",
+      source: lead.source || "",
+      status: lead.status || "new",
+      disposition: lead.disposition || "",
+      amount: String(getLeadFieldValue(lead, "amount") || ""),
+      remark: String(getLeadFieldValue(lead, "remark") || lead.notes || ""),
+      serial_number: String(getLeadFieldValue(lead, "serial_number") || ""),
+      customFields: { ...cf, ...mappedCustom },
+    });
+  }
+
+  async function handleSaveEditedLead(e) {
+    e.preventDefault();
+    if (!editingLead?.id) return;
+    setSavingEdit(true);
+    try {
+      const mergedCustom = {
+        ...getCustomFields(editingLead),
+        ...editForm.customFields,
+        ...(editForm.amount !== "" ? { amount: editForm.amount } : {}),
+        ...(editForm.remark !== "" ? { remark: editForm.remark } : {}),
+        ...(editForm.serial_number !== "" ? { serial_number: editForm.serial_number } : {}),
+      };
+
+      const patchPayload = {
+        name: editForm.name.trim() || editingLead.name,
+        phone: editForm.phone.trim() || editingLead.phone,
+        email: editForm.email.trim() || null,
+        source: editForm.source.trim() || null,
+        status: editForm.status || "new",
+        disposition: editForm.disposition || null,
+        notes: editForm.remark.trim() || null,
+        amount: editForm.amount,
+        remark: editForm.remark,
+        serial_number: editForm.serial_number,
+        custom_fields: mergedCustom,
+      };
+
+      if (session?.access_token) {
+        await safeJsonFetch("/api/leads", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            id: editingLead.id,
+            lead_ids: [editingLead.id],
+            ...patchPayload,
+            ...(profile?.role === "super_admin" && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
+          }),
+        });
+      }
+
+      onPatchLeads?.([editingLead.id], patchPayload);
+      onNotify?.(`Updated details for ${patchPayload.name || patchPayload.phone}.`);
+      setEditingLead(null);
+      await onReload?.();
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  function handleCallRowClick(lead) {
+    if (!lead) return;
+    if (onStartProspectCall) {
+      onStartProspectCall(lead);
+      return;
+    }
+    onDialLead?.(lead);
+  }
+
   function toggleGroup(groupKey) {
     setOpenGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
   }
@@ -558,6 +662,293 @@ export default function ProspectBrowseSection({
     }
     downloadFilteredCsv(filteredLeads, userById, projectById);
     onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
+  }
+
+  // Dedicated Edit Page for a single prospect
+  if (editingLead) {
+    const editableCustomFields = (callFields || []).filter(
+      (cf) => !["amount", "remark", "serial_number"].includes(cf?.field_key)
+    );
+
+    return (
+      <section style={{ display: "grid", gap: 14 }}>
+        <div
+          style={{
+            padding: "12px 16px",
+            borderRadius: 10,
+            border: "1px solid #cbd5e1",
+            background: "#f8fafc",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
+              Edit Prospect — {editingLead.name || editingLead.phone}
+            </h3>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Update prospect fields below and save to return to Prospects Browse.
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setEditingLead(null)}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              color: "#334155",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            ← Back to Prospects Browse
+          </button>
+        </div>
+
+        <form
+          onSubmit={handleSaveEditedLead}
+          style={{
+            padding: 18,
+            borderRadius: 10,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            display: "grid",
+            gap: 14,
+          }}
+        >
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+              gap: 12,
+            }}
+          >
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Customer Name
+              <input
+                type="text"
+                required
+                value={editForm.name}
+                onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Phone Number
+              <input
+                type="tel"
+                required
+                value={editForm.phone}
+                onChange={(e) => setEditForm((f) => ({ ...f, phone: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Email
+              <input
+                type="email"
+                value={editForm.email}
+                onChange={(e) => setEditForm((f) => ({ ...f, email: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Source
+              <input
+                type="text"
+                value={editForm.source}
+                onChange={(e) => setEditForm((f) => ({ ...f, source: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Amount
+              <input
+                type="text"
+                value={editForm.amount}
+                onChange={(e) => setEditForm((f) => ({ ...f, amount: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Serial Number
+              <input
+                type="text"
+                value={editForm.serial_number}
+                onChange={(e) => setEditForm((f) => ({ ...f, serial_number: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Status
+              <select
+                value={editForm.status}
+                onChange={(e) => setEditForm((f) => ({ ...f, status: e.target.value }))}
+                style={filterInputStyle}
+              >
+                <option value="new">new</option>
+                <option value="contacted">contacted</option>
+                <option value="follow_up">follow_up</option>
+                <option value="converted">converted</option>
+                <option value="closed">closed</option>
+              </select>
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Disposition
+              <select
+                value={editForm.disposition}
+                onChange={(e) => setEditForm((f) => ({ ...f, disposition: e.target.value }))}
+                style={filterInputStyle}
+              >
+                <option value="">-- None --</option>
+                {(dispositions || []).map((d) => (
+                  <option key={d.id || d.name} value={d.name}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label
+              style={{
+                fontSize: 12.5,
+                fontWeight: 700,
+                color: "#334155",
+                gridColumn: "1 / -1",
+              }}
+            >
+              Remark / Notes
+              <input
+                type="text"
+                value={editForm.remark}
+                onChange={(e) => setEditForm((f) => ({ ...f, remark: e.target.value }))}
+                style={filterInputStyle}
+              />
+            </label>
+          </div>
+
+          {editableCustomFields.length > 0 && (
+            <div
+              style={{
+                paddingTop: 12,
+                borderTop: "1px solid #e2e8f0",
+                display: "grid",
+                gap: 10,
+              }}
+            >
+              <strong style={{ fontSize: 13, color: "#0f172a" }}>Campaign Custom Fields</strong>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {editableCustomFields.map((cf) => {
+                  const key = cf.field_key;
+                  const val = editForm.customFields?.[key] ?? "";
+                  return (
+                    <label
+                      key={cf.id || key}
+                      style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}
+                    >
+                      {cf.label || key}
+                      {cf.field_type === "select" ? (
+                        <select
+                          value={val}
+                          onChange={(e) =>
+                            setEditForm((f) => ({
+                              ...f,
+                              customFields: { ...f.customFields, [key]: e.target.value },
+                            }))
+                          }
+                          style={filterInputStyle}
+                        >
+                          <option value="">-- Select --</option>
+                          {(cf.options || []).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type={
+                            cf.field_type === "number"
+                              ? "number"
+                              : cf.field_type === "date"
+                              ? "date"
+                              : "text"
+                          }
+                          value={val}
+                          onChange={(e) =>
+                            setEditForm((f) => ({
+                              ...f,
+                              customFields: { ...f.customFields, [key]: e.target.value },
+                            }))
+                          }
+                          style={filterInputStyle}
+                        />
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
+            <button
+              type="submit"
+              disabled={savingEdit}
+              style={{
+                padding: "8px 16px",
+                borderRadius: 7,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              {savingEdit ? "Saving..." : "Save"}
+            </button>
+            <button
+              type="button"
+              disabled={savingEdit}
+              onClick={() => setEditingLead(null)}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#334155",
+                fontWeight: 600,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </section>
+    );
   }
 
   return (
@@ -899,7 +1290,7 @@ export default function ProspectBrowseSection({
                       <option value="all">All Dispositions</option>
                       <option value="__none__">No Disposition</option>
                       {(dispositions || []).map((d) => (
-                        <option key={d.id} value={d.name}>
+                        <option key={d.id || d.name} value={d.name}>
                           {d.name}
                         </option>
                       ))}
@@ -1160,7 +1551,7 @@ export default function ProspectBrowseSection({
               <th>Assigned To</th>
               <th>Status</th>
               <th>Disposition</th>
-              <th style={{ textAlign: "center" }}>Call</th>
+              <th style={{ textAlign: "center" }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -1232,23 +1623,42 @@ export default function ProspectBrowseSection({
                     </span>
                   </td>
                   <td>{lead.disposition || "—"}</td>
-                  <td style={{ textAlign: "center" }}>
-                    <button
-                      type="button"
-                      onClick={() => onDialLead?.(lead)}
-                      style={{
-                        padding: "5px 11px",
-                        borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Call
-                    </button>
+                  <td style={{ textAlign: "center", whiteSpace: "nowrap" }}>
+                    <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        onClick={() => openEditView(lead)}
+                        style={{
+                          padding: "5px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          color: "#0f172a",
+                          fontWeight: 600,
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Edit
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleCallRowClick(lead)}
+                        style={{
+                          padding: "5px 11px",
+                          borderRadius: 6,
+                          border: "1px solid #15803d",
+                          background: "#16a34a",
+                          color: "#ffffff",
+                          fontWeight: 700,
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Call
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -1396,7 +1806,7 @@ export default function ProspectBrowseSection({
               >
                 <option value="">-- Select Disposition --</option>
                 {(dispositions || []).map((d) => (
-                  <option key={d.id} value={d.name}>
+                  <option key={d.id || d.name} value={d.name}>
                     {d.name}
                   </option>
                 ))}
@@ -1455,3 +1865,33 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
+```[cite: 4, 14]
+
+---
+
+### 3. Wiring `onStartProspectCall` to `CampaignPendingCallsTab` (`mode="single"`)
+
+In your campaign detail container (`CampaignsSection.jsx`), connect `onStartProspectCall` so clicking **Call** on a prospect row sets `singleCallLead = lead` and renders `CampaignPendingCallsTab` in single-lead mode—without switching to the separate top-level Dialer tab[cite: 2, 13, 14]:
+
+```jsx
+<ProspectBrowseSection
+  {...existingProspectBrowseProps}
+  callFields={campaignConfig?.fields || []}
+  onStartProspectCall={(lead) => {
+    setSingleCallLead(lead);
+    setActiveSubTab("pending_calls");
+  }}
+/>
+
+{activeSubTab === "pending_calls" && (
+  <CampaignPendingCallsTab
+    {...existingPendingCallsProps}
+    mode={singleCallLead ? "single" : "pending"}
+    initialLead={singleCallLead}
+    onExitSingleCall={() => setSingleCallLead(null)}
+    onDialLead={(lead) => {
+      // Keep this strictly inside the single-lead calling workspace unless explicitly configured
+      onNotify?.(`Dialing ${lead.phone}...`);
+    }}
+  />
+)}
