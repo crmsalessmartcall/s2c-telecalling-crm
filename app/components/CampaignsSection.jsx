@@ -16,10 +16,47 @@ function isArchivedStatus(status) {
   return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
 }
 
-function isLeadClosed(lead) {
+function isFutureFollowUp(lead, nowMs = Date.now()) {
+  if (!lead?.follow_up_at) return false;
+  const ms = new Date(lead.follow_up_at).getTime();
+  return !Number.isNaN(ms) && ms > nowMs;
+}
+
+function isLeadCompletedOrClosed(lead, nowMs = Date.now()) {
+  if (hasFutureFollowUp(lead, nowMs)) return false;
   if (lead?.is_closed === true) return true;
   const st = String(lead?.status || "").toLowerCase();
-  return ["closed", "converted", "completed", "won", "lost"].includes(st);
+  if (["closed", "converted", "completed", "won", "lost"].includes(st)) {
+    return true;
+  }
+  const disp = String(lead?.disposition || "").trim().toLowerCase();
+  if (disp === "close" || disp === "closed") {
+    return true;
+  }
+  return false;
+}
+
+function hasFutureFollowUp(lead, nowMs = Date.now()) {
+  if (!lead?.follow_up_at) return false;
+  const ms = new Date(lead.follow_up_at).getTime();
+  return !Number.isNaN(ms) && ms > nowMs;
+}
+
+function isFollowUpCandidate(lead) {
+  const st = String(lead?.status || "").toLowerCase();
+  const disp = String(lead?.disposition || "").toLowerCase();
+  return Boolean(lead?.follow_up_at) || st === "follow_up" || disp.includes("call back");
+}
+
+function isFreshCandidate(lead) {
+  if (isFollowUpCandidate(lead)) return false;
+  const st = String(lead?.status || "new").toLowerCase();
+  return !lead?.last_called_at && !lead?.disposition && st === "new";
+}
+
+function isPendingCallQueueItem(lead) {
+  if (isLeadCompletedOrClosed(lead)) return false;
+  return isFollowUpCandidate(lead) || isFreshCandidate(lead);
 }
 
 function getSortTimestamp(item) {
@@ -66,12 +103,12 @@ export default function CampaignsSection({
 
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile?.role);
 
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
   const [activeCampaignTab, setActiveCampaignTab] = useState(
     isAgent ? "pending_calls" : "setting"
   );
   const [prospectsSubView, setProspectsSubView] = useState("browse"); // "browse" | "manage"
-  const [singleCallLead, setSingleCallLead] = useState(null);
 
   const [listTab, setListTab] = useState("active");
   const [searchQuery, setSearchQuery] = useState("");
@@ -91,6 +128,13 @@ export default function CampaignsSection({
   const [localDeletedLeadIds, setLocalDeletedLeadIds] = useState([]);
 
   useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     if (isAgent) {
       setActiveCampaignTab((prev) =>
         ["prospects", "pending_calls"].includes(prev) ? prev : "pending_calls"
@@ -101,10 +145,6 @@ export default function CampaignsSection({
   useEffect(() => {
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
-
-  useEffect(() => {
-    setSingleCallLead(null);
-  }, [selectedProjectId, activeCampaignTab]);
 
   // Campaigns visible to the logged-in agent (strictly Member campaigns or campaigns with allocated leads)
   const agentAllowedCampaignIds = useMemo(() => {
@@ -255,16 +295,17 @@ export default function CampaignsSection({
     return campaignLeads.filter((l) => l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
 
-  // Pending calls: agents only see their own assigned open leads here;
-  // unassigned open leads are claimed one by one when their assigned queue is exhausted.
+  // Only fresh and due/overdue follow-up leads that are not closed/completed
   const pendingCallLeads = useMemo(() => {
-    const open = campaignLeads.filter((l) => !isLeadClosed(l));
-    if (!isAgent || !profile?.id) return open;
-    return open.filter((l) => l.assigned_to === profile.id);
-  }, [campaignLeads, isAgent, profile?.id]);
+    const openCandidates = campaignLeads.filter(
+      (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
+    );
+    if (!isAgent || !profile?.id) return openCandidates;
+    return openCandidates.filter((l) => l.assigned_to === profile.id);
+  }, [campaignLeads, isAgent, profile?.id, nowTick]);
 
   const unassignedOpenLeads = useMemo(() => {
-    return campaignLeads.filter((l) => !isLeadClosed(l) && !l.assigned_to);
+    return campaignLeads.filter((l) => isPendingCallQueueItem(l) && !l.assigned_to);
   }, [campaignLeads]);
 
   const assignedMemberIds = useMemo(() => {
@@ -287,14 +328,12 @@ export default function CampaignsSection({
   );
 
   function openCampaign(projectId) {
-    setSingleCallLead(null);
     onSelectProject?.(projectId);
     setIsWorkspaceOpen(true);
     setActiveCampaignTab(isAgent ? "pending_calls" : "setting");
   }
 
   function backToCampaignList() {
-    setSingleCallLead(null);
     setIsWorkspaceOpen(false);
   }
 
@@ -354,13 +393,6 @@ export default function CampaignsSection({
     );
     await onReloadAll?.();
     return assignedLead;
-  }
-
-  // Opens single-lead calling workspace inside Pending Calls (never switches to top-level Dialer)
-  function handleOpenSingleProspectCall(lead) {
-    if (!lead) return;
-    setSingleCallLead(lead);
-    setActiveCampaignTab("pending_calls");
   }
 
   async function handleDialWithAutoAssign(lead) {
@@ -1097,10 +1129,7 @@ export default function CampaignsSection({
               type="button"
               role="tab"
               aria-selected={isSelected}
-              onClick={() => {
-                setSingleCallLead(null);
-                setActiveCampaignTab(tab.id);
-              }}
+              onClick={() => setActiveCampaignTab(tab.id)}
               style={{
                 padding: "9px 14px",
                 borderTopLeftRadius: 8,
@@ -1228,10 +1257,10 @@ export default function CampaignsSection({
               eligibleAssignees={campaignMemberUsers}
               leads={isAgent ? agentAllocatedLeads : campaignLeads}
               dispositions={effectiveCampaignConfig.dispositions}
+              forms={effectiveCampaignConfig.forms}
               callFields={effectiveCampaignConfig.fields}
               onReload={onReloadAll}
               onNotify={onNotify}
-              onStartProspectCall={handleOpenSingleProspectCall}
               onDialLead={handleDialWithAutoAssign}
               onPatchLeads={patchLeadsLocal}
               onDeleteLeads={deleteLeadsLocal}
@@ -1272,9 +1301,6 @@ export default function CampaignsSection({
           unassignedOpenLeads={unassignedOpenLeads}
           onAllocateNextUnassignedLead={allocateNextUnassignedLeadToCurrentUser}
           isAgent={isAgent}
-          mode={singleCallLead ? "single" : "pending"}
-          initialLead={singleCallLead}
-          onExitSingleCall={() => setSingleCallLead(null)}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
           onDialLead={handleDialWithAutoAssign}
