@@ -286,6 +286,8 @@ export default function ProspectBrowseSection({
   dispositions = [],
   forms = [],
   callFields = [],
+  initialCallLead = null,
+  onClearInitialCallLead,
   onReload,
   onNotify,
   onDialLead,
@@ -393,6 +395,16 @@ export default function ProspectBrowseSection({
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (!initialCallLead?.id) return;
+    setEditingLead(null);
+    setCallingLeadId(initialCallLead.id);
+    if (typeof onStartProspectCall === "function") {
+      onStartProspectCall(initialCallLead);
+    }
+    onClearInitialCallLead?.();
+  }, [initialCallLead, onClearInitialCallLead, onStartProspectCall]);
+
   const minAllowedFollowUpInput = useMemo(
     () => toLocalDateTimeInputValue(nowTick),
     [nowTick]
@@ -420,8 +432,11 @@ export default function ProspectBrowseSection({
 
   const activeCallingLead = useMemo(() => {
     if (!callingLeadId) return null;
-    return (leads || []).find((l) => l.id === callingLeadId) || null;
-  }, [leads, callingLeadId]);
+    const found = (leads || []).find((l) => l.id === callingLeadId) || null;
+    if (found) return found;
+    if (initialCallLead?.id === callingLeadId) return initialCallLead;
+    return null;
+  }, [leads, callingLeadId, initialCallLead]);
 
   useEffect(() => {
     if (!activeCallingLead) return;
@@ -829,8 +844,7 @@ export default function ProspectBrowseSection({
     if (!activeCallingLead || !phoneToDial) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    onDialLead?.({ ...activeCallingLead, phone: phoneToDial });
-    onNotify?.(`Dialing ${phoneToDial}...`);
+    // Telephony integration placeholder: intentionally no-op / no dialer switch right now.
   }
 
   async function handleSaveSingleLeadCall() {
@@ -1663,7 +1677,7 @@ export default function ProspectBrowseSection({
                       }}
                     >
                       {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Calling ${primaryPhoneVal}...`
+                        ? `Dialing ${primaryPhoneVal} (Ready)`
                         : `Call ${primaryPhoneVal}`}
                     </button>
                   )}
@@ -1719,7 +1733,7 @@ export default function ProspectBrowseSection({
                   }}
                 >
                   {callPlacedForLead && callTargetPhone === secNum
-                    ? `Calling ${secNum}...`
+                    ? `Dialing ${secNum} (Ready)`
                     : `Call ${secNum}`}
                 </button>
               </div>
@@ -3352,4 +3366,3 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
-
