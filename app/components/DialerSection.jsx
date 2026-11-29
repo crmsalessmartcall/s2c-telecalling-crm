@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
 const PAGE_SIZE_OPTIONS = [10, 15, 25, 50, 100];
@@ -294,7 +294,7 @@ export default function DialerSection({
   onNotify,
 }) {
   const isAgent = profile?.role === "agent";
-  const canEditPrimaryPhone =
+  const canEditPrimaryPhoneBase =
     !isAgent &&
     ["admin", "super_admin", "tenant_admin", "manager"].includes(
       String(profile?.role || "").toLowerCase()
@@ -369,6 +369,8 @@ export default function DialerSection({
   const [validationError, setValidationError] = useState("");
   const [savingCall, setSavingCall] = useState(false);
 
+  const hydratedLeadSessionRef = useRef("");
+
   const [form, setForm] = useState({
     lead_id: "",
     phone: "",
@@ -422,8 +424,14 @@ export default function DialerSection({
     return () => clearInterval(timer);
   }, [form.callStartedAt]);
 
-  function hydrateWorkspaceFromLead(lead) {
+  function hydrateWorkspaceFromLead(lead, force = false) {
     if (!lead) return;
+    const sessionKey = `${lead.id || ""}:${lead.project_id || lead.campaign_id || ""}`;
+    if (!force && sessionKey && hydratedLeadSessionRef.current === sessionKey) {
+      return;
+    }
+    hydratedLeadSessionRef.current = sessionKey;
+
     const cf = getCustomFields(lead);
     const nextEdits = {};
     for (const item of callFields || []) {
@@ -474,17 +482,21 @@ export default function DialerSection({
 
   useEffect(() => {
     if (!initialDialLead) return;
-    const leadHidePhone = Boolean(projectById[initialDialLead.project_id]?.hide_phone_numbers);
+    const leadHidePhone = Boolean(
+      projectById[initialDialLead.project_id || initialDialLead.campaign_id]
+        ?.hide_phone_numbers
+    );
     setQueueActive(false);
     setQueueLeadIds([]);
     setQueueIndex(0);
-    hydrateWorkspaceFromLead(initialDialLead);
+    hydrateWorkspaceFromLead(initialDialLead, true);
     onNotify?.(
       `Opened ${initialDialLead.name || "prospect"} (${
         leadHidePhone ? maskPhone(initialDialLead.phone) : initialDialLead.phone
       }).`
     );
     onClearInitialDialLead?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialDialLead, onClearInitialDialLead, onNotify, projectById]);
 
   const orderedCampaignIds = useMemo(() => {
@@ -551,13 +563,15 @@ export default function DialerSection({
 
   const activeCampaignId =
     currentLead?.project_id ||
+    currentLead?.campaign_id ||
     (orderedCampaignIds.length === 1 ? orderedCampaignIds[0] : "") ||
     selectedProjectId ||
     "";
   const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
+  const canEditPrimaryPhone = canEditPrimaryPhoneBase && !hidePhone;
 
   useEffect(() => {
-    const targetProjectId = currentLead?.project_id;
+    const targetProjectId = currentLead?.project_id || currentLead?.campaign_id;
     if (!targetProjectId || !session?.access_token) return;
 
     const projKey = String(targetProjectId);
@@ -595,6 +609,7 @@ export default function DialerSection({
     };
   }, [
     currentLead?.project_id,
+    currentLead?.campaign_id,
     session?.access_token,
     profile?.role,
     selectedTenantScope,
@@ -602,7 +617,7 @@ export default function DialerSection({
   ]);
 
   const campaignDispositions = useMemo(() => {
-    const targetProjectId = currentLead?.project_id;
+    const targetProjectId = currentLead?.project_id || currentLead?.campaign_id;
     if (!targetProjectId) return [];
     const projKey = String(targetProjectId);
 
@@ -619,7 +634,7 @@ export default function DialerSection({
     }
 
     return Array.from(mergedMap.values());
-  }, [dispositions, fetchedConfigByProject, currentLead?.project_id]);
+  }, [dispositions, fetchedConfigByProject, currentLead?.project_id, currentLead?.campaign_id]);
 
   const selectedDispositionObj = useMemo(
     () =>
@@ -642,7 +657,10 @@ export default function DialerSection({
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
     const targetLower = String(form.disposition).trim().toLowerCase();
-    const projKey = currentLead?.project_id ? String(currentLead.project_id) : "";
+    const projKey =
+      currentLead?.project_id || currentLead?.campaign_id
+        ? String(currentLead.project_id || currentLead.campaign_id)
+        : "";
     const allForms = [
       ...(forms || []),
       ...(projKey ? fetchedConfigByProject[projKey]?.forms || [] : []),
@@ -660,18 +678,25 @@ export default function DialerSection({
       }
     }
     return Array.from(deduped.values());
-  }, [forms, fetchedConfigByProject, form.disposition, currentLead?.project_id]);
+  }, [
+    forms,
+    fetchedConfigByProject,
+    form.disposition,
+    currentLead?.project_id,
+    currentLead?.campaign_id,
+  ]);
 
   const displayedCustomFields = useMemo(() => {
     const list = callFields || [];
-    if (!currentLead?.project_id) {
+    const leadProjId = currentLead?.project_id || currentLead?.campaign_id;
+    if (!leadProjId) {
       return list.filter((cf) => cf?.is_displayed !== false);
     }
     const scoped = list.filter(
-      (cf) => !cf.project_id || String(cf.project_id) === String(currentLead.project_id)
+      (cf) => !cf.project_id || String(cf.project_id) === String(leadProjId)
     );
     return (scoped.length > 0 ? scoped : list).filter((cf) => cf?.is_displayed !== false);
-  }, [callFields, currentLead?.project_id]);
+  }, [callFields, currentLead?.project_id, currentLead?.campaign_id]);
 
   const minFollowUpInput = useMemo(() => getFutureMinLocalInput(), [nowTick]);
 
@@ -748,7 +773,7 @@ export default function DialerSection({
     setQueueActive(true);
     setQueueLeadIds(orderedIds);
     setQueueIndex(safeIdx);
-    hydrateWorkspaceFromLead(targetLead);
+    hydrateWorkspaceFromLead(targetLead, true);
   }
 
   function handleStartQueue(e) {
@@ -767,6 +792,7 @@ export default function DialerSection({
   }
 
   function handleCancelWorkspace() {
+    hydratedLeadSessionRef.current = "";
     setQueueActive(false);
     setQueueLeadIds([]);
     setQueueIndex(0);
@@ -1023,7 +1049,7 @@ export default function DialerSection({
         const nextLead = remainingAfterSave[0];
         setQueueLeadIds(remainingAfterSave.map((l) => l.id));
         setQueueIndex(0);
-        hydrateWorkspaceFromLead(nextLead);
+        hydrateWorkspaceFromLead(nextLead, true);
         onNotify?.(
           `Saved. Next lead (1 of ${remainingAfterSave.length}): ${
             nextLead.name || nextLead.phone
@@ -1047,7 +1073,7 @@ export default function DialerSection({
   if (queueActive && currentLead) {
     const badge = getStatusBadgeStyle(currentLead?.status || form.status);
     const campaignNameForLead =
-      projectById[currentLead?.project_id]?.name ||
+      projectById[currentLead?.project_id || currentLead?.campaign_id]?.name ||
       projectById[activeCampaignId]?.name ||
       "Campaign";
 
@@ -1307,6 +1333,9 @@ export default function DialerSection({
                         key in customFieldEdits
                           ? customFieldEdits[key]
                           : getLeadFieldValue(currentLead, key);
+                      const isPhoneField =
+                        key === "phone" ||
+                        String(cf.label || "").toLowerCase().includes("phone");
 
                       return (
                         <div
@@ -1319,7 +1348,7 @@ export default function DialerSection({
                           }}
                         >
                           <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
-                          {isEditingThis ? (
+                          {isEditingThis && !(hidePhone && isPhoneField) ? (
                             <div
                               style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
                             >
@@ -1366,8 +1395,14 @@ export default function DialerSection({
                             <div
                               style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}
                             >
-                              <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                              {editable && (
+                              <span>
+                                {currentVal !== ""
+                                  ? hidePhone && isPhoneField
+                                    ? maskPhone(currentVal)
+                                    : String(currentVal)
+                                  : "N/A"}
+                              </span>
+                              {editable && !(hidePhone && isPhoneField) && (
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2338,8 +2373,11 @@ export default function DialerSection({
           <tbody>
             {paginatedQueueLeads.map((lead, idx) => {
               const isFu = isOverdueOrDueFollowUp(lead, nowTick);
-              const projName = projectById[lead.project_id]?.name || "—";
-              const rowHidePhone = Boolean(projectById[lead.project_id]?.hide_phone_numbers);
+              const projName =
+                projectById[lead.project_id || lead.campaign_id]?.name || "—";
+              const rowHidePhone = Boolean(
+                projectById[lead.project_id || lead.campaign_id]?.hide_phone_numbers
+              );
               return (
                 <Fragment key={lead.id}>
                   <tr
