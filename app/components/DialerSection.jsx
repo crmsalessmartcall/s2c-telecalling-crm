@@ -3,6 +3,15 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
+const PAGE_SIZE_OPTIONS = [10, 15, 25, 50, 100];
+const MAX_PAGE_SIZE = 100;
+
+function sanitizePageSize(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 10;
+  return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(num)));
+}
+
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
     ? lead.custom_fields
@@ -273,13 +282,17 @@ export default function DialerSection({
   );
 
   const [filter, setFilter] = useState(() => ({
-    campaignIds: allActiveIds.length > 0 ? allActiveIds : selectedProjectId ? [selectedProjectId] : [],
+    campaignIds:
+      allActiveIds.length > 0 ? allActiveIds : selectedProjectId ? [selectedProjectId] : [],
     customerName: "",
     phoneQuery: "",
     createdDate: "",
     callKind: "all",
     status: "all",
   }));
+
+  const [pageSize, setPageSize] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
 
   useEffect(() => {
     if (allActiveIds.length === 0) return;
@@ -290,6 +303,18 @@ export default function DialerSection({
       return { ...prev, campaignIds: [...allActiveIds] };
     });
   }, [allActiveIds]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    filter.campaignIds,
+    filter.customerName,
+    filter.phoneQuery,
+    filter.createdDate,
+    filter.callKind,
+    filter.status,
+    pageSize,
+  ]);
 
   const [queueActive, setQueueActive] = useState(false);
   const [queueLeadIds, setQueueLeadIds] = useState([]);
@@ -393,6 +418,7 @@ export default function DialerSection({
     setDynamicFormValues({});
     setValidationError("");
 
+    // Always clear disposition & follow-up so previous campaign's disposition never carries forward
     setForm({
       lead_id: lead.id || "",
       phone: lead.phone || "",
@@ -400,7 +426,7 @@ export default function DialerSection({
       disposition: "",
       notes: "",
       duration_seconds: 0,
-      follow_up_at: lead.follow_up_at ? formatLocalInput(lead.follow_up_at) : "",
+      follow_up_at: "",
       custom_fields: { ...cf },
       callStartedAt: null,
     });
@@ -444,8 +470,17 @@ export default function DialerSection({
     ];
   }, [effectiveLeads, filter, nowTick, isAgent, profile?.id, orderedCampaignIds]);
 
+  const effectivePageSize = sanitizePageSize(pageSize);
+  const totalQueuePages = Math.max(1, Math.ceil(computedQueueLeads.length / effectivePageSize));
+  const safeQueuePage = Math.min(currentPage, totalQueuePages);
+
+  const paginatedQueueLeads = useMemo(() => {
+    const start = (safeQueuePage - 1) * effectivePageSize;
+    return computedQueueLeads.slice(start, start + effectivePageSize);
+  }, [computedQueueLeads, safeQueuePage, effectivePageSize]);
+
   const queueLeads = useMemo(() => {
-    if (!queueActive) return computedQueueLeads;
+    if (!queueActive) return paginatedQueueLeads;
     const byId = new Map(effectiveLeads.map((l) => [l.id, l]));
     const activeIdsSet = new Set(queueLeadIds);
     const preserved = queueLeadIds
@@ -454,7 +489,15 @@ export default function DialerSection({
 
     const extras = computedQueueLeads.filter((l) => !activeIdsSet.has(l.id));
     return [...preserved, ...extras];
-  }, [queueActive, queueLeadIds, computedQueueLeads, effectiveLeads, filter, nowTick]);
+  }, [
+    queueActive,
+    queueLeadIds,
+    paginatedQueueLeads,
+    computedQueueLeads,
+    effectiveLeads,
+    filter,
+    nowTick,
+  ]);
 
   const currentLead = useMemo(() => {
     if (queueActive && queueLeads.length > 0) {
@@ -473,13 +516,15 @@ export default function DialerSection({
     "";
   const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
 
+  // Strictly match dispositions belonging to the current lead's campaign (project_id)
   const campaignDispositions = useMemo(() => {
     const all = dispositions || [];
-    if (!currentLead?.project_id) return all;
-    const specific = all.filter(
-      (d) => !d.project_id || String(d.project_id) === String(currentLead.project_id)
+    const targetProjectId = currentLead?.project_id;
+    if (!targetProjectId) return [];
+    const exactMatch = all.filter(
+      (d) => d.project_id && String(d.project_id) === String(targetProjectId)
     );
-    return specific.length > 0 ? specific : all;
+    return exactMatch;
   }, [dispositions, currentLead?.project_id]);
 
   const selectedDispositionObj = useMemo(
@@ -495,10 +540,17 @@ export default function DialerSection({
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
     return (forms || []).filter((fm) => {
+      if (
+        currentLead?.project_id &&
+        fm.project_id &&
+        String(fm.project_id) !== String(currentLead.project_id)
+      ) {
+        return false;
+      }
       const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
       return linked.includes(form.disposition);
     });
-  }, [forms, form.disposition]);
+  }, [forms, form.disposition, currentLead?.project_id]);
 
   const displayedCustomFields = useMemo(() => {
     const list = callFields || [];
@@ -571,13 +623,16 @@ export default function DialerSection({
       callKind: "all",
       status: "all",
     });
+    setPageSize(10);
+    setCurrentPage(1);
   }
 
-  function startCallingFromLead(startLead, fullQueueList = computedQueueLeads) {
-    const orderedIds = fullQueueList.map((l) => l.id);
+  function startCallingFromLead(startLead, batchQueueList = paginatedQueueLeads) {
+    const sourceList = batchQueueList.length > 0 ? batchQueueList : computedQueueLeads;
+    const orderedIds = sourceList.map((l) => l.id);
     const foundIdx = startLead ? orderedIds.indexOf(startLead.id) : 0;
     const safeIdx = foundIdx >= 0 ? foundIdx : 0;
-    const targetLead = fullQueueList[safeIdx] || startLead;
+    const targetLead = sourceList[safeIdx] || startLead;
     if (!targetLead) return;
 
     setQueueActive(true);
@@ -588,16 +643,16 @@ export default function DialerSection({
 
   function handleStartQueue(e) {
     e?.preventDefault?.();
-    if (computedQueueLeads.length === 0) {
+    if (paginatedQueueLeads.length === 0) {
       setQueueActive(false);
       setQueueLeadIds([]);
       setQueueIndex(0);
       onNotify?.("No pending leads match the selected campaigns and filter.");
       return;
     }
-    startCallingFromLead(computedQueueLeads[0], computedQueueLeads);
+    startCallingFromLead(paginatedQueueLeads[0], paginatedQueueLeads);
     onNotify?.(
-      `Started calling queue with ${computedQueueLeads.length} lead(s) (1 of ${computedQueueLeads.length}).`
+      `Started calling batch of ${paginatedQueueLeads.length} lead(s) (1 of ${paginatedQueueLeads.length}).`
     );
   }
 
@@ -760,7 +815,7 @@ export default function DialerSection({
         body: JSON.stringify({
           tenant_id:
             profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-          project_id: activeCampaignId || null,
+          project_id: currentLead?.project_id || activeCampaignId || null,
           lead_id: form.lead_id || currentLead?.id || null,
           phone: phoneToSave,
           status: form.status,
@@ -833,7 +888,7 @@ export default function DialerSection({
         setQueueLeadIds([]);
         setQueueIndex(0);
         handleCancelWorkspace();
-        onNotify?.("Saved. All pending calls in the selected queue are finished.");
+        onNotify?.("Saved. All calls in the active calling batch are finished.");
       } else {
         handleCancelWorkspace();
         onNotify?.("Saved call.");
@@ -1431,7 +1486,9 @@ export default function DialerSection({
           </div>
 
           <div style={{ display: "grid", gap: 6 }}>
-            <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Disposition</strong>
+            <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
+              Disposition ({campaignNameForLead})
+            </strong>
             {campaignDispositions.length > 0 ? (
               <div style={{ display: "grid", gap: 6 }}>
                 {campaignDispositions.map((disp) => {
@@ -1461,7 +1518,7 @@ export default function DialerSection({
               </div>
             ) : (
               <div style={{ fontSize: 12.5, color: "#64748b" }}>
-                No dispositions configured for this campaign.
+                No dispositions configured for {campaignNameForLead}.
               </div>
             )}
           </div>
@@ -1918,6 +1975,21 @@ export default function DialerSection({
             <option value="follow_up">follow_up</option>
           </select>
 
+          <label style={{ fontSize: 12, color: "#334155", display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span>Per page:</span>
+            <select
+              value={effectivePageSize}
+              onChange={(e) => setPageSize(sanitizePageSize(e.target.value))}
+              style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+            >
+              {PAGE_SIZE_OPTIONS.map((sz) => (
+                <option key={sz} value={sz}>
+                  {sz} records
+                </option>
+              ))}
+            </select>
+          </label>
+
           <button
             type="button"
             onClick={clearFilters}
@@ -1949,7 +2021,7 @@ export default function DialerSection({
               cursor: "pointer",
             }}
           >
-            ▶ Start Calling ({computedQueueLeads.length})
+            ▶ Start Calling ({paginatedQueueLeads.length})
           </button>
         </div>
       </form>
@@ -1974,7 +2046,7 @@ export default function DialerSection({
             </tr>
           </thead>
           <tbody>
-            {computedQueueLeads.map((lead, idx) => {
+            {paginatedQueueLeads.map((lead, idx) => {
               const isFu = isOverdueOrDueFollowUp(lead, nowTick);
               const projName = projectById[lead.project_id]?.name || "—";
               const rowHidePhone = Boolean(projectById[lead.project_id]?.hide_phone_numbers);
@@ -1983,7 +2055,7 @@ export default function DialerSection({
                   <tr
                     style={{
                       borderBottom:
-                        idx < computedQueueLeads.length - 1 ? "1px solid #f1f5f9" : "none",
+                        idx < paginatedQueueLeads.length - 1 ? "1px solid #f1f5f9" : "none",
                     }}
                   >
                     <td style={{ padding: "10px 14px", fontWeight: 600, color: "#0f172a" }}>
@@ -2026,7 +2098,7 @@ export default function DialerSection({
                     <td style={{ padding: "10px 14px", textAlign: "right" }}>
                       <button
                         type="button"
-                        onClick={() => startCallingFromLead(lead, computedQueueLeads)}
+                        onClick={() => startCallingFromLead(lead, paginatedQueueLeads)}
                         style={{
                           padding: "5px 12px",
                           borderRadius: 6,
@@ -2045,7 +2117,7 @@ export default function DialerSection({
                 </Fragment>
               );
             })}
-            {computedQueueLeads.length === 0 && (
+            {paginatedQueueLeads.length === 0 && (
               <tr>
                 <td colSpan="6" style={{ padding: 20, textAlign: "center", color: "#64748b" }}>
                   No pending calls match the selected campaigns and filters.
@@ -2055,6 +2127,59 @@ export default function DialerSection({
           </tbody>
         </table>
       </div>
+
+      {computedQueueLeads.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            fontSize: 13,
+            color: "#334155",
+          }}
+        >
+          <span>
+            Showing {(safeQueuePage - 1) * effectivePageSize + 1}–
+            {Math.min(safeQueuePage * effectivePageSize, computedQueueLeads.length)} of{" "}
+            {computedQueueLeads.length} (max {MAX_PAGE_SIZE} per page)
+          </span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button
+              type="button"
+              disabled={safeQueuePage <= 1}
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                cursor: safeQueuePage <= 1 ? "not-allowed" : "pointer",
+              }}
+            >
+              ← Prev
+            </button>
+            <span style={{ padding: "0 6px" }}>
+              Page <strong>{safeQueuePage}</strong> of <strong>{totalQueuePages}</strong>
+            </span>
+            <button
+              type="button"
+              disabled={safeQueuePage >= totalQueuePages}
+              onClick={() => setCurrentPage((p) => Math.min(totalQueuePages, p + 1))}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                cursor: safeQueuePage >= totalQueuePages ? "not-allowed" : "pointer",
+              }}
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
