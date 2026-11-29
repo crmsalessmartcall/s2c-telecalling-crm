@@ -44,6 +44,10 @@ function formatLocalInput(isoOrMs) {
   )}:${pad(d.getMinutes())}`;
 }
 
+function getFutureMinLocalInput() {
+  return formatLocalInput(Date.now() + 60 * 1000);
+}
+
 function formatDurationClock(totalSeconds) {
   const sec = Math.max(0, Number(totalSeconds || 0));
   const mins = Math.floor(sec / 60);
@@ -279,8 +283,8 @@ export default function DialerSection({
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [localLeadPatches, setLocalLeadPatches] = useState({});
-  const [fetchedDispositionsByProject, setFetchedDispositionsByProject] = useState({});
-  const [loadingDispositions, setLoadingDispositions] = useState(false);
+  const [fetchedConfigByProject, setFetchedConfigByProject] = useState({});
+  const [loadingConfig, setLoadingConfig] = useState(false);
 
   const allActiveIds = useMemo(
     () => (activeProjects || []).map((p) => p.id).filter(Boolean),
@@ -421,10 +425,13 @@ export default function DialerSection({
     setCustomFieldEdits(nextEdits);
     setEditingFieldKeys({});
     setExpandedHistoryIds({});
-    setDynamicFormValues({});
+    setDynamicFormValues(
+      cf.call_form_data && typeof cf.call_form_data === "object"
+        ? { ...cf.call_form_data }
+        : {}
+    );
     setValidationError("");
 
-    // Always clear disposition & follow-up so previous campaign's disposition never carries forward
     setForm({
       lead_id: lead.id || "",
       phone: lead.phone || "",
@@ -522,16 +529,15 @@ export default function DialerSection({
     "";
   const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
 
-  // Fetch dispositions for the active lead's project_id whenever a campaign changes
   useEffect(() => {
     const targetProjectId = currentLead?.project_id;
     if (!targetProjectId || !session?.access_token) return;
 
     const projKey = String(targetProjectId);
-    if (projKey in fetchedDispositionsByProject) return;
+    if (projKey in fetchedConfigByProject) return;
 
     let cancelled = false;
-    setLoadingDispositions(true);
+    setLoadingConfig(true);
 
     (async () => {
       try {
@@ -544,14 +550,16 @@ export default function DialerSection({
           headers: { Authorization: `Bearer ${session.access_token}` },
         });
         if (!cancelled && res.ok) {
-          const list = Array.isArray(res.data?.dispositions) ? res.data.dispositions : [];
-          setFetchedDispositionsByProject((prev) => ({
+          setFetchedConfigByProject((prev) => ({
             ...prev,
-            [projKey]: list,
+            [projKey]: {
+              dispositions: Array.isArray(res.data?.dispositions) ? res.data.dispositions : [],
+              forms: Array.isArray(res.data?.forms) ? res.data.forms : [],
+            },
           }));
         }
       } finally {
-        if (!cancelled) setLoadingDispositions(false);
+        if (!cancelled) setLoadingConfig(false);
       }
     })();
 
@@ -563,10 +571,9 @@ export default function DialerSection({
     session?.access_token,
     profile?.role,
     selectedTenantScope,
-    fetchedDispositionsByProject,
+    fetchedConfigByProject,
   ]);
 
-  // Strictly match dispositions belonging to the current lead's campaign
   const campaignDispositions = useMemo(() => {
     const targetProjectId = currentLead?.project_id;
     if (!targetProjectId) return [];
@@ -579,13 +586,13 @@ export default function DialerSection({
         if (key) mergedMap.set(String(key), d);
       }
     }
-    for (const d of fetchedDispositionsByProject[projKey] || []) {
+    for (const d of fetchedConfigByProject[projKey]?.dispositions || []) {
       const key = d?.id || d?.name;
       if (key) mergedMap.set(String(key), d);
     }
 
     return Array.from(mergedMap.values());
-  }, [dispositions, fetchedDispositionsByProject, currentLead?.project_id]);
+  }, [dispositions, fetchedConfigByProject, currentLead?.project_id]);
 
   const selectedDispositionObj = useMemo(
     () => campaignDispositions.find((d) => d.name === form.disposition) || null,
@@ -599,18 +606,25 @@ export default function DialerSection({
 
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
-    return (forms || []).filter((fm) => {
-      if (
-        currentLead?.project_id &&
-        fm.project_id &&
-        String(fm.project_id) !== String(currentLead.project_id)
-      ) {
-        return false;
+    const projKey = currentLead?.project_id ? String(currentLead.project_id) : "";
+    const allForms = [
+      ...(forms || []),
+      ...(projKey ? fetchedConfigByProject[projKey]?.forms || [] : []),
+    ];
+
+    const deduped = new Map();
+    for (const fm of allForms) {
+      if (!fm) continue;
+      if (projKey && fm.project_id && String(fm.project_id) !== projKey) {
+        continue;
       }
       const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
-      return linked.includes(form.disposition);
-    });
-  }, [forms, form.disposition, currentLead?.project_id]);
+      if (linked.includes(form.disposition)) {
+        deduped.set(String(fm.id || fm.name), fm);
+      }
+    }
+    return Array.from(deduped.values());
+  }, [forms, fetchedConfigByProject, form.disposition, currentLead?.project_id]);
 
   const displayedCustomFields = useMemo(() => {
     const list = callFields || [];
@@ -623,7 +637,7 @@ export default function DialerSection({
     return (scoped.length > 0 ? scoped : list).filter((cf) => cf?.is_displayed !== false);
   }, [callFields, currentLead?.project_id]);
 
-  const minFollowUpInput = useMemo(() => formatLocalInput(nowTick), [nowTick]);
+  const minFollowUpInput = useMemo(() => getFutureMinLocalInput(), [nowTick]);
 
   const leadHistory = useMemo(() => {
     if (!currentLead) return [];
@@ -770,10 +784,10 @@ export default function DialerSection({
   function handleDispositionChange(nextDispositionName) {
     const dispObj = campaignDispositions.find((d) => d.name === nextDispositionName);
     const needsFu = dispositionRequiresFollowUp(dispObj, nextDispositionName);
-    const nowLocal = formatLocalInput(Date.now());
+    const earliestFuture = getFutureMinLocalInput();
     setForm((prev) => {
       const nextFollowUp = needsFu
-        ? prev.follow_up_at && prev.follow_up_at >= nowLocal
+        ? prev.follow_up_at && prev.follow_up_at >= earliestFuture
           ? prev.follow_up_at
           : formatLocalInput(Date.now() + 24 * 60 * 60 * 1000)
         : "";
@@ -794,19 +808,21 @@ export default function DialerSection({
       return;
     }
 
+    const earliestFuture = getFutureMinLocalInput();
+
     if (showFollowUpInput && !form.follow_up_at) {
       setValidationError(
-        `Disposition "${form.disposition}" requires a follow-up date and time.`
+        `Disposition "${form.disposition}" requires a future follow-up date and time.`
       );
       return;
     }
 
     if (showFollowUpInput && form.follow_up_at) {
       const pickedMs = new Date(form.follow_up_at).getTime();
-      const minMs = new Date(formatLocalInput(Date.now())).getTime();
-      if (Number.isNaN(pickedMs) || pickedMs < minMs) {
+      if (Number.isNaN(pickedMs) || pickedMs <= Date.now()) {
+        setForm((prev) => ({ ...prev, follow_up_at: earliestFuture }));
         setValidationError(
-          "Backdated follow-ups are not allowed. Choose current time or a future time."
+          "Past or current follow-up times are not allowed. Select a future date and time."
         );
         return;
       }
@@ -854,14 +870,27 @@ export default function DialerSection({
         duration: `${duration}s`,
       };
 
+      const cleanedFormResponses = Object.fromEntries(
+        Object.entries(dynamicFormValues || {}).filter(
+          ([k, v]) => Boolean(k) && v !== undefined && v !== null && String(v).trim() !== ""
+        )
+      );
+
+      const mergedFormData = {
+        ...(existingCf.call_form_data && typeof existingCf.call_form_data === "object"
+          ? existingCf.call_form_data
+          : {}),
+        ...cleanedFormResponses,
+      };
+
       const mergedCustomFields = {
         ...existingCf,
         ...form.custom_fields,
         ...customFieldEdits,
         ...(extraNumbers.length > 0 ? { secondary_phones: extraNumbers } : {}),
         ...(form.notes.trim() ? { remark: form.notes.trim() } : {}),
-        ...(Object.keys(dynamicFormValues).length > 0
-          ? { call_form_data: dynamicFormValues }
+        ...(Object.keys(mergedFormData).length > 0
+          ? { call_form_data: mergedFormData, form_responses: mergedFormData }
           : {}),
         call_history: [newHistoryEntry, ...existingHistory],
       };
@@ -1549,7 +1578,7 @@ export default function DialerSection({
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
               Disposition ({campaignNameForLead})
             </strong>
-            {loadingDispositions && campaignDispositions.length === 0 ? (
+            {loadingConfig && campaignDispositions.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "#64748b" }}>
                 Loading dispositions for {campaignNameForLead}...
               </div>
@@ -1600,17 +1629,19 @@ export default function DialerSection({
               }}
             >
               <label style={{ fontSize: 12.5, fontWeight: 700, color: "#92400e" }}>
-                Follow-Up Date &amp; Time *
+                Future Follow-Up Date &amp; Time *
                 <input
                   type="datetime-local"
                   min={minFollowUpInput}
                   value={form.follow_up_at}
                   onChange={(e) => {
                     const picked = e.target.value;
-                    const earliest = formatLocalInput(Date.now());
+                    const earliest = getFutureMinLocalInput();
                     if (picked && picked < earliest) {
                       setForm((prev) => ({ ...prev, follow_up_at: earliest }));
-                      setValidationError("Backdated follow-ups are not allowed.");
+                      setValidationError(
+                        "Past or current follow-up times are blocked. Only future dates/times are allowed."
+                      );
                       return;
                     }
                     setValidationError("");
@@ -1695,29 +1726,32 @@ export default function DialerSection({
                     gap: 10,
                   }}
                 >
-                  {(fm.fields || []).map((ff) => (
-                    <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
-                      {ff.label}
-                      <input
-                        type={ff.field_type === "number" ? "number" : "text"}
-                        value={dynamicFormValues[ff.key] || ""}
-                        onChange={(e) =>
-                          setDynamicFormValues((prev) => ({
-                            ...prev,
-                            [ff.key]: e.target.value,
-                          }))
-                        }
-                        style={{
-                          width: "100%",
-                          marginTop: 4,
-                          padding: "6px 8px",
-                          borderRadius: 6,
-                          border: "1px solid #cbd5e1",
-                          background: "#ffffff",
-                        }}
-                      />
-                    </label>
-                  ))}
+                  {(fm.fields || []).map((ff) => {
+                    const fieldKey = ff.key || ff.name || ff.label;
+                    return (
+                      <label key={fieldKey} style={{ fontSize: 12, fontWeight: 600 }}>
+                        {ff.label || fieldKey}
+                        <input
+                          type={ff.field_type === "number" ? "number" : "text"}
+                          value={dynamicFormValues[fieldKey] || ""}
+                          onChange={(e) =>
+                            setDynamicFormValues((prev) => ({
+                              ...prev,
+                              [fieldKey]: e.target.value,
+                            }))
+                          }
+                          style={{
+                            width: "100%",
+                            marginTop: 4,
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            background: "#ffffff",
+                          }}
+                        />
+                      </label>
+                    );
+                  })}
                 </div>
               ))}
             </div>
