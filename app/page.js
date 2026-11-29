@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import PortalHeader from "@/app/components/PortalHeader";
+import FollowUpAlertsBanner from "@/app/components/FollowUpAlertsBanner";
 import TenantsSection from "@/app/components/TenantsSection";
 import CampaignsSection from "@/app/components/CampaignsSection";
 import FollowUpsSection from "@/app/components/FollowUpsSection";
@@ -558,6 +559,36 @@ export default function HomePage() {
     [profile, session?.access_token]
   );
 
+  const handleOpenFollowUpLead = useCallback(
+    async (lead) => {
+      if (!lead) return;
+      if (
+        lead.project_id &&
+        String(lead.project_id) !== String(selectedProjectIdRef.current) &&
+        session?.access_token
+      ) {
+        selectedProjectIdRef.current = lead.project_id;
+        setSelectedProjectId(lead.project_id);
+        await loadCampaignAndLeadsData(
+          session.access_token,
+          profile,
+          lead.project_id,
+          profile?.role === "super_admin" ? selectedTenantScopeRef.current : ""
+        );
+      }
+
+      if (profile?.role === "agent" && allowedTabs.includes("Dialer")) {
+        setDialLeadRequest(lead);
+        setActiveTab("Dialer");
+      } else if (allowedTabs.includes("Follow-Ups")) {
+        setActiveTab("Follow-Ups");
+      } else if (allowedTabs.includes("Campaigns")) {
+        setActiveTab("Campaigns");
+      }
+    },
+    [allowedTabs, loadCampaignAndLeadsData, profile, session?.access_token]
+  );
+
   async function handleLogin(e) {
     e.preventDefault();
     setAuthError("");
@@ -701,6 +732,20 @@ export default function HomePage() {
           }}
         >
           {statusMessage}
+        </div>
+      )}
+
+      {profile.role !== "platform_ops" && (
+        <div style={{ marginBottom: 16 }}>
+          <FollowUpAlertsBanner
+            profile={profile}
+            leads={scopedLeads}
+            teamUsers={teamUsers}
+            activeProjects={activeProjects}
+            selectedProjectId={selectedProjectId}
+            managerAutoDismissMs={60000}
+            onOpenFollowUpLead={handleOpenFollowUpLead}
+          />
         </div>
       )}
 
