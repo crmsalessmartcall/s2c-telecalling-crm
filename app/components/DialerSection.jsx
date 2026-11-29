@@ -262,8 +262,9 @@ export default function DialerSection({
     [activeProjects]
   );
 
+  // Default to all active campaigns so multi-campaign queue totals render immediately
   const [filter, setFilter] = useState(() => ({
-    campaignIds: selectedProjectId ? [selectedProjectId] : allActiveIds,
+    campaignIds: allActiveIds.length > 0 ? allActiveIds : selectedProjectId ? [selectedProjectId] : [],
     customerName: "",
     phoneQuery: "",
     createdDate: "",
@@ -272,13 +273,14 @@ export default function DialerSection({
   }));
 
   useEffect(() => {
+    if (allActiveIds.length === 0) return;
     setFilter((prev) => {
-      if (prev.campaignIds && prev.campaignIds.length > 0) return prev;
-      if (selectedProjectId) return { ...prev, campaignIds: [selectedProjectId] };
-      if (allActiveIds.length > 0) return { ...prev, campaignIds: allActiveIds };
-      return prev;
+      const existing = Array.isArray(prev.campaignIds) ? prev.campaignIds : [];
+      const validExisting = existing.filter((id) => allActiveIds.includes(id));
+      if (validExisting.length > 0) return prev;
+      return { ...prev, campaignIds: [...allActiveIds] };
     });
-  }, [selectedProjectId, allActiveIds]);
+  }, [allActiveIds]);
 
   const [queueActive, setQueueActive] = useState(false);
   const [queueLeadIds, setQueueLeadIds] = useState([]);
@@ -418,13 +420,6 @@ export default function DialerSection({
     return allActiveIds;
   }, [filter.campaignIds, allActiveIds]);
 
-  /**
-   * Combined pending queue across selected campaigns:
-   * - Filters by selected campaigns, customer name, phone, created date, call kind, and status
-   *   (no disposition filter since each campaign has different dispositions).
-   * - For agents: orders assigned leads first (round-robin across selected campaigns),
-   *   followed by unassigned leads (round-robin across selected campaigns).
-   */
   const computedQueueLeads = useMemo(() => {
     const filtered = effectiveLeads.filter((l) => matchesFilter(l, filter, nowTick));
 
@@ -449,7 +444,6 @@ export default function DialerSection({
       .map((id) => byId.get(id))
       .filter((l) => l && matchesFilter(l, filter, nowTick));
 
-    // Incorporate any newly matching follow-up leads dynamically
     const extras = computedQueueLeads.filter((l) => !activeIdsSet.has(l.id));
     return [...preserved, ...extras];
   }, [queueActive, queueLeadIds, computedQueueLeads, effectiveLeads, filter, nowTick]);
@@ -725,7 +719,6 @@ export default function DialerSection({
         ? "contacted"
         : currentLead?.status || "contacted";
 
-      // If agent is calling an unassigned lead, allocate it to the agent upon saving
       const shouldAllocateToMe =
         Boolean(currentLead?.id) && isAgent && profile?.id && !currentLead?.assigned_to;
       const nextAssignedTo = shouldAllocateToMe
@@ -846,7 +839,6 @@ export default function DialerSection({
     }
   }
 
-  // Active Calling Session UI (matches Pending Calls calling layout)
   if (queueActive && currentLead) {
     const badge = getStatusBadgeStyle(currentLead?.status || form.status);
     const campaignNameForLead =
@@ -952,7 +944,6 @@ export default function DialerSection({
             {leadNameVal || currentLead.name || "Prospect"}
           </h3>
 
-          {/* Prospect details */}
           <div
             style={{
               border: "1px solid #bbf7d0",
@@ -1173,7 +1164,6 @@ export default function DialerSection({
             </div>
           </div>
 
-          {/* History directly under Prospect details */}
           <div style={{ display: "grid", gap: 6 }}>
             <div
               style={{
@@ -1269,7 +1259,6 @@ export default function DialerSection({
             )}
           </div>
 
-          {/* Call section */}
           <div style={{ display: "grid", gap: 8 }}>
             <div
               style={{
@@ -1437,7 +1426,6 @@ export default function DialerSection({
             )}
           </div>
 
-          {/* Disposition radio options */}
           <div style={{ display: "grid", gap: 6 }}>
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Disposition</strong>
             {campaignDispositions.length > 0 ? (
@@ -1474,7 +1462,6 @@ export default function DialerSection({
             )}
           </div>
 
-          {/* Follow-up date & time when follow-up disposition is chosen */}
           {showFollowUpInput && (
             <div
               style={{
@@ -1562,7 +1549,6 @@ export default function DialerSection({
             </div>
           )}
 
-          {/* Dynamic form linked to selected disposition */}
           {matchedForms.length > 0 && (
             <div
               style={{
@@ -1612,7 +1598,6 @@ export default function DialerSection({
             </div>
           )}
 
-          {/* Remark */}
           <div style={{ display: "grid", gap: 6 }}>
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Remark</strong>
             <input
@@ -1647,7 +1632,6 @@ export default function DialerSection({
             </div>
           )}
 
-          {/* Save & Next Call / Save & Stop / Cancel */}
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <button
               type="button"
@@ -1707,7 +1691,6 @@ export default function DialerSection({
     );
   }
 
-  // Pending-Calls-Style Queue & Filter View (Multi-Campaign)
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <div
@@ -1767,7 +1750,6 @@ export default function DialerSection({
         </div>
       </div>
 
-      {/* Multi-Campaign Selection & Pending-Calls-Style Filter (No Disposition Filter) */}
       <form
         onSubmit={handleStartQueue}
         style={{
@@ -1968,7 +1950,6 @@ export default function DialerSection({
         </div>
       </form>
 
-      {/* Pending Records Table (like Pending Calls) */}
       <div
         style={{
           border: "1px solid #e2e8f0",
