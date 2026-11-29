@@ -257,7 +257,15 @@ function CampaignSettingsPanel({
           gap: 10,
         }}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
           <div>
             <strong style={{ fontSize: 14, color: "#0f172a" }}>Campaign &amp; Dialer Privacy Setting</strong>
             <div style={{ fontSize: 12, color: "#64748b" }}>
@@ -765,6 +773,8 @@ export default function CampaignsSection({
   const [localClonedCampaigns, setLocalClonedCampaigns] = useState([]);
   const [localMemberMap, setLocalMemberMap] = useState({});
   const [campaignConfigsById, setCampaignConfigsById] = useState({});
+  const [deletedFormIdsByProject, setDeletedFormIdsByProject] = useState({});
+  const [formOverridesByProject, setFormOverridesByProject] = useState({});
   const [localLeadPatches, setLocalLeadPatches] = useState({});
   const [localDeletedLeadIds, setLocalDeletedLeadIds] = useState([]);
 
@@ -988,19 +998,44 @@ export default function CampaignsSection({
         : (dispositions || []).filter(
             (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(selectedProjectId)
           );
-    const baseForms =
+
+    const rawForms =
       stored?.forms !== undefined
         ? stored.forms
         : (forms || []).filter(
             (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(selectedProjectId)
           );
 
+    const deletedFormSet = new Set(
+      (deletedFormIdsByProject[String(selectedProjectId)] || []).map(String)
+    );
+    const overridesList = formOverridesByProject[String(selectedProjectId)] || [];
+    const overrideById = new Map(overridesList.map((f) => [String(f.id), f]));
+
+    const mergedFormsMap = new Map();
+    for (const fm of rawForms) {
+      if (!fm?.id || deletedFormSet.has(String(fm.id))) continue;
+      mergedFormsMap.set(String(fm.id), overrideById.get(String(fm.id)) || fm);
+    }
+    for (const ov of overridesList) {
+      if (!ov?.id || deletedFormSet.has(String(ov.id))) continue;
+      mergedFormsMap.set(String(ov.id), ov);
+    }
+
     return {
       fields: baseFields,
       dispositions: baseDisps,
-      forms: baseForms,
+      forms: Array.from(mergedFormsMap.values()),
     };
-  }, [selectedProjectId, callFields, dispositions, forms, campaignConfigsById]);
+  }, [
+    selectedProjectId,
+    callFields,
+    dispositions,
+    forms,
+    campaignConfigsById,
+    deletedFormIdsByProject,
+    formOverridesByProject,
+  ]);
 
   const campaignLeads = useMemo(() => {
     if (!selectedProjectId) return [];
@@ -1467,13 +1502,20 @@ export default function CampaignsSection({
       fields: Array.isArray(formPayload.fields) ? formPayload.fields : [],
     };
 
-    updateCampaignConfigState(projectId, (curr) => {
-      const list = curr.forms || [];
-      const exists = list.some((fm) => String(fm?.id) === String(normalizedForm.id));
-      const nextForms = exists
-        ? list.map((fm) => (String(fm?.id) === String(normalizedForm.id) ? normalizedForm : fm))
-        : [...list, normalizedForm];
-      return { ...curr, forms: nextForms };
+    const pidKey = String(projectId);
+    setDeletedFormIdsByProject((prev) => ({
+      ...prev,
+      [pidKey]: (prev[pidKey] || []).filter((id) => String(id) !== String(normalizedForm.id)),
+    }));
+    setFormOverridesByProject((prev) => {
+      const existingList = prev[pidKey] || [];
+      const exists = existingList.some((fm) => String(fm?.id) === String(normalizedForm.id));
+      const nextList = exists
+        ? existingList.map((fm) =>
+            String(fm?.id) === String(normalizedForm.id) ? normalizedForm : fm
+          )
+        : [...existingList, normalizedForm];
+      return { ...prev, [pidKey]: nextList };
     });
 
     if (session?.access_token) {
@@ -1501,15 +1543,27 @@ export default function CampaignsSection({
 
   async function handleDeleteFormConfig(projectId, formId) {
     if (!projectId || !formId) return;
+    const pidKey = String(projectId);
+    const idStr = String(formId);
+
+    setDeletedFormIdsByProject((prev) => ({
+      ...prev,
+      [pidKey]: Array.from(new Set([...(prev[pidKey] || []), idStr])),
+    }));
+    setFormOverridesByProject((prev) => ({
+      ...prev,
+      [pidKey]: (prev[pidKey] || []).filter((fm) => String(fm?.id) !== idStr),
+    }));
     updateCampaignConfigState(projectId, (curr) => ({
       ...curr,
-      forms: (curr.forms || []).filter((fm) => String(fm?.id) !== String(formId)),
+      forms: (curr.forms || []).filter((fm) => String(fm?.id) !== idStr),
     }));
+
     if (session?.access_token) {
       const params = new URLSearchParams({
-        project_id: String(projectId),
+        project_id: pidKey,
         type: "form",
-        id: String(formId),
+        id: idStr,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
