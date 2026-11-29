@@ -75,6 +75,7 @@ export default function CampaignsSection({
   tenants = [],
   teamUsers = [],
   campaignMembers = [],
+  canDeleteProject: canDeleteProjectProp,
   selectedTenantScope,
   onChangeTenantScope,
   activeProjects = [],
@@ -84,11 +85,16 @@ export default function CampaignsSection({
   projectsCountAll = 0,
   callFields = [],
   dispositions = [],
+  forms = [],
   leads = [],
   callLogs = [],
+  initialCallLead = null,
+  onClearInitialCallLead,
   onReloadAll,
   onNotify,
   onDialLead,
+  downloadLeadCsvSample,
+  buildIngestCurlSample,
 }) {
   const isAgent = profile?.role === "agent";
 
@@ -101,7 +107,10 @@ export default function CampaignsSection({
     "team_leader",
   ].includes(profile?.role);
 
-  const canDeleteProject = DELETE_PROJECT_ROLES.has(profile?.role);
+  const canDeleteProject =
+    typeof canDeleteProjectProp === "boolean"
+      ? canDeleteProjectProp
+      : DELETE_PROJECT_ROLES.has(profile?.role);
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
@@ -141,6 +150,19 @@ export default function CampaignsSection({
       );
     }
   }, [isAgent]);
+
+  useEffect(() => {
+    if (!initialCallLead?.id) return;
+    if (
+      initialCallLead.project_id &&
+      String(initialCallLead.project_id) !== String(selectedProjectId)
+    ) {
+      onSelectProject?.(initialCallLead.project_id);
+    }
+    setProspectsSubView("browse");
+    setActiveCampaignTab("prospects");
+    setIsWorkspaceOpen(true);
+  }, [initialCallLead, selectedProjectId, onSelectProject]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -257,7 +279,7 @@ export default function CampaignsSection({
       return {
         fields: callFields || [],
         dispositions: dispositions || [],
-        forms: [],
+        forms: forms || [],
       };
     }
     const stored = campaignConfigsById[selectedProjectId];
@@ -271,13 +293,17 @@ export default function CampaignsSection({
         : (dispositions || []).filter(
             (d) => !d.project_id || d.project_id === selectedProjectId
           );
+    const baseForms =
+      stored?.forms !== undefined
+        ? stored.forms
+        : (forms || []).filter((fm) => !fm.project_id || fm.project_id === selectedProjectId);
 
     return {
       fields: baseFields,
       dispositions: baseDisps,
-      forms: stored?.forms || [],
+      forms: baseForms,
     };
-  }, [selectedProjectId, callFields, dispositions, campaignConfigsById]);
+  }, [selectedProjectId, callFields, dispositions, forms, campaignConfigsById]);
 
   const campaignLeads = useMemo(() => {
     if (!selectedProjectId) return [];
@@ -334,6 +360,7 @@ export default function CampaignsSection({
   }
 
   function backToCampaignList() {
+    onClearInitialCallLead?.();
     setIsWorkspaceOpen(false);
   }
 
@@ -651,7 +678,7 @@ export default function CampaignsSection({
         dispositions: (dispositions || []).filter(
           (d) => !d.project_id || d.project_id === projectId
         ),
-        forms: [],
+        forms: (forms || []).filter((fm) => !fm.project_id || fm.project_id === projectId),
       };
       const next = typeof updater === "function" ? updater(current) : { ...current, ...updater };
       return { ...prev, [projectId]: next };
@@ -1259,6 +1286,8 @@ export default function CampaignsSection({
               dispositions={effectiveCampaignConfig.dispositions}
               forms={effectiveCampaignConfig.forms}
               callFields={effectiveCampaignConfig.fields}
+              initialCallLead={initialCallLead}
+              onClearInitialCallLead={onClearInitialCallLead}
               onReload={onReloadAll}
               onNotify={onNotify}
               onDialLead={handleDialWithAutoAssign}
@@ -1284,6 +1313,8 @@ export default function CampaignsSection({
               onDialLead={handleDialWithAutoAssign}
               onPatchLeads={patchLeadsLocal}
               onDeleteLeads={deleteLeadsLocal}
+              downloadLeadCsvSample={downloadLeadCsvSample}
+              buildIngestCurlSample={buildIngestCurlSample}
             />
           )}
         </div>
@@ -1303,7 +1334,11 @@ export default function CampaignsSection({
           isAgent={isAgent}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
-          onDialLead={handleDialWithAutoAssign}
+          onDialLead={async (lead) => {
+            setProspectsSubView("browse");
+            setActiveCampaignTab("prospects");
+            await handleDialWithAutoAssign(lead);
+          }}
         />
       )}
     </section>
