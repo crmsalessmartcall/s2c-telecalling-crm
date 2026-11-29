@@ -98,7 +98,7 @@ function dispositionRequiresFollowUp(dispObj, dispName) {
   );
 }
 
-function getLeadHistory(lead) {
+function getLeadHistory(lead, matchingLogs = []) {
   const cf = getCustomFields(lead);
   const rawList = Array.isArray(lead?.call_history)
     ? lead.call_history
@@ -113,6 +113,19 @@ function getLeadHistory(lead) {
       disposition: entry?.disposition || "—",
       comment: entry?.comment || entry?.remark || entry?.notes || "—",
       duration: entry?.duration || entry?.call_duration || "—",
+    }));
+  }
+
+  if (Array.isArray(matchingLogs) && matchingLogs.length > 0) {
+    return matchingLogs.map((c, idx) => ({
+      id: c?.id || `log-${idx}`,
+      timestamp: c?.created_at || "",
+      disposition: c?.disposition || c?.status || "—",
+      comment: c?.notes || c?.remark || "—",
+      duration:
+        c?.duration_seconds !== undefined && c?.duration_seconds !== null
+          ? `${c.duration_seconds}s`
+          : "—",
     }));
   }
 
@@ -131,7 +144,7 @@ function getLeadHistory(lead) {
   return [];
 }
 
-function matchesFilter(lead, filter, userById, nowMs) {
+function matchesFilter(lead, filter, nowMs) {
   if (isLeadClosedOrDone(lead)) return false;
 
   if (Array.isArray(filter.campaignIds) && filter.campaignIds.length > 0) {
@@ -139,17 +152,28 @@ function matchesFilter(lead, filter, userById, nowMs) {
     if (!allowed.has(String(lead.project_id || ""))) return false;
   }
 
-  if (filter.status !== "all" && (lead.status || "new") !== filter.status) return false;
-
-  if (filter.disposition !== "all") {
-    if (filter.disposition === "__none__" && lead.disposition) return false;
-    if (
-      filter.disposition !== "__none__" &&
-      (lead.disposition || "") !== filter.disposition
-    ) {
-      return false;
-    }
+  if (filter.customerName && filter.customerName.trim()) {
+    const nameNeedle = filter.customerName.trim().toLowerCase();
+    const leadName = String(lead.name || "").toLowerCase();
+    if (!leadName.includes(nameNeedle)) return false;
   }
+
+  if (filter.phoneQuery && filter.phoneQuery.trim()) {
+    const phoneNeedle = filter.phoneQuery.trim().toLowerCase();
+    const digitsNeedle = phoneNeedle.replace(/\D/g, "");
+    const rawPhone = String(lead.phone || "").toLowerCase();
+    const rawDigits = rawPhone.replace(/\D/g, "");
+    const matchesText = rawPhone.includes(phoneNeedle);
+    const matchesDigits = digitsNeedle.length > 0 && rawDigits.includes(digitsNeedle);
+    if (!matchesText && !matchesDigits) return false;
+  }
+
+  if (filter.createdDate) {
+    const createdIso = lead.created_at ? formatLocalInput(lead.created_at).slice(0, 10) : "";
+    if (createdIso !== filter.createdDate) return false;
+  }
+
+  if (filter.status !== "all" && (lead.status || "new") !== filter.status) return false;
 
   const isFresh = isFreshLead(lead, nowMs);
   const isFollowup = isFollowUpDueOrActive(lead, nowMs);
@@ -158,22 +182,11 @@ function matchesFilter(lead, filter, userById, nowMs) {
   if (filter.callKind === "followup" && !isFollowup) return false;
   if (filter.callKind === "fresh_and_followup" && !isFresh && !isFollowup) return false;
 
-  if (filter.paramKey && filter.paramValue.trim()) {
-    const needle = filter.paramValue.trim().toLowerCase();
-    if (filter.paramKey === "user_id") {
-      const uid = String(userById?.[lead.assigned_to]?.user_id || "").toLowerCase();
-      if (!uid.includes(needle)) return false;
-    } else {
-      const val = getLeadFieldValue(lead, filter.paramKey);
-      if (!String(val).toLowerCase().includes(needle)) return false;
-    }
-  }
-
   return true;
 }
 
 /**
- * Interleaves leads in round-robin order across campaigns:
+ * Interleaves leads in round-robin order across selected campaigns:
  * 1st from Campaign A, 1st from Campaign B, 1st from Campaign C,
  * then 2nd from each, and continues through remaining leads of any campaign.
  */
@@ -251,11 +264,11 @@ export default function DialerSection({
 
   const [filter, setFilter] = useState(() => ({
     campaignIds: selectedProjectId ? [selectedProjectId] : allActiveIds,
-    status: "all",
-    disposition: "all",
+    customerName: "",
+    phoneQuery: "",
+    createdDate: "",
     callKind: "all",
-    paramKey: "",
-    paramValue: "",
+    status: "all",
   }));
 
   useEffect(() => {
@@ -272,10 +285,13 @@ export default function DialerSection({
   const [queueIndex, setQueueIndex] = useState(0);
   const [liveSeconds, setLiveSeconds] = useState(0);
 
-  // Single-lead workspace state inside Dialer
+  // Pending-calls-style calling workspace state
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [primaryPhoneVal, setPrimaryPhoneVal] = useState("");
+  const [extraNumbers, setExtraNumbers] = useState([]);
+  const [addingPhone, setAddingPhone] = useState(false);
+  const [newExtraPhoneVal, setNewExtraPhoneVal] = useState("");
   const [editingPrimaryPhone, setEditingPrimaryPhone] = useState(false);
   const [callPlacedLocal, setCallPlacedLocal] = useState(false);
   const [customFieldEdits, setCustomFieldEdits] = useState({});
@@ -305,14 +321,6 @@ export default function DialerSection({
         ...(localLeadPatches[l.id] || {}),
       }));
   }, [leads, localLeadPatches]);
-
-  const userById = useMemo(() => {
-    const map = {};
-    for (const u of teamUsers || []) {
-      map[u.id] = u;
-    }
-    return map;
-  }, [teamUsers]);
 
   const projectById = useMemo(() => {
     const map = {};
@@ -355,9 +363,18 @@ export default function DialerSection({
         nextEdits[item.field_key] = getLeadFieldValue(lead, item.field_key);
       }
     }
+    const altNumbers = Array.isArray(cf?.secondary_phones)
+      ? cf.secondary_phones.filter(Boolean)
+      : cf?.secondary_phone
+      ? [cf.secondary_phone]
+      : [];
+
     setLeadNameVal(lead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(lead.phone || "");
+    setExtraNumbers(altNumbers);
+    setAddingPhone(false);
+    setNewExtraPhoneVal("");
     setEditingPrimaryPhone(false);
     setCallPlacedLocal(false);
     setCustomFieldEdits(nextEdits);
@@ -370,8 +387,8 @@ export default function DialerSection({
       lead_id: lead.id || "",
       phone: lead.phone || "",
       status: "connected",
-      disposition: lead.disposition || "",
-      notes: lead.notes || "",
+      disposition: "",
+      notes: "",
       duration_seconds: 0,
       follow_up_at: lead.follow_up_at ? formatLocalInput(lead.follow_up_at) : "",
       custom_fields: { ...cf },
@@ -386,34 +403,13 @@ export default function DialerSection({
     setQueueLeadIds([]);
     setQueueIndex(0);
     hydrateWorkspaceFromLead(initialDialLead);
-    setForm((prev) => ({
-      ...prev,
-      status: "connected",
-      callStartedAt: new Date().toISOString(),
-    }));
     onNotify?.(
-      `Started call to ${initialDialLead.name} (${
+      `Opened ${initialDialLead.name || "prospect"} (${
         leadHidePhone ? maskPhone(initialDialLead.phone) : initialDialLead.phone
       }).`
     );
     onClearInitialDialLead?.();
   }, [initialDialLead, onClearInitialDialLead, onNotify, projectById]);
-
-  const [callLogPage, setCallLogPage] = useState(1);
-  const [expandedCallIds, setExpandedCallIds] = useState({});
-
-  const paramOptions = useMemo(() => {
-    const base = [
-      { key: "city", label: "City (city)" },
-      { key: "user_id", label: "User ID (user_id)" },
-    ];
-    for (const cf of callFields || []) {
-      if (cf.field_key && cf.field_key !== "city" && cf.field_key !== "user_id") {
-        base.push({ key: cf.field_key, label: `${cf.label} (${cf.field_key})` });
-      }
-    }
-    return base;
-  }, [callFields]);
 
   const orderedCampaignIds = useMemo(() => {
     if (Array.isArray(filter.campaignIds) && filter.campaignIds.length > 0) {
@@ -423,15 +419,14 @@ export default function DialerSection({
   }, [filter.campaignIds, allActiveIds]);
 
   /**
-   * Computed queue:
-   * - Filters by selected campaigns, call kind, status, disposition, and parameter filter.
+   * Combined pending queue across selected campaigns:
+   * - Filters by selected campaigns, customer name, phone, created date, call kind, and status
+   *   (no disposition filter since each campaign has different dispositions).
    * - For agents: orders assigned leads first (round-robin across selected campaigns),
    *   followed by unassigned leads (round-robin across selected campaigns).
    */
   const computedQueueLeads = useMemo(() => {
-    const filtered = effectiveLeads.filter((l) =>
-      matchesFilter(l, filter, userById, nowTick)
-    );
+    const filtered = effectiveLeads.filter((l) => matchesFilter(l, filter, nowTick));
 
     if (!isAgent || !profile?.id) {
       return buildRoundRobinCampaignQueue(filtered, orderedCampaignIds);
@@ -444,7 +439,7 @@ export default function DialerSection({
       ...buildRoundRobinCampaignQueue(assignedToMe, orderedCampaignIds),
       ...buildRoundRobinCampaignQueue(unassignedPool, orderedCampaignIds),
     ];
-  }, [effectiveLeads, filter, userById, nowTick, isAgent, profile?.id, orderedCampaignIds]);
+  }, [effectiveLeads, filter, nowTick, isAgent, profile?.id, orderedCampaignIds]);
 
   const queueLeads = useMemo(() => {
     if (!queueActive) return computedQueueLeads;
@@ -452,12 +447,12 @@ export default function DialerSection({
     const activeIdsSet = new Set(queueLeadIds);
     const preserved = queueLeadIds
       .map((id) => byId.get(id))
-      .filter((l) => l && matchesFilter(l, filter, userById, nowTick));
+      .filter((l) => l && matchesFilter(l, filter, nowTick));
 
-    // Incorporate any newly matching follow-up leads dynamically without losing current order
+    // Incorporate any newly matching follow-up leads dynamically
     const extras = computedQueueLeads.filter((l) => !activeIdsSet.has(l.id));
     return [...preserved, ...extras];
-  }, [queueActive, queueLeadIds, computedQueueLeads, effectiveLeads, filter, userById, nowTick]);
+  }, [queueActive, queueLeadIds, computedQueueLeads, effectiveLeads, filter, nowTick]);
 
   const currentLead = useMemo(() => {
     if (queueActive && queueLeads.length > 0) {
@@ -469,7 +464,6 @@ export default function DialerSection({
     return null;
   }, [queueActive, queueLeads, queueIndex, form.lead_id, effectiveLeads]);
 
-  const currentAssignee = currentLead?.assigned_to ? userById[currentLead.assigned_to] : null;
   const activeCampaignId =
     currentLead?.project_id ||
     (orderedCampaignIds.length === 1 ? orderedCampaignIds[0] : "") ||
@@ -477,9 +471,18 @@ export default function DialerSection({
     "";
   const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
 
+  const campaignDispositions = useMemo(() => {
+    const all = dispositions || [];
+    if (!currentLead?.project_id) return all;
+    const specific = all.filter(
+      (d) => !d.project_id || String(d.project_id) === String(currentLead.project_id)
+    );
+    return specific.length > 0 ? specific : all;
+  }, [dispositions, currentLead?.project_id]);
+
   const selectedDispositionObj = useMemo(
-    () => (dispositions || []).find((d) => d.name === form.disposition) || null,
-    [dispositions, form.disposition]
+    () => campaignDispositions.find((d) => d.name === form.disposition) || null,
+    [campaignDispositions, form.disposition]
   );
 
   const showFollowUpInput = useMemo(() => {
@@ -490,19 +493,33 @@ export default function DialerSection({
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
     return (forms || []).filter((fm) => {
-      const linked = Array.isArray(fm.linked_dispositions)
-        ? fm.linked_dispositions
-        : [];
+      const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
       return linked.includes(form.disposition);
     });
   }, [forms, form.disposition]);
 
-  const displayedCustomFields = useMemo(
-    () => (callFields || []).filter((cf) => cf?.is_displayed !== false),
-    [callFields]
-  );
+  const displayedCustomFields = useMemo(() => {
+    const list = callFields || [];
+    if (!currentLead?.project_id) {
+      return list.filter((cf) => cf?.is_displayed !== false);
+    }
+    const scoped = list.filter(
+      (cf) => !cf.project_id || String(cf.project_id) === String(currentLead.project_id)
+    );
+    return (scoped.length > 0 ? scoped : list).filter((cf) => cf?.is_displayed !== false);
+  }, [callFields, currentLead?.project_id]);
 
   const minFollowUpInput = useMemo(() => formatLocalInput(nowTick), [nowTick]);
+
+  const leadHistory = useMemo(() => {
+    if (!currentLead) return [];
+    const logsForLead = (callLogs || []).filter(
+      (c) =>
+        (currentLead.id && c.lead_id === currentLead.id) ||
+        (currentLead.phone && c.phone && String(c.phone) === String(currentLead.phone))
+    );
+    return getLeadHistory(currentLead, logsForLead);
+  }, [currentLead, callLogs]);
 
   const todayStats = useMemo(() => {
     const startOfToday = new Date();
@@ -520,16 +537,9 @@ export default function DialerSection({
       connectedToday: connected,
       queueRemaining: queueActive
         ? Math.max(0, queueLeads.length - queueIndex)
-        : queueLeads.length,
+        : computedQueueLeads.length,
     };
-  }, [callLogs, queueActive, queueLeads, queueIndex]);
-
-  const CALLS_PER_PAGE = 10;
-  const totalPages = Math.max(1, Math.ceil((callLogs || []).length / CALLS_PER_PAGE));
-  const pageCalls = useMemo(() => {
-    const start = (callLogPage - 1) * CALLS_PER_PAGE;
-    return (callLogs || []).slice(start, start + CALLS_PER_PAGE);
-  }, [callLogs, callLogPage]);
+  }, [callLogs, queueActive, queueLeads, queueIndex, computedQueueLeads.length]);
 
   function toggleCampaignSelection(campaignId) {
     setFilter((prev) => {
@@ -550,36 +560,32 @@ export default function DialerSection({
     setFilter((prev) => ({ ...prev, campaignIds: [] }));
   }
 
-  function applyQuickFollowUpOffset(hoursToAdd) {
-    const targetMs = Date.now() + hoursToAdd * 60 * 60 * 1000;
-    setForm((prev) => ({
-      ...prev,
-      follow_up_at: formatLocalInput(targetMs),
-    }));
-    setValidationError("");
-  }
-
-  function handleDispositionChange(nextDispositionName) {
-    const dispObj = (dispositions || []).find((d) => d.name === nextDispositionName);
-    const needsFu = dispositionRequiresFollowUp(dispObj, nextDispositionName);
-    const nowLocal = formatLocalInput(Date.now());
-    setForm((prev) => {
-      const nextFollowUp = needsFu
-        ? prev.follow_up_at && prev.follow_up_at >= nowLocal
-          ? prev.follow_up_at
-          : formatLocalInput(Date.now() + 24 * 60 * 60 * 1000)
-        : prev.follow_up_at;
-      return {
-        ...prev,
-        disposition: nextDispositionName,
-        follow_up_at: nextFollowUp,
-      };
+  function clearFilters() {
+    setFilter({
+      campaignIds: [...allActiveIds],
+      customerName: "",
+      phoneQuery: "",
+      createdDate: "",
+      callKind: "all",
+      status: "all",
     });
-    setValidationError("");
   }
 
-  function handleApplyQueue(e) {
-    e.preventDefault();
+  function startCallingFromLead(startLead, fullQueueList = computedQueueLeads) {
+    const orderedIds = fullQueueList.map((l) => l.id);
+    const foundIdx = startLead ? orderedIds.indexOf(startLead.id) : 0;
+    const safeIdx = foundIdx >= 0 ? foundIdx : 0;
+    const targetLead = fullQueueList[safeIdx] || startLead;
+    if (!targetLead) return;
+
+    setQueueActive(true);
+    setQueueLeadIds(orderedIds);
+    setQueueIndex(safeIdx);
+    hydrateWorkspaceFromLead(targetLead);
+  }
+
+  function handleStartQueue(e) {
+    e?.preventDefault?.();
     if (computedQueueLeads.length === 0) {
       setQueueActive(false);
       setQueueLeadIds([]);
@@ -587,17 +593,27 @@ export default function DialerSection({
       onNotify?.("No pending leads match the selected campaigns and filter.");
       return;
     }
-
-    const ids = computedQueueLeads.map((l) => l.id);
-    setQueueActive(true);
-    setQueueLeadIds(ids);
-    setQueueIndex(0);
-    hydrateWorkspaceFromLead(computedQueueLeads[0]);
+    startCallingFromLead(computedQueueLeads[0], computedQueueLeads);
     onNotify?.(
-      `Loaded ${computedQueueLeads.length} lead(s) across ${
-        orderedCampaignIds.length || "all"
-      } campaign(s) (1 of ${computedQueueLeads.length}).`
+      `Started calling queue with ${computedQueueLeads.length} lead(s) (1 of ${computedQueueLeads.length}).`
     );
+  }
+
+  function handleCancelWorkspace() {
+    setQueueActive(false);
+    setQueueLeadIds([]);
+    setQueueIndex(0);
+    setCallPlacedLocal(false);
+    setValidationError("");
+    setForm((prev) => ({
+      ...prev,
+      lead_id: "",
+      phone: "",
+      disposition: "",
+      notes: "",
+      follow_up_at: "",
+      callStartedAt: null,
+    }));
   }
 
   function handleLocalCallClick(targetPhone, e) {
@@ -617,32 +633,47 @@ export default function DialerSection({
     }));
   }
 
-  function handleEndCall() {
-    setForm((prev) => {
-      const elapsed = prev.callStartedAt
-        ? Math.max(1, Math.round((Date.now() - new Date(prev.callStartedAt).getTime()) / 1000))
-        : prev.duration_seconds || 15;
-      return { ...prev, duration_seconds: elapsed, callStartedAt: null };
-    });
-    onNotify?.("Call ended. Set disposition/follow-up and choose Save & Next or Save & Stop.");
+  function handleAddExtraPhone() {
+    const trimmed = newExtraPhoneVal.trim();
+    if (!trimmed) return;
+    setExtraNumbers((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+    setNewExtraPhoneVal("");
+    setAddingPhone(false);
   }
 
-  function handleCancelCall() {
-    setCallPlacedLocal(false);
+  function applyQuickFollowUpOffset(hoursToAdd) {
+    const targetMs = Date.now() + hoursToAdd * 60 * 60 * 1000;
     setForm((prev) => ({
       ...prev,
-      callStartedAt: null,
-      duration_seconds: 0,
-      status: "no_answer",
+      follow_up_at: formatLocalInput(targetMs),
     }));
-    onNotify?.("Active call cancelled.");
+    setValidationError("");
+  }
+
+  function handleDispositionChange(nextDispositionName) {
+    const dispObj = campaignDispositions.find((d) => d.name === nextDispositionName);
+    const needsFu = dispositionRequiresFollowUp(dispObj, nextDispositionName);
+    const nowLocal = formatLocalInput(Date.now());
+    setForm((prev) => {
+      const nextFollowUp = needsFu
+        ? prev.follow_up_at && prev.follow_up_at >= nowLocal
+          ? prev.follow_up_at
+          : formatLocalInput(Date.now() + 24 * 60 * 60 * 1000)
+        : "";
+      return {
+        ...prev,
+        disposition: nextDispositionName,
+        follow_up_at: nextFollowUp,
+      };
+    });
+    setValidationError("");
   }
 
   async function saveCall({ moveToNext }) {
     if (!session?.access_token) return;
     const phoneToSave = (primaryPhoneVal || form.phone || "").trim();
     if (!phoneToSave) {
-      onNotify?.("Phone number is required to save call log.");
+      onNotify?.("Phone number is required to save call.");
       return;
     }
 
@@ -672,9 +703,15 @@ export default function DialerSection({
         ? Math.max(1, Math.round((Date.now() - new Date(form.callStartedAt).getTime()) / 1000))
         : Number(form.duration_seconds || 0);
 
-      const effectiveFollowUpIso = form.follow_up_at
-        ? new Date(form.follow_up_at).toISOString()
-        : null;
+      const effectiveFollowUpIso =
+        showFollowUpInput && form.follow_up_at
+          ? new Date(form.follow_up_at).toISOString()
+          : form.follow_up_at && !showFollowUpInput
+          ? null
+          : form.follow_up_at
+          ? new Date(form.follow_up_at).toISOString()
+          : null;
+
       const isCloseDisp = String(form.disposition || "").trim().toLowerCase() === "close";
       const isFollowUpDisp =
         Boolean(effectiveFollowUpIso) ||
@@ -709,6 +746,7 @@ export default function DialerSection({
         ...existingCf,
         ...form.custom_fields,
         ...customFieldEdits,
+        ...(extraNumbers.length > 0 ? { secondary_phones: extraNumbers } : {}),
         ...(form.notes.trim() ? { remark: form.notes.trim() } : {}),
         ...(Object.keys(dynamicFormValues).length > 0
           ? { call_form_data: dynamicFormValues }
@@ -739,7 +777,7 @@ export default function DialerSection({
       });
 
       if (!res.ok) {
-        onNotify?.(res.data?.error || "Failed to save call log.");
+        onNotify?.(res.data?.error || "Failed to save call.");
         return;
       }
 
@@ -777,9 +815,7 @@ export default function DialerSection({
       }
 
       if (shouldAllocateToMe) {
-        onNotify?.(
-          `Allocated unassigned lead "${leadNameVal || phoneToSave}" to you.`
-        );
+        onNotify?.(`Allocated unassigned lead "${leadNameVal || phoneToSave}" to you.`);
       }
 
       await onReload?.();
@@ -791,7 +827,7 @@ export default function DialerSection({
         setQueueIndex(0);
         hydrateWorkspaceFromLead(nextLead);
         onNotify?.(
-          `Saved call. Next lead (1 of ${remainingAfterSave.length}): ${
+          `Saved. Next lead (1 of ${remainingAfterSave.length}): ${
             nextLead.name || nextLead.phone
           }.`
         );
@@ -799,56 +835,881 @@ export default function DialerSection({
         setQueueActive(false);
         setQueueLeadIds([]);
         setQueueIndex(0);
-        onNotify?.("Saved call. All leads in the selected queue have been completed.");
+        handleCancelWorkspace();
+        onNotify?.("Saved. All pending calls in the selected queue are finished.");
       } else {
-        setQueueActive(false);
-        setQueueLeadIds([]);
-        setQueueIndex(0);
-        setCallPlacedLocal(false);
-        setForm((prev) => ({ ...prev, callStartedAt: null, notes: "", follow_up_at: "" }));
-        onNotify?.("Call saved and dialer stopped.");
+        handleCancelWorkspace();
+        onNotify?.("Saved call.");
       }
     } finally {
       setSavingCall(false);
     }
   }
 
-  async function handleQuickFollowUp(leadId) {
-    if (!session?.access_token || !leadId) return;
-    const followUpIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const res = await safeJsonFetch("/api/leads", {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${session.access_token}`,
-      },
-      body: JSON.stringify({
-        lead_id: leadId,
-        status: "follow_up",
-        follow_up_at: followUpIso,
-      }),
-    });
-    if (!res.ok) {
-      onNotify?.(res.data?.error || "Failed to schedule follow-up.");
-      return;
-    }
-    setLocalLeadPatches((prev) => ({
-      ...prev,
-      [leadId]: { ...(prev[leadId] || {}), status: "follow_up", follow_up_at: followUpIso },
-    }));
-    onNotify?.("Scheduled +24h follow-up for lead.");
-    await onReload?.();
+  // Active Calling Session UI (matches Pending Calls calling layout)
+  if (queueActive && currentLead) {
+    const badge = getStatusBadgeStyle(currentLead?.status || form.status);
+    const campaignNameForLead =
+      projectById[currentLead?.project_id]?.name ||
+      projectById[activeCampaignId]?.name ||
+      "Campaign";
+
+    return (
+      <section style={{ display: "grid", gap: 14 }}>
+        <div
+          style={{
+            padding: "10px 14px",
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#f8fafc",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13 }}>
+            <strong>
+              Active Calling Session · Lead {Math.min(queueIndex + 1, queueLeads.length)} of{" "}
+              {queueLeads.length}
+            </strong>
+            <span style={{ color: "#475569" }}>Campaign: {campaignNameForLead}</span>
+            <span
+              style={{
+                padding: "2px 9px",
+                borderRadius: 999,
+                fontSize: 11.5,
+                fontWeight: 700,
+                background: badge.bg,
+                color: badge.color,
+                border: `1px solid ${badge.border}`,
+              }}
+            >
+              {badge.label}
+            </span>
+            {isAgent && !currentLead.assigned_to && (
+              <span
+                style={{
+                  padding: "2px 9px",
+                  borderRadius: 999,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  background: "#fef3c7",
+                  color: "#92400e",
+                  border: "1px solid #fcd34d",
+                }}
+              >
+                Unassigned (Allocates on Save)
+              </span>
+            )}
+            {form.callStartedAt && (
+              <span
+                style={{
+                  padding: "2px 9px",
+                  borderRadius: 999,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  background: "#dcfce7",
+                  color: "#166534",
+                  border: "1px solid #4ade80",
+                }}
+              >
+                ● {formatDurationClock(liveSeconds)}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCancelWorkspace}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              color: "#0f172a",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Back to Queue
+          </button>
+        </div>
+
+        <div
+          style={{
+            padding: 18,
+            border: "1px solid #cbd5e1",
+            borderRadius: 12,
+            background: "#ffffff",
+            display: "grid",
+            gap: 16,
+          }}
+        >
+          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
+            {leadNameVal || currentLead.name || "Prospect"}
+          </h3>
+
+          {/* Prospect details */}
+          <div
+            style={{
+              border: "1px solid #bbf7d0",
+              borderRadius: 8,
+              overflow: "hidden",
+              background: "#ffffff",
+            }}
+          >
+            <div
+              style={{
+                padding: "8px 14px",
+                background: "#dcfce7",
+                color: "#166534",
+                fontWeight: 700,
+                fontSize: 13,
+              }}
+            >
+              Prospect details
+            </div>
+
+            <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "150px 1fr",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <strong style={{ color: "#334155" }}>Name</strong>
+                {editingName ? (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      value={leadNameVal}
+                      onChange={(e) => setLeadNameVal(e.target.value)}
+                      style={{
+                        padding: "5px 8px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        minWidth: 200,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setEditingName(false)}
+                      style={{
+                        padding: "4px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#f8fafc",
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Done
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <span>{leadNameVal || currentLead.name || "—"}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingName(true)}
+                      style={{
+                        padding: "2px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #cbd5e1",
+                        background: "#f8fafc",
+                        color: "#0f766e",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      edit
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Campaign</strong>
+                <span>{campaignNameForLead}</span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Source</strong>
+                <span>{currentLead.source || getLeadFieldValue(currentLead, "source") || "manual"}</span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Upload Type</strong>
+                <span>
+                  {currentLead.upload_type ||
+                    getLeadFieldValue(currentLead, "upload_type") ||
+                    "Manual"}
+                </span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Created At</strong>
+                <span>
+                  {currentLead.created_at
+                    ? new Date(currentLead.created_at).toLocaleString()
+                    : "—"}
+                </span>
+              </div>
+
+              {displayedCustomFields.length > 0 && (
+                <>
+                  <div
+                    style={{
+                      borderTop: "1px solid #e2e8f0",
+                      paddingTop: 8,
+                      fontWeight: 700,
+                      color: "#334155",
+                      fontSize: 12.5,
+                    }}
+                  >
+                    Custom Fields
+                  </div>
+                  {displayedCustomFields.map((cf) => {
+                    const key = cf.field_key;
+                    const editable = cf.is_editable !== false;
+                    const isEditingThis = Boolean(editable && editingFieldKeys[key]);
+                    const currentVal =
+                      key in customFieldEdits
+                        ? customFieldEdits[key]
+                        : getLeadFieldValue(currentLead, key);
+
+                    return (
+                      <div
+                        key={cf.id || key}
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "150px 1fr",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+                        {isEditingThis ? (
+                          <div
+                            style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+                          >
+                            <input
+                              type={
+                                cf.field_type === "number"
+                                  ? "number"
+                                  : cf.field_type === "date"
+                                  ? "date"
+                                  : "text"
+                              }
+                              value={currentVal}
+                              onChange={(e) =>
+                                setCustomFieldEdits((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.value,
+                                }))
+                              }
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                                minWidth: 180,
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
+                              }
+                              style={{
+                                padding: "4px 10px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                                background: "#f8fafc",
+                                fontSize: 12,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Done
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}
+                          >
+                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
+                            {editable && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                }
+                                style={{
+                                  padding: "2px 8px",
+                                  borderRadius: 5,
+                                  border: "1px solid #cbd5e1",
+                                  background: "#f8fafc",
+                                  color: "#0f766e",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                edit
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* History directly under Prospect details */}
+          <div style={{ display: "grid", gap: 6 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>History</strong>
+              <span style={{ fontSize: 12, color: "#64748b" }}>
+                {leadHistory.length} total interaction(s) · showing latest{" "}
+                {Math.min(leadHistory.length, 5)} (click to expand)
+              </span>
+            </div>
+
+            {leadHistory.length > 0 ? (
+              <div style={{ display: "grid", gap: 6 }}>
+                {leadHistory.slice(0, 5).map((item) => {
+                  const isOpen = Boolean(expandedHistoryIds[item.id]);
+                  const tsLabel = item.timestamp
+                    ? new Date(item.timestamp).toLocaleString()
+                    : "Recent interaction";
+                  return (
+                    <div
+                      key={item.id}
+                      style={{
+                        borderRadius: 7,
+                        border: "1px solid #bae6fd",
+                        background: "#f0f9ff",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedHistoryIds((prev) => ({
+                            ...prev,
+                            [item.id]: !prev[item.id],
+                          }))
+                        }
+                        style={{
+                          width: "100%",
+                          padding: "8px 12px",
+                          background: "transparent",
+                          border: "none",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          color: "#0369a1",
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span>
+                          {tsLabel} · <strong>{item.disposition}</strong>
+                        </span>
+                        <span>{isOpen ? "Hide ▲" : "Details ▼"}</span>
+                      </button>
+                      {isOpen && (
+                        <div
+                          style={{
+                            padding: "8px 12px",
+                            borderTop: "1px solid #bae6fd",
+                            background: "#ffffff",
+                            fontSize: 12,
+                            color: "#334155",
+                          }}
+                        >
+                          <strong>Remark:</strong> {item.comment || "—"} |{" "}
+                          <strong>Duration:</strong> {item.duration || "—"}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 7,
+                  border: "1px solid #bae6fd",
+                  background: "#f0f9ff",
+                  color: "#0369a1",
+                  fontSize: 12.5,
+                }}
+              >
+                No previous call history for this prospect.
+              </div>
+            )}
+          </div>
+
+          {/* Call section */}
+          <div style={{ display: "grid", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Call</strong>
+              <button
+                type="button"
+                onClick={() => setAddingPhone((v) => !v)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  color: "#0f172a",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                + Add Another Number
+              </button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              {canEditPrimaryPhone && editingPrimaryPhone ? (
+                <>
+                  <input
+                    type="tel"
+                    value={primaryPhoneVal}
+                    onChange={(e) => {
+                      setPrimaryPhoneVal(e.target.value);
+                      setForm((prev) => ({ ...prev, phone: e.target.value }));
+                    }}
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setEditingPrimaryPhone(false)}
+                    style={{
+                      padding: "5px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#f8fafc",
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Done
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span style={{ fontSize: 13.5, fontWeight: 600, color: "#0f172a" }}>
+                    {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
+                  </span>
+                  {primaryPhoneVal && (
+                    <button
+                      type="button"
+                      onClick={(e) => handleLocalCallClick(primaryPhoneVal, e)}
+                      style={{
+                        padding: "6px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #15803d",
+                        background: "#16a34a",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Call {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
+                    </button>
+                  )}
+                  {canEditPrimaryPhone && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingPrimaryPhone(true)}
+                      style={{
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#f8fafc",
+                        color: "#0f766e",
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      edit number
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+
+            {extraNumbers.map((altPhone) => (
+              <div key={altPhone} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontSize: 13, color: "#334155" }}>
+                  {hidePhone ? maskPhone(altPhone) : altPhone}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => handleLocalCallClick(altPhone, e)}
+                  style={{
+                    padding: "5px 11px",
+                    borderRadius: 7,
+                    border: "1px solid #15803d",
+                    background: "#16a34a",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  Call {hidePhone ? maskPhone(altPhone) : altPhone}
+                </button>
+              </div>
+            ))}
+
+            {addingPhone && (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <input
+                  type="tel"
+                  placeholder="Enter additional phone number"
+                  value={newExtraPhoneVal}
+                  onChange={(e) => setNewExtraPhoneVal(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={handleAddExtraPhone}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 6,
+                    border: "1px solid #047857",
+                    background: "#059669",
+                    color: "#ffffff",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  Add
+                </button>
+              </div>
+            )}
+
+            {callPlacedLocal && (
+              <div style={{ fontSize: 12, color: "#15803d", fontWeight: 600 }}>
+                Dialing {hidePhone ? maskPhone(form.phone) : form.phone} ({formatDurationClock(liveSeconds)})
+              </div>
+            )}
+          </div>
+
+          {/* Disposition radio options */}
+          <div style={{ display: "grid", gap: 6 }}>
+            <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Disposition</strong>
+            {campaignDispositions.length > 0 ? (
+              <div style={{ display: "grid", gap: 6 }}>
+                {campaignDispositions.map((disp) => {
+                  const isChecked = form.disposition === disp.name;
+                  return (
+                    <label
+                      key={disp.id || disp.name}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 13,
+                        color: "#0f172a",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="dialer_disposition_choice"
+                        checked={isChecked}
+                        onChange={() => handleDispositionChange(disp.name)}
+                      />
+                      <span>{disp.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <div style={{ fontSize: 12.5, color: "#64748b" }}>
+                No dispositions configured for this campaign.
+              </div>
+            )}
+          </div>
+
+          {/* Follow-up date & time when follow-up disposition is chosen */}
+          {showFollowUpInput && (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                border: "1px solid #fcd34d",
+                background: "#fffbeb",
+                display: "grid",
+                gap: 8,
+                maxWidth: 420,
+              }}
+            >
+              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#92400e" }}>
+                Follow-Up Date &amp; Time *
+                <input
+                  type="datetime-local"
+                  min={minFollowUpInput}
+                  value={form.follow_up_at}
+                  onChange={(e) => {
+                    const picked = e.target.value;
+                    const earliest = formatLocalInput(Date.now());
+                    if (picked && picked < earliest) {
+                      setForm((prev) => ({ ...prev, follow_up_at: earliest }));
+                      setValidationError("Backdated follow-ups are not allowed.");
+                      return;
+                    }
+                    setValidationError("");
+                    setForm((prev) => ({ ...prev, follow_up_at: picked }));
+                  }}
+                  style={{
+                    display: "block",
+                    width: "100%",
+                    marginTop: 5,
+                    padding: "7px 9px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                  }}
+                />
+              </label>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  onClick={() => applyQuickFollowUpOffset(1)}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 5,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 11.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  +1h
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyQuickFollowUpOffset(3)}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 5,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 11.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  +3h
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyQuickFollowUpOffset(24)}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 5,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 11.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  +24h
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Dynamic form linked to selected disposition */}
+          {matchedForms.length > 0 && (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                display: "grid",
+                gap: 8,
+              }}
+            >
+              <strong style={{ fontSize: 12.5, color: "#0f172a" }}>Disposition Form</strong>
+              {matchedForms.map((fm) => (
+                <div
+                  key={fm.id}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  {(fm.fields || []).map((ff) => (
+                    <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
+                      {ff.label}
+                      <input
+                        type={ff.field_type === "number" ? "number" : "text"}
+                        value={dynamicFormValues[ff.key] || ""}
+                        onChange={(e) =>
+                          setDynamicFormValues((prev) => ({
+                            ...prev,
+                            [ff.key]: e.target.value,
+                          }))
+                        }
+                        style={{
+                          width: "100%",
+                          marginTop: 4,
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                        }}
+                      />
+                    </label>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Remark */}
+          <div style={{ display: "grid", gap: 6 }}>
+            <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Remark</strong>
+            <input
+              type="text"
+              placeholder="Enter call remark..."
+              value={form.notes}
+              onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
+              style={{
+                width: "100%",
+                padding: "8px 11px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 13,
+              }}
+            />
+          </div>
+
+          {validationError && (
+            <div
+              role="alert"
+              style={{
+                padding: "8px 12px",
+                borderRadius: 7,
+                border: "1px solid #fca5a5",
+                background: "#fef2f2",
+                color: "#b91c1c",
+                fontSize: 12.5,
+                fontWeight: 700,
+              }}
+            >
+              {validationError}
+            </div>
+          )}
+
+          {/* Save & Next Call / Save & Stop / Cancel */}
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={() => saveCall({ moveToNext: true })}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 7,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: savingCall ? "not-allowed" : "pointer",
+              }}
+            >
+              {savingCall ? "Saving..." : "Save & Next Call"}
+            </button>
+
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={() => saveCall({ moveToNext: false })}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 7,
+                border: "1px solid #0284c7",
+                background: "#0ea5e9",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: savingCall ? "not-allowed" : "pointer",
+              }}
+            >
+              Save &amp; Stop
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCancelWorkspace}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 7,
+                border: "1px solid #ea580c",
+                background: "#f97316",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </section>
+    );
   }
 
-  const badge = getStatusBadgeStyle(currentLead?.status || form.status);
-  const currentHistory = getLeadHistory(currentLead);
-  const campaignNameForLead =
-    projectById[currentLead?.project_id]?.name ||
-    projectById[activeCampaignId]?.name ||
-    "All Selected Campaigns";
-
+  // Pending-Calls-Style Queue & Filter View (Multi-Campaign)
   return (
-    <section>
+    <section style={{ display: "grid", gap: 14 }}>
       <div
         style={{
           display: "flex",
@@ -856,11 +1717,11 @@ export default function DialerSection({
           alignItems: "center",
           gap: 12,
           flexWrap: "wrap",
-          marginBottom: 14,
         }}
       >
-        <h3 style={{ margin: 0 }}>
-          📞 {isAgent ? "My Calling Desk" : "SmartCall Dialer Console"}
+        <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+          📞 {isAgent ? "My Calling Desk" : "SmartCall Dialer Console"} ({computedQueueLeads.length}{" "}
+          pending)
         </h3>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -906,15 +1767,14 @@ export default function DialerSection({
         </div>
       </div>
 
-      {/* Multi-Campaign Selection & Re-Filter Bar */}
+      {/* Multi-Campaign Selection & Pending-Calls-Style Filter (No Disposition Filter) */}
       <form
-        onSubmit={handleApplyQueue}
+        onSubmit={handleStartQueue}
         style={{
           padding: 14,
-          border: "1px solid #cbd5e1",
+          border: "1px solid #e2e8f0",
           borderRadius: 10,
-          background: "#f8fafc",
-          marginBottom: 16,
+          background: "#ffffff",
           display: "grid",
           gap: 12,
         }}
@@ -930,8 +1790,8 @@ export default function DialerSection({
             }}
           >
             <strong style={{ fontSize: 12.5, color: "#0f172a" }}>
-              Select Campaigns ({orderedCampaignIds.length} selected ·{" "}
-              {computedQueueLeads.length} calls available)
+              Campaigns ({orderedCampaignIds.length} selected · {computedQueueLeads.length}{" "}
+              pending calls)
             </strong>
             <div style={{ display: "flex", gap: 6 }}>
               <button
@@ -941,7 +1801,7 @@ export default function DialerSection({
                   padding: "3px 9px",
                   borderRadius: 6,
                   border: "1px solid #cbd5e1",
-                  background: "#ffffff",
+                  background: "#f8fafc",
                   fontSize: 11.5,
                   fontWeight: 600,
                   cursor: "pointer",
@@ -956,7 +1816,7 @@ export default function DialerSection({
                   padding: "3px 9px",
                   borderRadius: 6,
                   border: "1px solid #cbd5e1",
-                  background: "#ffffff",
+                  background: "#f8fafc",
                   fontSize: 11.5,
                   fontWeight: 600,
                   cursor: "pointer",
@@ -1005,14 +1865,55 @@ export default function DialerSection({
             gap: 8,
             flexWrap: "wrap",
             alignItems: "center",
-            paddingTop: 4,
-            borderTop: "1px solid #e2e8f0",
+            paddingTop: 8,
+            borderTop: "1px solid #f1f5f9",
           }}
         >
+          <input
+            placeholder="Customer name..."
+            value={filter.customerName}
+            onChange={(e) => setFilter((f) => ({ ...f, customerName: e.target.value }))}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              fontSize: 12.5,
+              minWidth: 165,
+            }}
+          />
+
+          <input
+            placeholder="Phone number..."
+            value={filter.phoneQuery}
+            onChange={(e) => setFilter((f) => ({ ...f, phoneQuery: e.target.value }))}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              fontSize: 12.5,
+              minWidth: 150,
+            }}
+          />
+
+          <label style={{ fontSize: 12, color: "#334155", display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span>Created:</span>
+            <input
+              type="date"
+              value={filter.createdDate}
+              onChange={(e) => setFilter((f) => ({ ...f, createdDate: e.target.value }))}
+              style={{
+                padding: "5px 8px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 12,
+              }}
+            />
+          </label>
+
           <select
             value={filter.callKind}
             onChange={(e) => setFilter((f) => ({ ...f, callKind: e.target.value }))}
-            style={{ padding: "6px 8px", borderRadius: 6, background: "#ffffff" }}
+            style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
           >
             <option value="all">Fresh &amp; Follow-Up</option>
             <option value="fresh">Only Fresh Call</option>
@@ -1023,924 +1924,147 @@ export default function DialerSection({
           <select
             value={filter.status}
             onChange={(e) => setFilter((f) => ({ ...f, status: e.target.value }))}
-            style={{ padding: "6px 8px", borderRadius: 6, background: "#ffffff" }}
+            style={{ padding: "6px 8px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
           >
             <option value="all">All Statuses</option>
             <option value="new">new</option>
             <option value="contacted">contacted</option>
             <option value="follow_up">follow_up</option>
-            <option value="converted">converted</option>
-            <option value="closed">closed</option>
           </select>
 
-          <select
-            value={filter.disposition}
-            onChange={(e) => setFilter((f) => ({ ...f, disposition: e.target.value }))}
-            style={{ padding: "6px 8px", borderRadius: 6, background: "#ffffff" }}
+          <button
+            type="button"
+            onClick={clearFilters}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#f8fafc",
+              color: "#334155",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
           >
-            <option value="all">All Dispositions</option>
-            <option value="__none__">No Disposition</option>
-            {(dispositions || []).map((d) => (
-              <option key={d.id || d.name} value={d.name}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-
-          {!isAgent && (
-            <>
-              <select
-                value={filter.paramKey}
-                onChange={(e) => setFilter((f) => ({ ...f, paramKey: e.target.value }))}
-                style={{ padding: "6px 8px", borderRadius: 6, background: "#ffffff" }}
-              >
-                <option value="">Parameter Filter</option>
-                {paramOptions.map((po) => (
-                  <option key={po.key} value={po.key}>
-                    {po.label}
-                  </option>
-                ))}
-              </select>
-
-              <input
-                placeholder="Filter value (e.g. Mumbai or user ID)"
-                value={filter.paramValue}
-                onChange={(e) => setFilter((f) => ({ ...f, paramValue: e.target.value }))}
-                style={{
-                  width: 175,
-                  padding: "6px 8px",
-                  borderRadius: 6,
-                  background: "#ffffff",
-                }}
-              />
-            </>
-          )}
+            Reset Filters
+          </button>
 
           <button
             type="submit"
             style={{
+              marginLeft: "auto",
               fontWeight: 700,
               padding: "7px 14px",
-              borderRadius: 6,
-              border: "1px solid #1d4ed8",
-              background: "#2563eb",
+              borderRadius: 7,
+              border: "1px solid #15803d",
+              background: "#16a34a",
               color: "#ffffff",
+              fontSize: 12.5,
               cursor: "pointer",
             }}
           >
-            ▶ Start / Load Queue ({computedQueueLeads.length})
+            ▶ Start Calling ({computedQueueLeads.length})
           </button>
         </div>
       </form>
 
-      {/* Single-Lead Calling Workspace inside Dialer */}
+      {/* Pending Records Table (like Pending Calls) */}
       <div
         style={{
-          padding: 16,
-          border: form.callStartedAt ? "2px solid #16a34a" : "1px solid #cbd5e1",
-          borderRadius: 12,
+          border: "1px solid #e2e8f0",
+          borderRadius: 10,
           background: "#ffffff",
-          marginBottom: 22,
-          boxShadow: "0 1px 4px rgba(15, 23, 42, 0.05)",
-          display: "grid",
-          gap: 14,
+          overflow: "hidden",
         }}
       >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h4 style={{ margin: 0, fontSize: 16 }}>
-              {leadNameVal || currentLead?.name || "Calling Workspace"}{" "}
-              {queueActive && queueLeads.length > 0
-                ? `(Lead ${Math.min(queueIndex + 1, queueLeads.length)} of ${
-                    queueLeads.length
-                  })`
-                : currentLead
-                ? `(${campaignNameForLead})`
-                : "(Direct / Manual)"}
-            </h4>
-
-            <span
-              style={{
-                padding: "3px 10px",
-                borderRadius: 999,
-                fontSize: 12,
-                fontWeight: 700,
-                background: badge.bg,
-                color: badge.color,
-                border: `1px solid ${badge.border}`,
-              }}
-            >
-              {badge.label}
-            </span>
-
-            {currentLead && isAgent && !currentLead.assigned_to && (
-              <span
-                style={{
-                  padding: "3px 9px",
-                  borderRadius: 999,
-                  fontSize: 11.5,
-                  fontWeight: 700,
-                  background: "#fef3c7",
-                  color: "#92400e",
-                  border: "1px solid #fcd34d",
-                }}
-              >
-                Unassigned Pool (Allocates to You on Save)
-              </span>
-            )}
-
-            {form.callStartedAt && (
-              <span
-                style={{
-                  padding: "3px 10px",
-                  borderRadius: 999,
-                  fontSize: 12,
-                  fontWeight: 700,
-                  background: "#dcfce7",
-                  color: "#166534",
-                  border: "1px solid #4ade80",
-                }}
-              >
-                ● Live Call: {formatDurationClock(liveSeconds)}
-              </span>
-            )}
-          </div>
-
-          {!queueActive && !currentLead && (
-            <input
-              placeholder="Phone number..."
-              value={hidePhone ? maskPhone(form.phone) : form.phone}
-              readOnly={hidePhone}
-              onChange={(e) => {
-                if (!hidePhone) {
-                  const val = e.target.value;
-                  setPrimaryPhoneVal(val);
-                  setForm((prev) => ({ ...prev, phone: val }));
-                }
-              }}
-              style={{
-                width: 210,
-                padding: "7px 10px",
-                borderRadius: 6,
-                border: "1px solid #94a3b8",
-              }}
-            />
-          )}
-        </div>
-
-        {/* Prospect Details Box with Inline Edit */}
-        <div
-          style={{
-            border: "1px solid #bbf7d0",
-            borderRadius: 8,
-            overflow: "hidden",
-            background: "#ffffff",
-          }}
-        >
-          <div
-            style={{
-              padding: "8px 14px",
-              background: "#dcfce7",
-              color: "#166534",
-              fontWeight: 700,
-              fontSize: 13,
-            }}
-          >
-            Prospect details · Campaign: {campaignNameForLead}
-          </div>
-
-          <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "150px 1fr",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
-              <strong style={{ color: "#334155" }}>Name</strong>
-              {editingName ? (
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <input
-                    type="text"
-                    value={leadNameVal}
-                    onChange={(e) => setLeadNameVal(e.target.value)}
-                    style={{
-                      padding: "5px 8px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      minWidth: 200,
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setEditingName(false)}
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      background: "#f8fafc",
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Done
-                  </button>
-                </div>
-              ) : (
-                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                  <span>{leadNameVal || currentLead?.name || "Direct Number"}</span>
-                  <button
-                    type="button"
-                    onClick={() => setEditingName(true)}
-                    style={{
-                      padding: "2px 8px",
-                      borderRadius: 5,
-                      border: "1px solid #cbd5e1",
-                      background: "#f8fafc",
-                      color: "#0f766e",
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    edit
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {!isAgent && (
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Assigned User ID</strong>
-                <span>
-                  <code>{currentAssignee?.user_id || "Unassigned"}</code>
-                </span>
-              </div>
-            )}
-
-            <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-              <strong style={{ color: "#334155" }}>Follow-Up</strong>
-              <span>
-                {currentLead?.follow_up_at
-                  ? new Date(currentLead.follow_up_at).toLocaleString()
-                  : "None"}
-              </span>
-            </div>
-
-            {displayedCustomFields.map((cf) => {
-              const key = cf.field_key;
-              const editable = cf.is_editable !== false;
-              const isEditingThis = Boolean(editable && editingFieldKeys[key]);
-              const currentVal =
-                key in customFieldEdits
-                  ? customFieldEdits[key]
-                  : getLeadFieldValue(currentLead, key);
-
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead>
+            <tr style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0", textAlign: "left" }}>
+              <th style={{ padding: "10px 14px" }}>Prospect</th>
+              <th style={{ padding: "10px 14px" }}>Campaign</th>
+              <th style={{ padding: "10px 14px" }}>Phone</th>
+              <th style={{ padding: "10px 14px" }}>Type / Follow-Up</th>
+              <th style={{ padding: "10px 14px" }}>Created</th>
+              <th style={{ padding: "10px 14px", textAlign: "right" }}>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {computedQueueLeads.map((lead, idx) => {
+              const isFu = isFollowUpDueOrActive(lead, nowTick);
+              const projName = projectById[lead.project_id]?.name || "—";
+              const rowHidePhone = Boolean(projectById[lead.project_id]?.hide_phone_numbers);
               return (
-                <div
-                  key={cf.id || key}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
-                  {isEditingThis ? (
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <input
-                        type={
-                          cf.field_type === "number"
-                            ? "number"
-                            : cf.field_type === "date"
-                            ? "date"
-                            : "text"
-                        }
-                        value={currentVal}
-                        onChange={(e) =>
-                          setCustomFieldEdits((prev) => ({
-                            ...prev,
-                            [key]: e.target.value,
-                          }))
-                        }
-                        style={{
-                          padding: "5px 8px",
-                          borderRadius: 6,
-                          border: "1px solid #cbd5e1",
-                          minWidth: 180,
-                        }}
-                      />
+                <Fragment key={lead.id}>
+                  <tr
+                    style={{
+                      borderBottom:
+                        idx < computedQueueLeads.length - 1 ? "1px solid #f1f5f9" : "none",
+                    }}
+                  >
+                    <td style={{ padding: "10px 14px", fontWeight: 600, color: "#0f172a" }}>
+                      {lead.name || "Unnamed Prospect"}
+                      {isAgent && !lead.assigned_to && (
+                        <span
+                          style={{
+                            marginLeft: 8,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            background: "#fef3c7",
+                            color: "#92400e",
+                          }}
+                        >
+                          Unassigned
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ padding: "10px 14px", color: "#334155" }}>{projName}</td>
+                    <td style={{ padding: "10px 14px", color: "#0f172a" }}>
+                      {rowHidePhone ? maskPhone(lead.phone) : lead.phone || "—"}
+                    </td>
+                    <td style={{ padding: "10px 14px", color: "#334155", fontSize: 12 }}>
+                      {isFu ? (
+                        <span>
+                          Follow-Up
+                          {lead.follow_up_at
+                            ? ` (${new Date(lead.follow_up_at).toLocaleString()})`
+                            : ""}
+                        </span>
+                      ) : (
+                        <span>Fresh</span>
+                      )}
+                    </td>
+                    <td style={{ padding: "10px 14px", color: "#64748b", fontSize: 12 }}>
+                      {lead.created_at ? new Date(lead.created_at).toLocaleDateString() : "—"}
+                    </td>
+                    <td style={{ padding: "10px 14px", textAlign: "right" }}>
                       <button
                         type="button"
-                        onClick={() =>
-                          setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
-                        }
+                        onClick={() => startCallingFromLead(lead, computedQueueLeads)}
                         style={{
-                          padding: "4px 10px",
+                          padding: "5px 12px",
                           borderRadius: 6,
-                          border: "1px solid #cbd5e1",
-                          background: "#f8fafc",
+                          border: "1px solid #047857",
+                          background: "#ecfdf5",
+                          color: "#047857",
+                          fontWeight: 700,
                           fontSize: 12,
                           cursor: "pointer",
                         }}
                       >
-                        Done
-                      </button>
-                    </div>
-                  ) : (
-                    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                      <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                      {editable && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
-                          }
-                          style={{
-                            padding: "2px 8px",
-                            borderRadius: 5,
-                            border: "1px solid #cbd5e1",
-                            background: "#f8fafc",
-                            color: "#0f766e",
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            cursor: "pointer",
-                          }}
-                        >
-                          edit
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* History Section */}
-        <div style={{ display: "grid", gap: 6 }}>
-          <strong style={{ fontSize: 13, color: "#0f172a" }}>History</strong>
-          {currentHistory.length > 0 ? (
-            <div style={{ display: "grid", gap: 6 }}>
-              {currentHistory.slice(0, 3).map((item) => {
-                const isOpen = Boolean(expandedHistoryIds[item.id]);
-                const tsLabel = item.timestamp
-                  ? new Date(item.timestamp).toLocaleString()
-                  : "Recent interaction";
-                return (
-                  <div
-                    key={item.id}
-                    style={{
-                      borderRadius: 7,
-                      border: "1px solid #bae6fd",
-                      background: "#f0f9ff",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedHistoryIds((prev) => ({
-                          ...prev,
-                          [item.id]: !prev[item.id],
-                        }))
-                      }
-                      style={{
-                        width: "100%",
-                        padding: "8px 12px",
-                        background: "transparent",
-                        border: "none",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        color: "#0369a1",
-                        fontSize: 12.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <span>
-                        {tsLabel} · <strong>{item.disposition}</strong>
-                      </span>
-                      <span>{isOpen ? "Hide ▲" : "Details ▼"}</span>
-                    </button>
-                    {isOpen && (
-                      <div
-                        style={{
-                          padding: "8px 12px",
-                          borderTop: "1px solid #bae6fd",
-                          background: "#ffffff",
-                          fontSize: 12,
-                          color: "#334155",
-                        }}
-                      >
-                        <strong>Remark:</strong> {item.comment || "—"} |{" "}
-                        <strong>Duration:</strong> {item.duration || "—"}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div style={{ fontSize: 12, color: "#64748b" }}>
-              No previous call history for this prospect.
-            </div>
-          )}
-        </div>
-
-        {/* Call Button & Session Controls */}
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          {canEditPrimaryPhone && editingPrimaryPhone ? (
-            <>
-              <input
-                type="tel"
-                value={primaryPhoneVal}
-                onChange={(e) => {
-                  setPrimaryPhoneVal(e.target.value);
-                  setForm((prev) => ({ ...prev, phone: e.target.value }));
-                }}
-                style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
-              />
-              <button type="button" onClick={() => setEditingPrimaryPhone(false)}>
-                Done
-              </button>
-            </>
-          ) : (
-            <>
-              {(primaryPhoneVal || form.phone) && (
-                <button
-                  type="button"
-                  onClick={(e) => handleLocalCallClick(primaryPhoneVal || form.phone, e)}
-                  style={{
-                    padding: "8px 14px",
-                    borderRadius: 8,
-                    border: "1px solid #15803d",
-                    background: callPlacedLocal || form.callStartedAt ? "#dcfce7" : "#16a34a",
-                    color: callPlacedLocal || form.callStartedAt ? "#166534" : "#ffffff",
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  📞 Call {hidePhone ? maskPhone(primaryPhoneVal || form.phone) : primaryPhoneVal || form.phone}
-                </button>
-              )}
-              {canEditPrimaryPhone && (
-                <button
-                  type="button"
-                  onClick={() => setEditingPrimaryPhone(true)}
-                  style={{
-                    padding: "5px 9px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  edit number
-                </button>
-              )}
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={handleEndCall}
-            disabled={!form.callStartedAt}
-            style={{
-              padding: "8px 14px",
-              borderRadius: 8,
-              border: "1px solid #d97706",
-              background: "#fef3c7",
-              color: "#92400e",
-              fontWeight: 700,
-              cursor: !form.callStartedAt ? "not-allowed" : "pointer",
-            }}
-          >
-            ⏹ End Call
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCancelCall}
-            style={{
-              padding: "8px 12px",
-              borderRadius: 8,
-              border: "1px solid #fca5a5",
-              background: "#fef2f2",
-              color: "#991b1b",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            ✕ Cancel Call
-          </button>
-
-          <label style={{ fontSize: 12, fontWeight: 600 }}>
-            Call Status:{" "}
-            <select
-              value={form.status}
-              onChange={(e) => setForm((prev) => ({ ...prev, status: e.target.value }))}
-              style={{ padding: "6px 8px", borderRadius: 6 }}
-            >
-              <option value="connected">connected</option>
-              <option value="completed">completed</option>
-              <option value="no_answer">no_answer</option>
-              <option value="busy">busy</option>
-            </select>
-          </label>
-
-          <label style={{ fontSize: 12, fontWeight: 600 }}>
-            Duration (s):{" "}
-            <input
-              type="number"
-              min="0"
-              value={form.callStartedAt ? liveSeconds : form.duration_seconds}
-              onChange={(e) => setForm((prev) => ({ ...prev, duration_seconds: e.target.value }))}
-              style={{ width: 72, padding: "6px 8px", borderRadius: 6 }}
-            />
-          </label>
-        </div>
-
-        {/* Disposition, Follow-Up Date/Time, Custom Fields & Remark */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
-            gap: 10,
-          }}
-        >
-          <label style={{ fontSize: 12, fontWeight: 600 }}>
-            Disposition:
-            <select
-              value={form.disposition}
-              onChange={(e) => handleDispositionChange(e.target.value)}
-              style={{ width: "100%", marginTop: 4, padding: "7px 8px", borderRadius: 6 }}
-            >
-              <option value="">-- Select Disposition --</option>
-              {(dispositions || []).map((d) => (
-                <option key={d.id || d.name} value={d.name}>
-                  {d.name} {d.requires_followup ? "(Follow-Up)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          {showFollowUpInput && (
-            <div style={{ fontSize: 12, fontWeight: 600 }}>
-              <div>Follow-Up Time * (Current or Future):</div>
-              <input
-                type="datetime-local"
-                min={minFollowUpInput}
-                value={form.follow_up_at}
-                onChange={(e) => {
-                  const picked = e.target.value;
-                  const earliest = formatLocalInput(Date.now());
-                  if (picked && picked < earliest) {
-                    setForm((prev) => ({ ...prev, follow_up_at: earliest }));
-                    setValidationError("Backdated follow-ups are not allowed.");
-                    return;
-                  }
-                  setValidationError("");
-                  setForm((prev) => ({ ...prev, follow_up_at: picked }));
-                }}
-                style={{ width: "100%", marginTop: 4, padding: "6px 8px", borderRadius: 6 }}
-              />
-              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
-                <button
-                  type="button"
-                  onClick={() => applyQuickFollowUpOffset(1)}
-                  style={{ fontSize: 11, padding: "2px 6px" }}
-                >
-                  +1h
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyQuickFollowUpOffset(3)}
-                  style={{ fontSize: 11, padding: "2px 6px" }}
-                >
-                  +3h
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyQuickFollowUpOffset(24)}
-                  style={{ fontSize: 11, padding: "2px 6px" }}
-                >
-                  +24h
-                </button>
-              </div>
-            </div>
-          )}
-
-          {(callFields || []).map((cf) => {
-            const inputType =
-              cf.field_type === "number" ? "number" : cf.field_type === "date" ? "date" : "text";
-            return (
-              <label key={cf.id || cf.field_key} style={{ fontSize: 12, fontWeight: 600 }}>
-                {cf.label}:
-                <input
-                  type={inputType}
-                  value={form.custom_fields[cf.field_key] || ""}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setForm((prev) => ({
-                      ...prev,
-                      custom_fields: { ...prev.custom_fields, [cf.field_key]: val },
-                    }));
-                  }}
-                  style={{ width: "100%", marginTop: 4, padding: "7px 8px", borderRadius: 6 }}
-                />
-              </label>
-            );
-          })}
-
-          <label style={{ fontSize: 12, fontWeight: 600 }}>
-            Remark / Call Notes:
-            <input
-              placeholder="Short summary of call..."
-              value={form.notes}
-              onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
-              style={{ width: "100%", marginTop: 4, padding: "7px 8px", borderRadius: 6 }}
-            />
-          </label>
-        </div>
-
-        {/* Dynamic Form Linked to Selected Disposition */}
-        {matchedForms.length > 0 && (
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 8,
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              display: "grid",
-              gap: 8,
-            }}
-          >
-            <strong style={{ fontSize: 12.5, color: "#0f172a" }}>Disposition Form</strong>
-            {matchedForms.map((fm) => (
-              <div
-                key={fm.id}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                  gap: 10,
-                }}
-              >
-                {(fm.fields || []).map((ff) => (
-                  <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
-                    {ff.label}
-                    <input
-                      type={ff.field_type === "number" ? "number" : "text"}
-                      value={dynamicFormValues[ff.key] || ""}
-                      onChange={(e) =>
-                        setDynamicFormValues((prev) => ({
-                          ...prev,
-                          [ff.key]: e.target.value,
-                        }))
-                      }
-                      style={{
-                        width: "100%",
-                        marginTop: 4,
-                        padding: "6px 8px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        background: "#ffffff",
-                      }}
-                    />
-                  </label>
-                ))}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {validationError && (
-          <div
-            role="alert"
-            style={{
-              padding: "8px 12px",
-              borderRadius: 7,
-              border: "1px solid #fca5a5",
-              background: "#fef2f2",
-              color: "#b91c1c",
-              fontSize: 12.5,
-              fontWeight: 700,
-            }}
-          >
-            {validationError}
-          </div>
-        )}
-
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            disabled={savingCall}
-            onClick={() => saveCall({ moveToNext: true })}
-            style={{
-              fontWeight: 700,
-              padding: "9px 16px",
-              borderRadius: 8,
-              border: "1px solid #15803d",
-              background: "#16a34a",
-              color: "#ffffff",
-              cursor: savingCall ? "not-allowed" : "pointer",
-            }}
-          >
-            {savingCall ? "Saving..." : "💾 Save & Next Lead"}
-          </button>
-          <button
-            type="button"
-            disabled={savingCall}
-            onClick={() => saveCall({ moveToNext: false })}
-            style={{
-              fontWeight: 600,
-              padding: "9px 16px",
-              borderRadius: 8,
-              border: "1px solid #64748b",
-              background: "#f1f5f9",
-              color: "#0f172a",
-              cursor: savingCall ? "not-allowed" : "pointer",
-            }}
-          >
-            ✓ Save &amp; Stop
-          </button>
-        </div>
-      </div>
-
-      {/* Call Logs */}
-      <div
-        style={{
-          padding: 14,
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#ffffff",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 8,
-            marginBottom: 10,
-          }}
-        >
-          <h4 style={{ margin: 0 }}>
-            🕘 Call Logs ({(callLogs || []).length} total — Page {callLogPage} of {totalPages},
-            10 per page)
-          </h4>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <button
-              type="button"
-              disabled={callLogPage <= 1}
-              onClick={() => setCallLogPage((p) => Math.max(1, p - 1))}
-            >
-              Prev 10
-            </button>
-            <span style={{ fontSize: 12 }}>
-              {callLogPage} / {totalPages}
-            </span>
-            <button
-              type="button"
-              disabled={callLogPage >= totalPages}
-              onClick={() => setCallLogPage((p) => Math.min(totalPages, p + 1))}
-            >
-              Next 10
-            </button>
-          </div>
-        </div>
-
-        <table
-          border="1"
-          cellPadding="7"
-          style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}
-        >
-          <thead>
-            <tr>
-              <th>Details</th>
-              <th>Time</th>
-              <th>Phone</th>
-              <th>Status</th>
-              <th>Disposition</th>
-              <th>Duration</th>
-            </tr>
-          </thead>
-          <tbody>
-            {pageCalls.map((c) => {
-              const open = Boolean(expandedCallIds[c.id]);
-              const cfEntries =
-                c.custom_fields && typeof c.custom_fields === "object"
-                  ? Object.entries(c.custom_fields).filter(([k]) => k !== "call_history")
-                  : [];
-              const rowHidePhone = Boolean(projectById[c.project_id]?.hide_phone_numbers);
-              const matchedLead = c.lead_id
-                ? effectiveLeads.find((l) => l.id === c.lead_id)
-                : null;
-              const logAssignee = matchedLead?.assigned_to
-                ? userById[matchedLead.assigned_to]
-                : null;
-              return (
-                <Fragment key={c.id}>
-                  <tr>
-                    <td>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedCallIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
-                        }
-                      >
-                        {open ? "Collapse" : "Expand"}
+                        Call
                       </button>
                     </td>
-                    <td>{c.created_at ? new Date(c.created_at).toLocaleString() : "-"}</td>
-                    <td>{rowHidePhone ? maskPhone(c.phone) : c.phone}</td>
-                    <td>{c.status}</td>
-                    <td>{c.disposition || "-"}</td>
-                    <td>{c.duration_seconds || 0}s</td>
                   </tr>
-                  {open && (
-                    <tr>
-                      <td colSpan="6" style={{ background: "#f8fafc" }}>
-                        <div style={{ marginBottom: 6 }}>
-                          <strong>Provider:</strong> {c.provider || "smartcall"} |{" "}
-                          {!isAgent && (
-                            <>
-                              <strong>User ID:</strong> <code>{logAssignee?.user_id || "—"}</code>{" "}
-                              |{" "}
-                            </>
-                          )}
-                          <strong>Notes:</strong> {c.notes || "-"}
-                        </div>
-                        <div style={{ marginBottom: 8 }}>
-                          <strong>Parameters:</strong>{" "}
-                          {cfEntries.length > 0
-                            ? cfEntries.map(([k, v]) => `${k}: ${String(v)}`).join(" | ")
-                            : "None"}
-                        </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQueueActive(false);
-                              setQueueLeadIds([]);
-                              setQueueIndex(0);
-                              if (matchedLead) {
-                                hydrateWorkspaceFromLead(matchedLead);
-                              }
-                              setForm((prev) => ({
-                                ...prev,
-                                lead_id: c.lead_id || "",
-                                phone: c.phone || "",
-                                status: "connected",
-                                disposition: c.disposition || "",
-                                notes: c.notes || "",
-                                custom_fields:
-                                  c.custom_fields && typeof c.custom_fields === "object"
-                                    ? { ...c.custom_fields }
-                                    : {},
-                                callStartedAt: new Date().toISOString(),
-                              }));
-                              onNotify?.(
-                                `Calling back ${
-                                  rowHidePhone ? maskPhone(c.phone) : c.phone
-                                }.`
-                              );
-                            }}
-                          >
-                            Call Back
-                          </button>
-                          {c.lead_id && (
-                            <button
-                              type="button"
-                              onClick={() => handleQuickFollowUp(c.lead_id)}
-                            >
-                              Schedule +24h Follow-Up
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )}
                 </Fragment>
               );
             })}
-            {pageCalls.length === 0 && (
+            {computedQueueLeads.length === 0 && (
               <tr>
-                <td colSpan="6">No call logs found.</td>
+                <td colSpan="6" style={{ padding: 20, textAlign: "center", color: "#64748b" }}>
+                  No pending calls match the selected campaigns and filters.
+                </td>
               </tr>
             )}
           </tbody>
