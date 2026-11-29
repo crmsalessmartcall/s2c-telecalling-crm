@@ -3,6 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
+function maskPhoneNumber(phone) {
+  const raw = String(phone || "").trim();
+  if (!raw) return "—";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
     ? lead.custom_fields
@@ -256,16 +264,17 @@ export default function CampaignPendingCallsTab({
   onNotify,
   onDialLead,
 }) {
+  const hidePhone = Boolean(campaign?.hide_phone_numbers);
   const canEditPrimaryPhone =
     !isAgent &&
-    ["admin", "super_admin", "manager"].includes(String(profile?.role || "").toLowerCase());
+    !hidePhone &&
+    ["admin", "super_admin", "manager", "tenant_admin"].includes(
+      String(profile?.role || "").toLowerCase()
+    );
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [notifiedFollowUpIds, setNotifiedFollowUpIds] = useState([]);
-
   const [filtersOpen, setFiltersOpen] = useState(false);
-
-  // Collapsed by default to keep initial load fast and compact even with 20+ fields
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
 
   const [callType, setCallType] = useState("all");
@@ -432,7 +441,7 @@ export default function CampaignPendingCallsTab({
       if (dueNow.length === 1) {
         const one = dueNow[0];
         onNotify?.(
-          `Follow-up due now for "${one.name || one.phone}" in campaign "${campaignName}".`
+          `Follow-up due now for "${one.name || (hidePhone ? maskPhoneNumber(one.phone) : one.phone)}" in campaign "${campaignName}".`
         );
       } else {
         onNotify?.(
@@ -440,7 +449,7 @@ export default function CampaignPendingCallsTab({
         );
       }
     }
-  }, [nowTick, userAllocatedLeads, notifiedFollowUpIds, campaign?.name, profile?.id, onNotify]);
+  }, [nowTick, userAllocatedLeads, notifiedFollowUpIds, campaign?.name, profile?.id, onNotify, hidePhone]);
 
   const callableQueue = useMemo(() => {
     const dueByMs = toEndOfDayMs(appliedFilters.dueByDate);
@@ -537,11 +546,13 @@ export default function CampaignPendingCallsTab({
     : null;
 
   useEffect(() => {
-    if (!activeLead?.id) {
+    const leadId = activeLead?.id || "";
+    const campId = activeLead?.project_id || activeLead?.campaign_id || "";
+    if (!leadId) {
       hydratedLeadKeyRef.current = "";
       return;
     }
-    const leadSessionKey = `${activeLead.id}:${isSingleProspectMode ? "single" : "queue"}`;
+    const leadSessionKey = `${leadId}:${campId}:${isSingleProspectMode ? "single" : "queue"}`;
     if (hydratedLeadKeyRef.current === leadSessionKey) {
       return;
     }
@@ -611,7 +622,8 @@ export default function CampaignPendingCallsTab({
     setRemark(String(getLeadFieldValue(activeLead, "remark") || activeLead.notes || ""));
     setDynamicFormValues(savedFormData);
     setExpandedHistoryIds({});
-  }, [activeLead, isSingleProspectMode, displayedCustomFields, campaignDispositions]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeLead?.id, activeLead?.project_id, activeLead?.campaign_id, isSingleProspectMode]);
 
   useEffect(() => {
     if (isSingleProspectMode || !callingActive) return;
@@ -710,7 +722,7 @@ export default function CampaignPendingCallsTab({
         }),
       });
       onNotify?.(
-        `Unassigned lead "${candidate.name || candidate.phone}" allocated to you.`
+        `Unassigned lead "${candidate.name || (hidePhone ? maskPhoneNumber(candidate.phone) : candidate.phone)}" allocated to you.`
       );
       await onReloadAll?.();
     }
@@ -757,7 +769,7 @@ export default function CampaignPendingCallsTab({
     if (!isSingleProspectMode) {
       onDialLead?.({ ...activeLead, phone: phoneToDial });
     } else {
-      onNotify?.(`Dialing ${phoneToDial}...`);
+      onNotify?.(`Dialing ${hidePhone ? maskPhoneNumber(phoneToDial) : phoneToDial}...`);
     }
   }
 
@@ -880,9 +892,13 @@ export default function CampaignPendingCallsTab({
       }
 
       hydratedLeadKeyRef.current = "";
+      const displayLabel =
+        leadNameVal.trim() ||
+        lead.name ||
+        (hidePhone ? maskPhoneNumber(lead.phone) : lead.phone);
 
       if (isSingleProspectMode) {
-        onNotify?.(`Saved call details for ${leadNameVal.trim() || lead.name || lead.phone}.`);
+        onNotify?.(`Saved call details for ${displayLabel}.`);
         await onReloadAll?.();
         onExitSingleCall?.();
         return;
@@ -896,7 +912,7 @@ export default function CampaignPendingCallsTab({
       if (options.closeAfter || !options.advanceToNext) {
         setCallingActive(false);
         setEmptyReason(remainingAfterThis.length === 0 ? "no_calls" : "");
-        onNotify?.(`Saved call details for ${leadNameVal.trim() || lead.name || lead.phone}.`);
+        onNotify?.(`Saved call details for ${displayLabel}.`);
         await onReloadAll?.();
         return;
       }
@@ -975,7 +991,11 @@ export default function CampaignPendingCallsTab({
             {isSingleProspectMode ? (
               <span>
                 Prospect Calling ·{" "}
-                <strong>{leadNameVal || activeLead.name || activeLead.phone}</strong>
+                <strong>
+                  {leadNameVal ||
+                    activeLead.name ||
+                    (hidePhone ? maskPhoneNumber(activeLead.phone) : activeLead.phone)}
+                </strong>
               </span>
             ) : (
               <span>
@@ -1140,6 +1160,17 @@ export default function CampaignPendingCallsTab({
                 </div>
 
                 <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Phone</strong>
+                  <span>
+                    {primaryPhoneVal
+                      ? hidePhone
+                        ? maskPhoneNumber(primaryPhoneVal)
+                        : primaryPhoneVal
+                      : "—"}
+                  </span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
                   <strong style={{ color: "#334155" }}>Source</strong>
                   <span>{activeLead.source || "—"}</span>
                 </div>
@@ -1173,6 +1204,8 @@ export default function CampaignPendingCallsTab({
                     const isEditingThis = Boolean(editable && editingFieldKeys[key]);
                     const currentVal =
                       key in customFieldEdits ? customFieldEdits[key] : existingCustom[key] ?? "";
+                    const isPhoneField =
+                      key === "phone" || String(cf.label || "").toLowerCase().includes("phone");
 
                     return (
                       <div
@@ -1186,7 +1219,7 @@ export default function CampaignPendingCallsTab({
                       >
                         <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
 
-                        {isEditingThis ? (
+                        {isEditingThis && !(hidePhone && isPhoneField) ? (
                           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                             {cf.field_type === "select" ? (
                               <select
@@ -1247,8 +1280,14 @@ export default function CampaignPendingCallsTab({
                           </div>
                         ) : (
                           <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                            {editable && (
+                            <span>
+                              {currentVal !== ""
+                                ? hidePhone && isPhoneField
+                                  ? maskPhoneNumber(currentVal)
+                                  : String(currentVal)
+                                : "N/A"}
+                            </span>
+                            {editable && !(hidePhone && isPhoneField) && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1300,7 +1339,11 @@ export default function CampaignPendingCallsTab({
                           style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
                         >
                           <strong style={{ color: "#334155" }}>{fk}</strong>
-                          <span>{String(fv)}</span>
+                          <span>
+                            {hidePhone && fk.toLowerCase().includes("phone")
+                              ? maskPhoneNumber(fv)
+                              : String(fv)}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -1486,7 +1529,13 @@ export default function CampaignPendingCallsTab({
                 </>
               ) : (
                 <>
-                  <span>{primaryPhoneVal || "No primary number"}</span>
+                  <span>
+                    {primaryPhoneVal
+                      ? hidePhone
+                        ? maskPhoneNumber(primaryPhoneVal)
+                        : primaryPhoneVal
+                      : "No primary number"}
+                  </span>
                   {primaryPhoneVal && (
                     <button
                       type="button"
@@ -1503,8 +1552,8 @@ export default function CampaignPendingCallsTab({
                       }}
                     >
                       {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Calling ${primaryPhoneVal}...`
-                        : `Call ${primaryPhoneVal}`}
+                        ? `Calling ${hidePhone ? maskPhoneNumber(primaryPhoneVal) : primaryPhoneVal}...`
+                        : `Call ${hidePhone ? maskPhoneNumber(primaryPhoneVal) : primaryPhoneVal}`}
                     </button>
                   )}
                   {canEditPrimaryPhone && (
@@ -1535,7 +1584,8 @@ export default function CampaignPendingCallsTab({
                 style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}
               >
                 <span>
-                  {secNum} <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
+                  {hidePhone ? maskPhoneNumber(secNum) : secNum}{" "}
+                  <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
                 </span>
                 <button
                   type="button"
@@ -1552,8 +1602,8 @@ export default function CampaignPendingCallsTab({
                   }}
                 >
                   {callPlacedForLead && callTargetPhone === secNum
-                    ? `Calling ${secNum}...`
-                    : `Call ${secNum}`}
+                    ? `Calling ${hidePhone ? maskPhoneNumber(secNum) : secNum}...`
+                    : `Call ${hidePhone ? maskPhoneNumber(secNum) : secNum}`}
                 </button>
               </div>
             ))}
