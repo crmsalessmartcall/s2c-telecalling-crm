@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { exportLeadsWithFormDataToCsv } from "@/lib/leadSampleHelpers";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -19,6 +20,41 @@ function getLeadFieldValue(lead, key) {
     return cf[key];
   }
   return "";
+}
+
+function getSecondaryDisposition(lead) {
+  const cf = getCustomFields(lead);
+  return (
+    lead?.secondary_disposition ||
+    lead?.sub_disposition ||
+    cf?.secondary_disposition ||
+    cf?.sub_disposition ||
+    ""
+  );
+}
+
+function extractSecondaryOptions(disp) {
+  const raw = Array.isArray(disp?.secondary_options)
+    ? disp.secondary_options
+    : Array.isArray(disp?.sub_dispositions)
+    ? disp.sub_dispositions
+    : typeof disp?.secondary_options === "string"
+    ? disp.secondary_options.split(",")
+    : typeof disp?.sub_dispositions === "string"
+    ? disp.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
+function getSavedFormDataMap(lead) {
+  const cf = getCustomFields(lead);
+  if (cf.call_form_data && typeof cf.call_form_data === "object") {
+    return cf.call_form_data;
+  }
+  if (cf.form_responses && typeof cf.form_responses === "object") {
+    return cf.form_responses;
+  }
+  return {};
 }
 
 function getUploadTypeLabel(lead) {
@@ -116,6 +152,8 @@ function getInteractionHistory(lead) {
       id: entry?.id || `hist-${idx}`,
       timestamp: entry?.timestamp || entry?.called_at || entry?.created_at || "",
       disposition: entry?.disposition || "—",
+      secondaryDisposition:
+        entry?.secondary_disposition || entry?.sub_disposition || "",
       comment: entry?.comment || entry?.remark || entry?.notes || "—",
       duration: entry?.duration || entry?.call_duration || "—",
       details: entry?.details || entry?.info || "",
@@ -128,6 +166,7 @@ function getInteractionHistory(lead) {
         id: `hist-latest-${lead?.id || "0"}`,
         timestamp: lead.last_called_at || lead.updated_at || "",
         disposition: lead.disposition || "—",
+        secondaryDisposition: getSecondaryDisposition(lead),
         comment: lead.notes || getLeadFieldValue(lead, "remark") || "—",
         duration: lead.call_duration || cf.call_duration || "—",
         details: cf.call_details || "",
@@ -175,65 +214,12 @@ function getStatusBadgeStyle(status) {
   return { background: "#ecfdf5", color: "#047857", border: "1px solid #a7f3d0" };
 }
 
-function downloadFilteredCsv(rows, userById, projectById) {
-  const headers = [
-    "Name",
-    "Phone",
-    "Email",
-    "Campaign",
-    "Assigned To",
-    "Status",
-    "Disposition",
-    "Follow-Up At",
-    "Source",
-    "Upload Type",
-    "Serial Number",
-    "Amount",
-    "Remark",
-    "Created At",
-  ];
-  const escapeCell = (val) => {
-    const str = val === undefined || val === null ? "" : String(val);
-    if (/[",\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
-    return str;
-  };
-  const lines = [headers.join(",")];
-  for (const l of rows || []) {
-    const assignee = userById[l.assigned_to];
-    const assigneeLabel = assignee
-      ? `${assignee.full_name || assignee.email}${assignee.user_id ? ` (${assignee.user_id})` : ""}`
-      : "Unassigned";
-    const campaignName = projectById[l.project_id]?.name || "";
-    lines.push(
-      [
-        l.name || "",
-        l.phone || "",
-        l.email || "",
-        campaignName,
-        assigneeLabel,
-        l.status || "new",
-        l.disposition || "",
-        l.follow_up_at || "",
-        l.source || "",
-        getUploadTypeLabel(l),
-        getLeadFieldValue(l, "serial_number"),
-        getLeadFieldValue(l, "amount"),
-        getLeadFieldValue(l, "remark") || l.notes || "",
-        l.created_at || "",
-      ]
-        .map(escapeCell)
-        .join(",")
-    );
-  }
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `prospects-export-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+function downloadFilteredCsv(rows, callFields = []) {
+  exportLeadsWithFormDataToCsv(
+    rows || [],
+    `prospects-export-${new Date().toISOString().slice(0, 10)}.csv`,
+    callFields
+  );
 }
 
 const filterInputStyle = {
@@ -315,6 +301,9 @@ export default function ProspectBrowseSection({
     otherData: true,
   });
 
+  // Collapsed by default to keep large field sets fast and compact on initial render
+  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+
   const emptyFilters = useMemo(
     () => ({
       search: "",
@@ -324,6 +313,7 @@ export default function ProspectBrowseSection({
       assignee: "all",
       status: "all",
       disposition: "all",
+      secondaryDisposition: "all",
       dueDate: "",
       createdFrom: "",
       createdTo: "",
@@ -358,6 +348,7 @@ export default function ProspectBrowseSection({
     source: "",
     status: "new",
     disposition: "",
+    secondary_disposition: "",
     follow_up_at: "",
     amount: "",
     remark: "",
@@ -382,6 +373,7 @@ export default function ProspectBrowseSection({
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [selectedDisposition, setSelectedDisposition] = useState("");
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
   const [followUpDateTime, setFollowUpDateTime] = useState("");
   const [remark, setRemark] = useState("");
   const [dynamicFormValues, setDynamicFormValues] = useState({});
@@ -420,11 +412,26 @@ export default function ProspectBrowseSection({
         list.push({
           name,
           requires_followup: Boolean(d?.requires_followup),
+          secondary_options: extractSecondaryOptions(d),
         });
       }
     }
     return list;
   }, [dispositions]);
+
+  const allSecondaryDispositionChoices = useMemo(() => {
+    const set = new Set();
+    for (const d of campaignDispositions) {
+      for (const opt of d.secondary_options || []) {
+        set.add(opt);
+      }
+    }
+    for (const l of leads || []) {
+      const sec = getSecondaryDisposition(l);
+      if (sec) set.add(String(sec).trim());
+    }
+    return Array.from(set);
+  }, [campaignDispositions, leads]);
 
   const displayedCustomFields = useMemo(() => {
     return (callFields || []).filter((cf) => cf?.is_displayed !== false);
@@ -441,6 +448,8 @@ export default function ProspectBrowseSection({
   useEffect(() => {
     if (!activeCallingLead) return;
     const cf = getCustomFields(activeCallingLead);
+    const savedFormData = getSavedFormDataMap(activeCallingLead);
+
     const nextEdits = {};
     for (const item of displayedCustomFields) {
       const key = item.field_key;
@@ -454,6 +463,7 @@ export default function ProspectBrowseSection({
       ? cf.secondary_phones
       : [];
 
+    setProspectDetailsOpen(false);
     setLeadNameVal(activeCallingLead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(activeCallingLead.phone || "");
@@ -467,20 +477,22 @@ export default function ProspectBrowseSection({
     setEditingFieldKeys({});
     setExpandedHistoryIds({});
 
-    const hasValidDisp = campaignDispositions.some(
-      (d) =>
-        d.name.toLowerCase() ===
-        String(activeCallingLead.disposition || "").toLowerCase()
-    );
-    const initialDisp = hasValidDisp ? activeCallingLead.disposition : "";
+    const matchedDispObj =
+      campaignDispositions.find(
+        (d) =>
+          d.name.toLowerCase() ===
+          String(activeCallingLead.disposition || "").toLowerCase()
+      ) || null;
+    const initialDisp = matchedDispObj ? matchedDispObj.name : "";
     setSelectedDisposition(initialDisp);
 
-    const needsFu = dispositionNeedsFollowUp(
-      campaignDispositions.find(
-        (d) => d.name.toLowerCase() === initialDisp.toLowerCase()
-      ),
-      initialDisp
+    const savedSec = String(getSecondaryDisposition(activeCallingLead) || "");
+    const availableSec = extractSecondaryOptions(matchedDispObj);
+    setSelectedSecondaryDisposition(
+      availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
     );
+
+    const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
     const existingFuInput = activeCallingLead.follow_up_at
       ? toLocalDateTimeInputValue(activeCallingLead.follow_up_at)
       : "";
@@ -500,7 +512,7 @@ export default function ProspectBrowseSection({
           ""
       )
     );
-    setDynamicFormValues({});
+    setDynamicFormValues(savedFormData);
     setCallValidationError("");
   }, [activeCallingLead, displayedCustomFields, campaignDispositions]);
 
@@ -513,6 +525,10 @@ export default function ProspectBrowseSection({
     );
   }, [campaignDispositions, selectedDisposition]);
 
+  const secondaryDispositionOptions = useMemo(() => {
+    return extractSecondaryOptions(selectedDispositionObj);
+  }, [selectedDispositionObj]);
+
   const showFollowUpField = useMemo(() => {
     if (!selectedDisposition) return false;
     return dispositionNeedsFollowUp(selectedDispositionObj, selectedDisposition);
@@ -520,13 +536,24 @@ export default function ProspectBrowseSection({
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
+    const targetLower = String(selectedDisposition).trim().toLowerCase();
     return (forms || []).filter((fm) => {
       const linked = Array.isArray(fm.linked_dispositions)
         ? fm.linked_dispositions
         : [];
-      return linked.includes(selectedDisposition);
+      return linked.some(
+        (item) => String(item || "").trim().toLowerCase() === targetLower
+      );
     });
   }, [forms, selectedDisposition]);
+
+  const editSecondaryOptions = useMemo(() => {
+    const matched = campaignDispositions.find(
+      (d) =>
+        d.name.toLowerCase() === String(editForm.disposition || "").toLowerCase()
+    );
+    return extractSecondaryOptions(matched);
+  }, [campaignDispositions, editForm.disposition]);
 
   const projectById = useMemo(() => {
     const map = {};
@@ -580,6 +607,7 @@ export default function ProspectBrowseSection({
     if (appliedFilters.assignee !== "all") count += 1;
     if (appliedFilters.status !== "all") count += 1;
     if (appliedFilters.disposition !== "all") count += 1;
+    if (appliedFilters.secondaryDisposition !== "all") count += 1;
     if (appliedFilters.dueDate) count += 1;
     if (appliedFilters.createdFrom || appliedFilters.createdTo) count += 1;
     if (appliedFilters.lastCalledFrom || appliedFilters.lastCalledTo) count += 1;
@@ -650,6 +678,17 @@ export default function ProspectBrowseSection({
         }
       }
 
+      const secDispVal = String(getSecondaryDisposition(lead) || "");
+      if (appliedFilters.secondaryDisposition !== "all") {
+        if (appliedFilters.secondaryDisposition === "__none__" && secDispVal) return false;
+        if (
+          appliedFilters.secondaryDisposition !== "__none__" &&
+          secDispVal !== appliedFilters.secondaryDisposition
+        ) {
+          return false;
+        }
+      }
+
       if (appliedFilters.dueDate) {
         if (!lead.follow_up_at) return false;
         const fuDate = new Date(lead.follow_up_at).toISOString().slice(0, 10);
@@ -713,6 +752,12 @@ export default function ProspectBrowseSection({
   const hasSelection = selectedIds.length > 0;
   const isDeleteBulk = bulkAction === "delete";
 
+  function applyQuickFollowUpOffset(hoursToAdd) {
+    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
+    setFollowUpDateTime(toLocalDateTimeInputValue(target));
+    setCallValidationError("");
+  }
+
   function openEditView(lead) {
     if (!lead) return;
     const cf = getCustomFields(lead);
@@ -732,6 +777,7 @@ export default function ProspectBrowseSection({
       source: lead.source || "",
       status: lead.status || "new",
       disposition: lead.disposition || "",
+      secondary_disposition: String(getSecondaryDisposition(lead) || ""),
       follow_up_at: lead.follow_up_at
         ? toLocalDateTimeInputValue(lead.follow_up_at)
         : "",
@@ -763,9 +809,12 @@ export default function ProspectBrowseSection({
     setEditValidationError("");
     setSavingEdit(true);
     try {
+      const cleanSecDisp = String(editForm.secondary_disposition || "").trim();
       const mergedCustom = {
         ...getCustomFields(editingLead),
         ...editForm.customFields,
+        secondary_disposition: cleanSecDisp,
+        sub_disposition: cleanSecDisp,
         ...(editForm.amount !== "" ? { amount: editForm.amount } : {}),
         ...(editForm.remark !== "" ? { remark: editForm.remark } : {}),
         ...(editForm.serial_number !== "" ? { serial_number: editForm.serial_number } : {}),
@@ -784,6 +833,8 @@ export default function ProspectBrowseSection({
         source: editForm.source.trim() || null,
         status: nextStatus,
         disposition: editForm.disposition || null,
+        secondary_disposition: cleanSecDisp || null,
+        sub_disposition: cleanSecDisp || null,
         follow_up_at: nextFollowUpIso,
         notes: editForm.remark.trim() || null,
         amount: editForm.amount,
@@ -844,7 +895,7 @@ export default function ProspectBrowseSection({
     if (!activeCallingLead || !phoneToDial) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    // Telephony integration placeholder: intentionally no-op / no dialer switch right now.
+    onDialLead?.({ ...activeCallingLead, phone: phoneToDial });
   }
 
   async function handleSaveSingleLeadCall() {
@@ -893,22 +944,52 @@ export default function ProspectBrowseSection({
 
       const existingCustom = getCustomFields(activeCallingLead);
       const existingHistory = getInteractionHistory(activeCallingLead);
+      const cleanedFormData = Object.fromEntries(
+        Object.entries(dynamicFormValues || {}).filter(
+          ([k, v]) =>
+            Boolean(k) &&
+            v !== undefined &&
+            v !== null &&
+            String(v).trim() !== ""
+        )
+      );
+      const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
+
       const newEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
         disposition: selectedDisposition || activeCallingLead.disposition || "—",
+        secondary_disposition: selectedSecondaryDisposition || "",
+        sub_disposition: selectedSecondaryDisposition || "",
         comment: remark.trim() || "—",
         duration: existingCustom.call_duration || "—",
         phone_dialed: callTargetPhone || primaryPhoneVal || activeCallingLead.phone || "",
+        form_data:
+          Object.keys(cleanedFormData).length > 0 ? cleanedFormData : undefined,
       };
 
       const mergedCustom = {
         ...existingCustom,
         ...customFieldEdits,
         secondary_phones: secondaryNumbers,
+        secondary_disposition: selectedSecondaryDisposition || "",
+        sub_disposition: selectedSecondaryDisposition || "",
         ...(remark.trim() ? { remark: remark.trim() } : {}),
-        ...(Object.keys(dynamicFormValues).length > 0
-          ? { call_form_data: dynamicFormValues }
+        ...(Object.keys(cleanedFormData).length > 0
+          ? {
+              call_form_data: {
+                ...(existingCustom.call_form_data || {}),
+                ...cleanedFormData,
+              },
+              form_responses: {
+                ...(existingCustom.form_responses || {}),
+                ...cleanedFormData,
+              },
+              ...(activeFormNames.length > 0
+                ? { form_name: activeFormNames.join(", ") }
+                : {}),
+              ...cleanedFormData,
+            }
           : {}),
         call_history: [newEntry, ...existingHistory],
       };
@@ -920,6 +1001,8 @@ export default function ProspectBrowseSection({
           : activeCallingLead.phone,
         status: nextStatus,
         disposition: selectedDisposition || activeCallingLead.disposition || null,
+        secondary_disposition: selectedSecondaryDisposition || null,
+        sub_disposition: selectedSecondaryDisposition || null,
         follow_up_at: effectiveFollowUpIso,
         last_called_at: new Date().toISOString(),
         notes: remark.trim() || activeCallingLead.notes || null,
@@ -1132,12 +1215,13 @@ export default function ProspectBrowseSection({
       onDownloadCsv(filteredLeads);
       return;
     }
-    downloadFilteredCsv(filteredLeads, userById, projectById);
+    downloadFilteredCsv(filteredLeads, callFields);
     onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
   }
 
   if (activeCallingLead) {
     const existingCustom = getCustomFields(activeCallingLead);
+    const savedFormData = getSavedFormDataMap(activeCallingLead);
     const allHistory = getInteractionHistory(activeCallingLead);
     const latestThreeHistory = allHistory.slice(0, 3);
     const uploadTypeText = getUploadTypeLabel(activeCallingLead);
@@ -1193,289 +1277,344 @@ export default function ProspectBrowseSection({
             gap: 16,
           }}
         >
-          <div style={{ display: "grid", gap: 4 }}>
-            <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
-              {leadNameVal || activeCallingLead.name || "Unnamed Prospect"}
-            </h3>
-            {activeFollowUpLabel && (
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: "#b45309" }}>
-                Follow-up scheduled for: {activeFollowUpLabel}
-              </div>
-            )}
-          </div>
-
           <div
             style={{
-              border: "1px solid #bbf7d0",
-              borderRadius: 8,
-              overflow: "hidden",
-              background: "#ffffff",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              flexWrap: "wrap",
+              gap: 10,
             }}
           >
-            <div
-              style={{
-                padding: "8px 14px",
-                background: "#dcfce7",
-                color: "#166534",
-                fontWeight: 700,
-                fontSize: 13,
-              }}
-            >
-              Prospect details
+            <div style={{ display: "grid", gap: 4 }}>
+              <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
+                {leadNameVal || activeCallingLead.name || "Unnamed Prospect"}
+              </h3>
+              {activeFollowUpLabel && (
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#b45309" }}>
+                  Follow-up scheduled for: {activeFollowUpLabel}
+                </div>
+              )}
             </div>
 
-            <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+            <button
+              type="button"
+              onClick={() => setProspectDetailsOpen((prev) => !prev)}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #86efac",
+                background: prospectDetailsOpen ? "#dcfce7" : "#f0fdf4",
+                color: "#166534",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {prospectDetailsOpen ? "Hide Prospect Details ▲" : "Show Prospect Details ▼"}
+            </button>
+          </div>
+
+          {prospectDetailsOpen && (
+            <div
+              style={{
+                border: "1px solid #bbf7d0",
+                borderRadius: 8,
+                overflow: "hidden",
+                background: "#ffffff",
+              }}
+            >
               <div
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "150px 1fr",
-                  alignItems: "center",
-                  gap: 10,
+                  padding: "8px 14px",
+                  background: "#dcfce7",
+                  color: "#166534",
+                  fontWeight: 700,
+                  fontSize: 13,
                 }}
               >
-                <strong style={{ color: "#334155" }}>Name</strong>
-                {editingName ? (
-                  <div
-                    style={{
-                      display: "flex",
-                      gap: 8,
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <input
-                      type="text"
-                      value={leadNameVal}
-                      onChange={(e) => setLeadNameVal(e.target.value)}
-                      style={{
-                        padding: "5px 8px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        minWidth: 200,
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(false)}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Done
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      gap: 10,
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span>{leadNameVal || "—"}</span>
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(true)}
-                      style={{
-                        padding: "2px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        color: "#0f766e",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      edit
-                    </button>
-                  </div>
-                )}
+                Prospect details
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Source</strong>
-                <span>{activeCallingLead.source || "—"}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Upload Type</strong>
-                <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Created At</strong>
-                <span>{createdAtText}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Follow-Up Detail</strong>
-                <span
+              <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+                <div
                   style={{
-                    color: activeFollowUpLabel ? "#b45309" : "#64748b",
-                    fontWeight: activeFollowUpLabel ? 700 : 400,
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    alignItems: "center",
+                    gap: 10,
                   }}
                 >
-                  {activeFollowUpLabel ? `Follow-up on ${activeFollowUpLabel}` : "No follow-up set"}
-                </span>
-              </div>
-
-              <div
-                style={{
-                  marginTop: 4,
-                  paddingTop: 10,
-                  borderTop: "1px solid #e2e8f0",
-                  display: "grid",
-                  gap: 10,
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>
-                  Custom Fields
-                </div>
-
-                {displayedCustomFields.map((cf) => {
-                  const key = cf.field_key;
-                  const editable = cf.is_editable !== false;
-                  const isEditingThis = Boolean(editable && editingFieldKeys[key]);
-                  const currentVal =
-                    key in customFieldEdits
-                      ? customFieldEdits[key]
-                      : existingCustom[key] ?? "";
-
-                  return (
+                  <strong style={{ color: "#334155" }}>Name</strong>
+                  {editingName ? (
                     <div
-                      key={cf.id || key}
                       style={{
-                        display: "grid",
-                        gridTemplateColumns: "150px 1fr",
+                        display: "flex",
+                        gap: 8,
                         alignItems: "center",
-                        gap: 10,
+                        flexWrap: "wrap",
                       }}
                     >
-                      <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+                      <input
+                        type="text"
+                        value={leadNameVal}
+                        onChange={(e) => setLeadNameVal(e.target.value)}
+                        style={{
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          minWidth: 200,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(false)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Done
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 10,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>{leadNameVal || "—"}</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(true)}
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 5,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          color: "#0f766e",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        edit
+                      </button>
+                    </div>
+                  )}
+                </div>
 
-                      {isEditingThis ? (
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 8,
-                            alignItems: "center",
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          {cf.field_type === "select" ? (
-                            <select
-                              value={currentVal}
-                              onChange={(e) =>
-                                setCustomFieldEdits((prev) => ({
-                                  ...prev,
-                                  [key]: e.target.value,
-                                }))
-                              }
-                              style={{
-                                padding: "5px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                              }}
-                            >
-                              <option value="">-- Select --</option>
-                              {(cf.options || []).map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              type={
-                                cf.field_type === "number"
-                                  ? "number"
-                                  : cf.field_type === "date"
-                                  ? "date"
-                                  : "text"
-                              }
-                              value={currentVal}
-                              onChange={(e) =>
-                                setCustomFieldEdits((prev) => ({
-                                  ...prev,
-                                  [key]: e.target.value,
-                                }))
-                              }
-                              style={{
-                                padding: "5px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                minWidth: 180,
-                              }}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
-                            }
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Source</strong>
+                  <span>{activeCallingLead.source || "—"}</span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Upload Type</strong>
+                  <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Created At</strong>
+                  <span>{createdAtText}</span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Follow-Up Detail</strong>
+                  <span
+                    style={{
+                      color: activeFollowUpLabel ? "#b45309" : "#64748b",
+                      fontWeight: activeFollowUpLabel ? 700 : 400,
+                    }}
+                  >
+                    {activeFollowUpLabel ? `Follow-up on ${activeFollowUpLabel}` : "No follow-up set"}
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 10,
+                    borderTop: "1px solid #e2e8f0",
+                    display: "grid",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>
+                    Custom Fields
+                  </div>
+
+                  {displayedCustomFields.map((cf) => {
+                    const key = cf.field_key;
+                    const editable = cf.is_editable !== false;
+                    const isEditingThis = Boolean(editable && editingFieldKeys[key]);
+                    const currentVal =
+                      key in customFieldEdits
+                        ? customFieldEdits[key]
+                        : existingCustom[key] ?? "";
+
+                    return (
+                      <div
+                        key={cf.id || key}
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "150px 1fr",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+
+                        {isEditingThis ? (
+                          <div
                             style={{
-                              padding: "4px 10px",
-                              borderRadius: 6,
-                              border: "1px solid #cbd5e1",
-                              background: "#f8fafc",
-                              fontSize: 12,
-                              cursor: "pointer",
+                              display: "flex",
+                              gap: 8,
+                              alignItems: "center",
+                              flexWrap: "wrap",
                             }}
                           >
-                            Done
-                          </button>
-                        </div>
-                      ) : (
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 10,
-                            alignItems: "center",
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                          {editable && (
+                            {cf.field_type === "select" ? (
+                              <select
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomFieldEdits((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                }
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                }}
+                              >
+                                <option value="">-- Select --</option>
+                                {(cf.options || []).map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type={
+                                  cf.field_type === "number"
+                                    ? "number"
+                                    : cf.field_type === "date"
+                                    ? "date"
+                                    : "text"
+                                }
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomFieldEdits((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                }
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                  minWidth: 180,
+                                }}
+                              />
+                            )}
                             <button
                               type="button"
                               onClick={() =>
-                                setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
                               }
                               style={{
-                                padding: "2px 8px",
-                                borderRadius: 5,
+                                padding: "4px 10px",
+                                borderRadius: 6,
                                 border: "1px solid #cbd5e1",
                                 background: "#f8fafc",
-                                color: "#0f766e",
-                                fontSize: 11.5,
-                                fontWeight: 600,
+                                fontSize: 12,
                                 cursor: "pointer",
                               }}
                             >
-                              edit
+                              Done
                             </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 10,
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
+                            {editable && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                }
+                                style={{
+                                  padding: "2px 8px",
+                                  borderRadius: 5,
+                                  border: "1px solid #cbd5e1",
+                                  background: "#f8fafc",
+                                  color: "#0f766e",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                edit
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
 
-                {displayedCustomFields.length === 0 && (
-                  <div style={{ fontSize: 12, color: "#64748b" }}>
-                    No custom fields configured for this campaign.
-                  </div>
-                )}
+                  {displayedCustomFields.length === 0 && (
+                    <div style={{ fontSize: 12, color: "#64748b" }}>
+                      No custom fields configured for this campaign.
+                    </div>
+                  )}
+
+                  {Object.keys(savedFormData).length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        paddingTop: 8,
+                        borderTop: "1px dashed #cbd5e1",
+                        display: "grid",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
+                        Saved Form Data
+                        {existingCustom.form_name ? ` (${existingCustom.form_name})` : ""}
+                      </div>
+                      {Object.entries(savedFormData).map(([fk, fv]) => (
+                        <div
+                          key={fk}
+                          style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
+                        >
+                          <strong style={{ color: "#334155" }}>{fk}</strong>
+                          <span>{String(fv)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div style={{ display: "grid", gap: 6 }}>
             <div
@@ -1537,6 +1676,7 @@ export default function ProspectBrowseSection({
                       >
                         <span>
                           {formattedDate} · <strong>{item.disposition}</strong>
+                          {item.secondaryDisposition ? ` (${item.secondaryDisposition})` : ""}
                         </span>
                         <span>{isOpen ? "Hide details ▲" : "View details ▼"}</span>
                       </button>
@@ -1556,6 +1696,11 @@ export default function ProspectBrowseSection({
                           <div>
                             <strong>Disposition:</strong> {item.disposition || "—"}
                           </div>
+                          {item.secondaryDisposition && (
+                            <div>
+                              <strong>Secondary Disposition:</strong> {item.secondaryDisposition}
+                            </div>
+                          )}
                           <div>
                             <strong>Comment / Remark:</strong> {item.comment || "—"}
                           </div>
@@ -1804,13 +1949,13 @@ export default function ProspectBrowseSection({
                       onChange={(e) => {
                         const nextDisp = e.target.value;
                         setSelectedDisposition(nextDisp);
-                        setCallValidationError("");
-                        const needsFu = dispositionNeedsFollowUp(
-                          campaignDispositions.find(
-                            (d) => d.name.toLowerCase() === nextDisp.toLowerCase()
-                          ),
-                          nextDisp
+                        const nextObj = campaignDispositions.find(
+                          (d) => d.name.toLowerCase() === nextDisp.toLowerCase()
                         );
+                        const nextSecList = extractSecondaryOptions(nextObj);
+                        setSelectedSecondaryDisposition(nextSecList[0] || "");
+                        setCallValidationError("");
+                        const needsFu = dispositionNeedsFollowUp(nextObj, nextDisp);
                         if (needsFu) {
                           const nowStr = toLocalDateTimeInputValue(Date.now());
                           setFollowUpDateTime((prev) =>
@@ -1836,6 +1981,39 @@ export default function ProspectBrowseSection({
               >
                 No disposition configured for this campaign.
               </div>
+            )}
+
+            {secondaryDispositionOptions.length > 0 && (
+              <label
+                style={{
+                  marginTop: 6,
+                  maxWidth: 320,
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: "#334155",
+                  display: "grid",
+                  gap: 4,
+                }}
+              >
+                <span>Secondary Disposition ({selectedDisposition})</span>
+                <select
+                  value={selectedSecondaryDisposition}
+                  onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 13,
+                  }}
+                >
+                  {secondaryDispositionOptions.map((secOpt) => (
+                    <option key={secOpt} value={secOpt}>
+                      {secOpt}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </div>
 
@@ -1896,6 +2074,31 @@ export default function ProspectBrowseSection({
                           </label>
                         );
                       }
+                      if (ff.field_type === "radio") {
+                        return (
+                          <div key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
+                            <div>{ff.label}</div>
+                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                              {(ff.options || []).map((opt) => (
+                                <label key={opt} style={{ fontWeight: 400, cursor: "pointer" }}>
+                                  <input
+                                    type="radio"
+                                    name={`single_form_${fm.id}_${ff.key}`}
+                                    checked={val === opt}
+                                    onChange={() =>
+                                      setDynamicFormValues((prev) => ({
+                                        ...prev,
+                                        [ff.key]: opt,
+                                      }))
+                                    }
+                                  />{" "}
+                                  {opt}
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      }
                       return (
                         <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
                           {ff.label}
@@ -1938,38 +2141,77 @@ export default function ProspectBrowseSection({
               display: "grid",
               gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
               gap: 12,
+              alignItems: "start",
             }}
           >
             {showFollowUpField && (
-              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
-                Follow-Up Date &amp; Time * (Current or Future Only)
-                <input
-                  type="datetime-local"
-                  min={minAllowedFollowUpInput}
-                  value={followUpDateTime}
-                  onChange={(e) => {
-                    const picked = e.target.value;
-                    const earliest = toLocalDateTimeInputValue(Date.now());
-                    if (picked && picked < earliest) {
-                      setFollowUpDateTime(earliest);
-                      setCallValidationError(
-                        "Cannot pick a past date/time. Reset to current time."
-                      );
-                      return;
-                    }
-                    setFollowUpDateTime(picked);
-                    setCallValidationError("");
-                  }}
-                  style={{
-                    width: "100%",
-                    marginTop: 4,
-                    padding: "6px 8px",
-                    borderRadius: 6,
-                    border: callValidationError ? "1px solid #dc2626" : "1px solid #cbd5e1",
-                    boxSizing: "border-box",
-                  }}
-                />
-              </label>
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  border: callValidationError ? "1px solid #dc2626" : "1px solid #fde68a",
+                  background: "#fffbeb",
+                  display: "grid",
+                  gap: 6,
+                }}
+              >
+                <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                  Future Follow-Up Date &amp; Time * (Current or Future Only)
+                  <input
+                    type="datetime-local"
+                    min={minAllowedFollowUpInput}
+                    value={followUpDateTime}
+                    onChange={(e) => {
+                      const picked = e.target.value;
+                      const earliest = toLocalDateTimeInputValue(Date.now());
+                      if (picked && picked < earliest) {
+                        setFollowUpDateTime(earliest);
+                        setCallValidationError(
+                          "Cannot pick a past date/time. Reset to current time."
+                        );
+                        return;
+                      }
+                      setFollowUpDateTime(picked);
+                      setCallValidationError("");
+                    }}
+                    style={{
+                      width: "100%",
+                      marginTop: 4,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      boxSizing: "border-box",
+                    }}
+                  />
+                </label>
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {[
+                    { label: "+1h", hours: 1 },
+                    { label: "+3h", hours: 3 },
+                    { label: "+24h", hours: 24 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyQuickFollowUpOffset(preset.hours)}
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        color: "#0f172a",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
 
             <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
@@ -2231,13 +2473,47 @@ export default function ProspectBrowseSection({
               Disposition
               <select
                 value={editForm.disposition}
-                onChange={(e) => setEditForm((f) => ({ ...f, disposition: e.target.value }))}
+                onChange={(e) => {
+                  const nextDisp = e.target.value;
+                  const matched = campaignDispositions.find(
+                    (d) => d.name.toLowerCase() === nextDisp.toLowerCase()
+                  );
+                  const secOpts = extractSecondaryOptions(matched);
+                  setEditForm((f) => ({
+                    ...f,
+                    disposition: nextDisp,
+                    secondary_disposition: secOpts.includes(f.secondary_disposition)
+                      ? f.secondary_disposition
+                      : secOpts[0] || "",
+                  }));
+                }}
                 style={filterInputStyle}
               >
                 <option value="">-- None --</option>
-                {(dispositions || []).map((d) => (
-                  <option key={d.id || d.name} value={d.name}>
+                {campaignDispositions.map((d) => (
+                  <option key={d.name} value={d.name}>
                     {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              Secondary Disposition
+              <select
+                value={editForm.secondary_disposition}
+                onChange={(e) =>
+                  setEditForm((f) => ({ ...f, secondary_disposition: e.target.value }))
+                }
+                style={filterInputStyle}
+              >
+                <option value="">-- None --</option>
+                {(editSecondaryOptions.length > 0
+                  ? editSecondaryOptions
+                  : allSecondaryDispositionChoices
+                ).map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
                   </option>
                 ))}
               </select>
@@ -2778,9 +3054,31 @@ export default function ProspectBrowseSection({
                     >
                       <option value="all">All Dispositions</option>
                       <option value="__none__">No Disposition</option>
-                      {(dispositions || []).map((d) => (
-                        <option key={d.id || d.name} value={d.name}>
+                      {campaignDispositions.map((d) => (
+                        <option key={d.name} value={d.name}>
                           {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                    Secondary Disposition
+                    <select
+                      value={draftFilters.secondaryDisposition}
+                      onChange={(e) =>
+                        setDraftFilters((f) => ({
+                          ...f,
+                          secondaryDisposition: e.target.value,
+                        }))
+                      }
+                      style={filterInputStyle}
+                    >
+                      <option value="all">All Secondary Dispositions</option>
+                      <option value="__none__">No Secondary Disposition</option>
+                      {allSecondaryDispositionChoices.map((secOpt) => (
+                        <option key={secOpt} value={secOpt}>
+                          {secOpt}
                         </option>
                       ))}
                     </select>
@@ -3051,6 +3349,7 @@ export default function ProspectBrowseSection({
               const amountVal = getLeadFieldValue(lead, "amount");
               const remarkVal = getLeadFieldValue(lead, "remark") || lead.notes;
               const serialVal = getLeadFieldValue(lead, "serial_number");
+              const secDispVal = getSecondaryDisposition(lead);
               const isSelected = selectedIds.includes(lead.id);
               const badgeStyle = getStatusBadgeStyle(lead.status);
               const followUpLabel = formatFollowUpLabel(lead);
@@ -3125,7 +3424,25 @@ export default function ProspectBrowseSection({
                       {lead.status || "new"}
                     </span>
                   </td>
-                  <td>{lead.disposition || "—"}</td>
+                  <td>
+                    <div>{lead.disposition || "—"}</div>
+                    {secDispVal && (
+                      <div
+                        style={{
+                          marginTop: 2,
+                          display: "inline-block",
+                          padding: "1px 7px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: "#eef2ff",
+                          color: "#3730a3",
+                        }}
+                      >
+                        {secDispVal}
+                      </div>
+                    )}
+                  </td>
                   <td style={{ textAlign: "center", whiteSpace: "nowrap" }}>
                     <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
                       <button
@@ -3306,8 +3623,8 @@ export default function ProspectBrowseSection({
                 }}
               >
                 <option value="">-- Select Disposition --</option>
-                {(dispositions || []).map((d) => (
-                  <option key={d.id || d.name} value={d.name}>
+                {campaignDispositions.map((d) => (
+                  <option key={d.name} value={d.name}>
                     {d.name}
                   </option>
                 ))}
@@ -3366,3 +3683,4 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
+
