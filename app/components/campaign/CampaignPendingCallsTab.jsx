@@ -21,6 +21,58 @@ function getLeadFieldValue(lead, key) {
   return "";
 }
 
+function getUploadTypeLabel(lead) {
+  const cf = getCustomFields(lead);
+  const raw = String(
+    lead?.upload_type ||
+      lead?.ingestion_type ||
+      lead?.entry_type ||
+      cf?.upload_type ||
+      cf?.ingestion_type ||
+      cf?.entry_type ||
+      lead?.source ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    raw.includes("api") ||
+    raw.includes("webhook") ||
+    raw.includes("ingest") ||
+    raw.includes("rest")
+  ) {
+    return "API";
+  }
+  if (
+    raw.includes("csv") ||
+    raw.includes("excel") ||
+    raw.includes("xls") ||
+    raw.includes("xlsx") ||
+    raw.includes("file") ||
+    raw.includes("upload") ||
+    raw.includes("bulk")
+  ) {
+    return "CSV";
+  }
+  if (raw.includes("manual") || raw.includes("ui") || raw.includes("form")) {
+    return "Manual";
+  }
+  return raw ? raw.toUpperCase() : "Manual";
+}
+
+function formatCreatedDateTime(lead) {
+  const raw =
+    lead?.created_at ||
+    lead?.createdAt ||
+    getCustomFields(lead)?.created_at ||
+    "";
+  if (!raw) return "—";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return String(raw);
+  return parsed.toLocaleString();
+}
+
 function getInteractionHistory(lead) {
   const cf = getCustomFields(lead);
   const rawList = Array.isArray(lead?.call_history)
@@ -443,7 +495,11 @@ export default function CampaignPendingCallsTab({
     if (!activeLead || !phoneToDial) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    onDialLead?.({ ...activeLead, phone: phoneToDial });
+    if (!isSingleProspectMode) {
+      onDialLead?.({ ...activeLead, phone: phoneToDial });
+    } else {
+      onNotify?.(`Dialing ${phoneToDial}...`);
+    }
   }
 
   function toggleHistoryItem(historyId) {
@@ -566,6 +622,8 @@ export default function CampaignPendingCallsTab({
     const existingCustom = getCustomFields(activeLead);
     const allHistory = getInteractionHistory(activeLead);
     const latestThreeHistory = allHistory.slice(0, 3);
+    const uploadTypeText = getUploadTypeLabel(activeLead);
+    const createdAtText = formatCreatedDateTime(activeLead);
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -713,6 +771,16 @@ export default function CampaignPendingCallsTab({
               <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
                 <strong style={{ color: "#334155" }}>Source</strong>
                 <span>{activeLead.source || "—"}</span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Upload Type</strong>
+                <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <strong style={{ color: "#334155" }}>Created At</strong>
+                <span>{createdAtText}</span>
               </div>
 
               <div
