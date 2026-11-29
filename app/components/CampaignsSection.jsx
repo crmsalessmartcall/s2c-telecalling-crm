@@ -16,7 +16,7 @@ function isArchivedStatus(status) {
   return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
 }
 
-function isFutureFollowUp(lead, nowMs = Date.now()) {
+function hasFutureFollowUp(lead, nowMs = Date.now()) {
   if (!lead?.follow_up_at) return false;
   const ms = new Date(lead.follow_up_at).getTime();
   return !Number.isNaN(ms) && ms > nowMs;
@@ -34,12 +34,6 @@ function isLeadCompletedOrClosed(lead, nowMs = Date.now()) {
     return true;
   }
   return false;
-}
-
-function hasFutureFollowUp(lead, nowMs = Date.now()) {
-  if (!lead?.follow_up_at) return false;
-  const ms = new Date(lead.follow_up_at).getTime();
-  return !Number.isNaN(ms) && ms > nowMs;
 }
 
 function isFollowUpCandidate(lead) {
@@ -168,6 +162,29 @@ export default function CampaignsSection({
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
 
+  const effectiveAllLeads = useMemo(() => {
+    const deletedSet = new Set(localDeletedLeadIds);
+    return (leads || [])
+      .filter((l) => l && !l.is_deleted && !deletedSet.has(l.id))
+      .map((l) => ({
+        ...l,
+        ...(localLeadPatches[l.id] || {}),
+      }));
+  }, [leads, localLeadPatches, localDeletedLeadIds]);
+
+  // Single O(N) pass over loaded leads to compute pending call counts per campaign (no extra API calls)
+  const pendingCountByProjectId = useMemo(() => {
+    const counts = {};
+    for (const lead of effectiveAllLeads) {
+      if (!lead?.project_id) continue;
+      if (!isPendingCallQueueItem(lead) || hasFutureFollowUp(lead, nowTick)) continue;
+      if (isAgent && profile?.id && lead.assigned_to !== profile.id) continue;
+      const pid = String(lead.project_id);
+      counts[pid] = (counts[pid] || 0) + 1;
+    }
+    return counts;
+  }, [effectiveAllLeads, nowTick, isAgent, profile?.id]);
+
   // Campaigns visible to the logged-in agent (strictly Member campaigns or campaigns with allocated leads)
   const agentAllowedCampaignIds = useMemo(() => {
     if (!isAgent || !profile?.id) return null;
@@ -182,13 +199,13 @@ export default function CampaignsSection({
       if (overrides?.[profile.id] === true) ids.add(cid);
       if (overrides?.[profile.id] === false) ids.delete(cid);
     }
-    for (const l of leads || []) {
+    for (const l of effectiveAllLeads) {
       if (l.assigned_to === profile.id && l.project_id) {
         ids.add(l.project_id);
       }
     }
     return ids;
-  }, [isAgent, profile?.id, campaignMembers, localMemberMap, leads]);
+  }, [isAgent, profile?.id, campaignMembers, localMemberMap, effectiveAllLeads]);
 
   const combinedProjects = useMemo(() => {
     const deletedSet = new Set(localDeletedIds);
@@ -307,14 +324,8 @@ export default function CampaignsSection({
 
   const campaignLeads = useMemo(() => {
     if (!selectedProjectId) return [];
-    const deletedSet = new Set(localDeletedLeadIds);
-    return (leads || [])
-      .filter((l) => l.project_id === selectedProjectId && !deletedSet.has(l.id))
-      .map((l) => ({
-        ...l,
-        ...(localLeadPatches[l.id] || {}),
-      }));
-  }, [leads, selectedProjectId, localLeadPatches, localDeletedLeadIds]);
+    return effectiveAllLeads.filter((l) => l.project_id === selectedProjectId);
+  }, [effectiveAllLeads, selectedProjectId]);
 
   const agentAllocatedLeads = useMemo(() => {
     if (!isAgent || !profile?.id) return campaignLeads;
@@ -883,6 +894,8 @@ export default function CampaignsSection({
           {paginatedCampaigns.map((proj, idx) => {
             const isArchivedView = listTab === "archived";
             const isBusy = busyProjectId === proj.id;
+            const pendingCount = pendingCountByProjectId[String(proj.id)] || 0;
+
             return (
               <div
                 key={proj.id}
@@ -897,32 +910,45 @@ export default function CampaignsSection({
                     idx < paginatedCampaigns.length - 1 ? "1px solid #f1f5f9" : "none",
                 }}
               >
-                <button
-                  type="button"
-                  onClick={() => openCampaign(proj.id)}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    padding: 0,
-                    textAlign: "left",
-                    cursor: "pointer",
-                    display: "grid",
-                    gap: 3,
-                  }}
-                >
-                  <span
+                <div style={{ display: "grid", gap: 3 }}>
+                  <div
                     style={{
-                      fontSize: 15,
-                      fontWeight: 700,
-                      color: isArchivedView ? "#475569" : "#047857",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
                     }}
                   >
-                    {proj.name}
-                  </span>
+                    <span
+                      style={{
+                        fontSize: 15,
+                        fontWeight: 700,
+                        color: isArchivedView ? "#475569" : "#047857",
+                      }}
+                    >
+                      {proj.name}
+                    </span>
+                    {!isArchivedView && pendingCount > 0 && (
+                      <span
+                        title="Pending calls available for you in this campaign"
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: "#fef2f2",
+                          color: "#b91c1c",
+                          border: "1px solid #fecaca",
+                        }}
+                      >
+                        {pendingCount} pending
+                      </span>
+                    )}
+                  </div>
                   {proj.description && (
                     <span style={{ fontSize: 12, color: "#64748b" }}>{proj.description}</span>
                   )}
-                </button>
+                </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   {!isArchivedView ? (
