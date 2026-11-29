@@ -19,12 +19,19 @@ function getSupabaseServer() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
-function normalizeSubDispositions(raw) {
-  if (Array.isArray(raw)) {
-    return raw.map((item) => String(item || "").trim()).filter(Boolean);
+function normalizeSecondaryList(raw, fallbackRaw) {
+  const source =
+    Array.isArray(raw) || typeof raw === "string"
+      ? raw
+      : Array.isArray(fallbackRaw) || typeof fallbackRaw === "string"
+      ? fallbackRaw
+      : [];
+
+  if (Array.isArray(source)) {
+    return source.map((item) => String(item || "").trim()).filter(Boolean);
   }
-  if (typeof raw === "string") {
-    return raw
+  if (typeof source === "string") {
+    return source
       .split(",")
       .map((item) => item.trim())
       .filter(Boolean);
@@ -40,8 +47,22 @@ function normalizeFormRecord(row) {
   const fields = Array.isArray(row.fields) ? row.fields : [];
   return {
     ...row,
+    campaign_id: row.campaign_id || row.project_id || null,
+    project_id: row.project_id || row.campaign_id || null,
     linked_dispositions: linked,
     fields,
+  };
+}
+
+function normalizeDispositionRecord(row) {
+  if (!row) return null;
+  const list = normalizeSecondaryList(row.secondary_options, row.sub_dispositions);
+  return {
+    ...row,
+    campaign_id: row.campaign_id || row.project_id || null,
+    project_id: row.project_id || row.campaign_id || null,
+    secondary_options: list,
+    sub_dispositions: list,
   };
 }
 
@@ -56,18 +77,18 @@ export async function GET(req) {
     }
 
     const { searchParams } = new URL(req.url);
-    const projectId =
-      searchParams.get("project_id") || searchParams.get("campaign_id") || "";
+    const campaignId =
+      searchParams.get("campaign_id") || searchParams.get("project_id") || "";
     const tenantId = searchParams.get("tenant_id") || "";
 
     let fieldsQuery = supabase.from("call_fields").select("*");
     let dispQuery = supabase.from("dispositions").select("*");
     let formsQuery = supabase.from("campaign_forms").select("*");
 
-    if (projectId) {
-      fieldsQuery = fieldsQuery.eq("project_id", projectId);
-      dispQuery = dispQuery.eq("project_id", projectId);
-      formsQuery = formsQuery.eq("project_id", projectId);
+    if (campaignId) {
+      fieldsQuery = fieldsQuery.eq("campaign_id", campaignId);
+      dispQuery = dispQuery.eq("campaign_id", campaignId);
+      formsQuery = formsQuery.eq("campaign_id", campaignId);
     }
     if (tenantId) {
       fieldsQuery = fieldsQuery.eq("tenant_id", tenantId);
@@ -92,10 +113,9 @@ export async function GET(req) {
       ? []
       : (formsRes.data || []).map(normalizeFormRecord).filter(Boolean);
 
-    const dispositionsList = (dispRes.data || []).map((d) => ({
-      ...d,
-      sub_dispositions: normalizeSubDispositions(d.sub_dispositions),
-    }));
+    const dispositionsList = (dispRes.data || [])
+      .map(normalizeDispositionRecord)
+      .filter(Boolean);
 
     return NextResponse.json({
       ok: true,
@@ -123,7 +143,7 @@ export async function POST(req) {
 
     const body = await req.json();
     const kind = body?.kind || body?.type || "disposition";
-    const projectId = body?.project_id || body?.campaign_id || null;
+    const campaignId = body?.campaign_id || body?.project_id || null;
     const tenantId = body?.tenant_id || null;
 
     if (kind === "form") {
@@ -133,7 +153,7 @@ export async function POST(req) {
       }
 
       const payload = {
-        project_id: projectId,
+        campaign_id: campaignId,
         tenant_id: tenantId,
         name,
         linked_dispositions: Array.isArray(body?.linked_dispositions)
@@ -155,7 +175,7 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, form: normalizeFormRecord(data) }, { status: 201 });
     }
 
-    if (kind === "call_field") {
+    if (kind === "call_field" || kind === "field") {
       const label = String(body?.label || body?.field_key || "").trim();
       const fieldKey = String(
         body?.field_key || label.toLowerCase().replace(/[^a-z0-9]+/g, "_")
@@ -168,7 +188,7 @@ export async function POST(req) {
       }
 
       const payload = {
-        project_id: projectId,
+        campaign_id: campaignId,
         tenant_id: tenantId,
         label,
         field_key: fieldKey,
@@ -187,7 +207,7 @@ export async function POST(req) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
 
-      return NextResponse.json({ ok: true, call_field: data }, { status: 201 });
+      return NextResponse.json({ ok: true, call_field: data, field: data }, { status: 201 });
     }
 
     const name = String(body?.name || "").trim();
@@ -195,11 +215,17 @@ export async function POST(req) {
       return NextResponse.json({ error: "Disposition name is required." }, { status: 400 });
     }
 
+    const secondaryList = normalizeSecondaryList(
+      body?.secondary_options,
+      body?.sub_dispositions
+    );
+
     const payload = {
-      project_id: projectId,
+      campaign_id: campaignId,
       tenant_id: tenantId,
       name,
-      sub_dispositions: normalizeSubDispositions(body?.sub_dispositions),
+      secondary_options: secondaryList,
+      sub_dispositions: secondaryList,
       requires_followup: Boolean(body?.requires_followup),
     };
 
@@ -214,13 +240,7 @@ export async function POST(req) {
     }
 
     return NextResponse.json(
-      {
-        ok: true,
-        disposition: {
-          ...data,
-          sub_dispositions: normalizeSubDispositions(data.sub_dispositions),
-        },
-      },
+      { ok: true, disposition: normalizeDispositionRecord(data) },
       { status: 201 }
     );
   } catch (err) {
@@ -275,10 +295,35 @@ export async function PATCH(req) {
       return NextResponse.json({ ok: true, form: normalizeFormRecord(data) });
     }
 
+    if (kind === "call_field" || kind === "field") {
+      const patch = {};
+      if ("is_editable" in body) patch.is_editable = Boolean(body.is_editable);
+      if ("is_displayed" in body) patch.is_displayed = Boolean(body.is_displayed);
+      if ("label" in body) patch.label = String(body.label || "").trim();
+
+      const { data, error } = await supabase
+        .from("call_fields")
+        .update(patch)
+        .eq("id", id)
+        .select("*")
+        .single();
+
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+
+      return NextResponse.json({ ok: true, call_field: data, field: data });
+    }
+
     const patch = {};
     if ("name" in body) patch.name = String(body.name || "").trim();
-    if ("sub_dispositions" in body) {
-      patch.sub_dispositions = normalizeSubDispositions(body.sub_dispositions);
+    if ("secondary_options" in body || "sub_dispositions" in body) {
+      const secondaryList = normalizeSecondaryList(
+        body?.secondary_options,
+        body?.sub_dispositions
+      );
+      patch.secondary_options = secondaryList;
+      patch.sub_dispositions = secondaryList;
     }
     if ("requires_followup" in body) {
       patch.requires_followup = Boolean(body.requires_followup);
@@ -295,13 +340,7 @@ export async function PATCH(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({
-      ok: true,
-      disposition: {
-        ...data,
-        sub_dispositions: normalizeSubDispositions(data.sub_dispositions),
-      },
-    });
+    return NextResponse.json({ ok: true, disposition: normalizeDispositionRecord(data) });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to update call configuration." },
@@ -337,7 +376,7 @@ export async function DELETE(req) {
     const table =
       kind === "form"
         ? "campaign_forms"
-        : kind === "call_field"
+        : kind === "call_field" || kind === "field"
         ? "call_fields"
         : "dispositions";
 
