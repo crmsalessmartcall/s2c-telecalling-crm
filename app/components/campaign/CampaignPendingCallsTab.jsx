@@ -42,7 +42,6 @@ function getInteractionHistory(lead) {
     }));
   }
 
-  // Fallback single snapshot if lead has last_called_at / disposition / notes without array
   if (lead?.last_called_at || lead?.disposition || lead?.notes) {
     return [
       {
@@ -127,22 +126,20 @@ export default function CampaignPendingCallsTab({
   forms = [],
   pendingCallLeads = [],
   isAgent,
-  mode = "pending", // "pending" | "single"
+  mode = "pending",
   initialLead = null,
   onExitSingleCall,
   onReloadAll,
   onNotify,
   onDialLead,
 }) {
-  const canEditPrimaryPhone = !isAgent && ["admin", "super_admin", "manager"].includes(
-    String(profile?.role || "").toLowerCase()
-  );
+  const canEditPrimaryPhone =
+    !isAgent &&
+    ["admin", "super_admin", "manager"].includes(String(profile?.role || "").toLowerCase());
 
-  // Collapsible filter drawer (hidden by default)
   const [filtersOpen, setFiltersOpen] = useState(false);
 
-  // Filter draft & applied state
-  const [callType, setCallType] = useState("all"); // "all" | "fresh" | "follow_up"
+  const [callType, setCallType] = useState("all");
   const [dueByDate, setDueByDate] = useState("");
   const [selectedDispositions, setSelectedDispositions] = useState([]);
   const [fieldKey, setFieldKey] = useState("");
@@ -156,13 +153,11 @@ export default function CampaignPendingCallsTab({
     fieldValue: "",
   });
 
-  // Pending-call queue session state
   const [callingActive, setCallingActive] = useState(false);
   const [queueIndex, setQueueIndex] = useState(0);
   const [completedLeadIds, setCompletedLeadIds] = useState([]);
-  const [emptyReason, setEmptyReason] = useState(""); // "" | "no_calls" | "future_followup"
+  const [emptyReason, setEmptyReason] = useState("");
 
-  // Per-lead call form state
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
   const [selectedDisposition, setSelectedDisposition] = useState("");
@@ -170,7 +165,6 @@ export default function CampaignPendingCallsTab({
   const [remark, setRemark] = useState("");
   const [dynamicFormValues, setDynamicFormValues] = useState({});
 
-  // Editable Name, Primary Phone (manager/admin only), Secondary Numbers, Custom Fields
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [primaryPhoneVal, setPrimaryPhoneVal] = useState("");
@@ -181,12 +175,9 @@ export default function CampaignPendingCallsTab({
 
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
-
-  // Collapsible history items (latest 3 shown, expand on click)
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [savingCallResult, setSavingCallResult] = useState(false);
 
-  // Strictly use campaign's configured dispositions
   const campaignDispositions = useMemo(() => {
     const list = [];
     const seen = new Set();
@@ -229,7 +220,6 @@ export default function CampaignPendingCallsTab({
     return base;
   }, [callFields]);
 
-  // Strict campaign + user allocation scoping
   const userAllocatedLeads = useMemo(() => {
     const list = Array.isArray(pendingCallLeads) ? pendingCallLeads : [];
     return list.filter((lead) => {
@@ -317,7 +307,6 @@ export default function CampaignPendingCallsTab({
     ? filteredCallingQueue[Math.min(queueIndex, filteredCallingQueue.length - 1)]
     : null;
 
-  // Hydrate editable fields whenever activeLead changes
   useEffect(() => {
     if (!activeLead) return;
     const cf = getCustomFields(activeLead);
@@ -363,7 +352,6 @@ export default function CampaignPendingCallsTab({
     setExpandedHistoryIds({});
   }, [activeLead, displayedCustomFields, campaignDispositions]);
 
-  // Exit queue calling if no leads remain
   useEffect(() => {
     if (isSingleProspectMode || !callingActive) return;
     if (filteredCallingQueue.length === 0) {
@@ -372,7 +360,13 @@ export default function CampaignPendingCallsTab({
     } else if (queueIndex >= filteredCallingQueue.length) {
       setQueueIndex(filteredCallingQueue.length - 1);
     }
-  }, [isSingleProspectMode, callingActive, filteredCallingQueue.length, queueIndex, futureFollowUpMessage]);
+  }, [
+    isSingleProspectMode,
+    callingActive,
+    filteredCallingQueue.length,
+    queueIndex,
+    futureFollowUpMessage,
+  ]);
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
@@ -513,6 +507,10 @@ export default function CampaignPendingCallsTab({
             follow_up_at: followUpDateTime ? new Date(followUpDateTime).toISOString() : null,
             last_called_at: new Date().toISOString(),
             notes: remark.trim() || lead.notes || null,
+            ...(mergedCustomFields.amount !== undefined ? { amount: mergedCustomFields.amount } : {}),
+            ...(mergedCustomFields.serial_number !== undefined
+              ? { serial_number: mergedCustomFields.serial_number }
+              : {}),
             custom_fields: mergedCustomFields,
           }),
         });
@@ -564,16 +562,10 @@ export default function CampaignPendingCallsTab({
     onNotify?.("Closed active call view.");
   }
 
-  // =========================================================================
-  // CALLING WORKSPACE (Single Lead — Pending Call Queue or Prospect Call)
-  // =========================================================================
   if ((isSingleProspectMode || callingActive) && activeLead) {
     const existingCustom = getCustomFields(activeLead);
     const allHistory = getInteractionHistory(activeLead);
     const latestThreeHistory = allHistory.slice(0, 3);
-    const allPhoneOptions = [primaryPhoneVal || activeLead.phone, ...secondaryNumbers].filter(
-      Boolean
-    );
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -594,7 +586,8 @@ export default function CampaignPendingCallsTab({
           <div>
             {isSingleProspectMode ? (
               <span>
-                Prospect Calling · <strong>{leadNameVal || activeLead.name || activeLead.phone}</strong>
+                Prospect Calling ·{" "}
+                <strong>{leadNameVal || activeLead.name || activeLead.phone}</strong>
               </span>
             ) : (
               <span>
@@ -630,14 +623,12 @@ export default function CampaignPendingCallsTab({
             gap: 16,
           }}
         >
-          {/* 1. Customer Name Heading */}
           <div>
             <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
               {leadNameVal || activeLead.name || "Unnamed Prospect"}
             </h3>
           </div>
 
-          {/* 2. Profile / Prospect Details + Editable Name + Custom Fields */}
           <div
             style={{
               border: "1px solid #bbf7d0",
@@ -659,7 +650,6 @@ export default function CampaignPendingCallsTab({
             </div>
 
             <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
-              {/* Editable Customer Name */}
               <div
                 style={{
                   display: "grid",
@@ -725,7 +715,6 @@ export default function CampaignPendingCallsTab({
                 <span>{activeLead.source || "—"}</span>
               </div>
 
-              {/* Campaign Custom Fields under Profile */}
               <div
                 style={{
                   marginTop: 4,
@@ -855,9 +844,16 @@ export default function CampaignPendingCallsTab({
             </div>
           </div>
 
-          {/* 3. Call History (Latest 3 Only + Total Count + Click to Expand Details) */}
           <div style={{ display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
               <strong style={{ fontSize: 13, color: "#0f172a" }}>History</strong>
               <span style={{ fontSize: 11.5, color: "#64748b" }}>
                 {allHistory.length} total interaction(s) · showing latest{" "}
@@ -955,9 +951,16 @@ export default function CampaignPendingCallsTab({
             )}
           </div>
 
-          {/* 4. Call & Phone Numbers (Primary not editable by agent; + Add Another Number supported) */}
           <div style={{ display: "grid", gap: 8 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
               <strong style={{ fontSize: 13, color: "#0f172a" }}>Call</strong>
               <button
                 type="button"
@@ -977,7 +980,6 @@ export default function CampaignPendingCallsTab({
               </button>
             </div>
 
-            {/* Primary Phone Row */}
             <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
               {canEditPrimaryPhone && editingPrimaryPhone ? (
                 <>
@@ -1055,7 +1057,6 @@ export default function CampaignPendingCallsTab({
               )}
             </div>
 
-            {/* Secondary Numbers Added During Call */}
             {secondaryNumbers.map((secNum, idx) => (
               <div
                 key={`${secNum}-${idx}`}
@@ -1085,7 +1086,6 @@ export default function CampaignPendingCallsTab({
               </div>
             ))}
 
-            {/* Inline Input to Add Another Number */}
             {addingSecondaryPhone && (
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 2 }}>
                 <input
@@ -1121,7 +1121,6 @@ export default function CampaignPendingCallsTab({
             )}
           </div>
 
-          {/* 5. Campaign Dispositions Only */}
           <div style={{ display: "grid", gap: 8 }}>
             <strong style={{ fontSize: 13, color: "#0f172a" }}>Disposition</strong>
             {campaignDispositions.length > 0 ? (
@@ -1159,7 +1158,6 @@ export default function CampaignPendingCallsTab({
             )}
           </div>
 
-          {/* 6. Linked Form(s) for Selected Disposition */}
           {matchedForms.length > 0 && (
             <div
               style={{
@@ -1279,7 +1277,6 @@ export default function CampaignPendingCallsTab({
             </div>
           )}
 
-          {/* 7. Additional Information: Follow-Up & Remark */}
           <div
             style={{
               display: "grid",
@@ -1323,7 +1320,6 @@ export default function CampaignPendingCallsTab({
             </label>
           </div>
 
-          {/* 8. Footer Actions: Save & Cancel for single prospect; Save & Next Call / Save & Stop / Cancel for pending queue */}
           <div
             style={{
               paddingTop: 12,
@@ -1439,12 +1435,8 @@ export default function CampaignPendingCallsTab({
     );
   }
 
-  // =========================================================================
-  // PENDING CALLS OVERVIEW (Quick Stats -> Hidden Filter -> Start Calling)
-  // =========================================================================
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* 1. Quick Stats */}
       <div
         style={{
           padding: "16px 18px",
@@ -1536,7 +1528,6 @@ export default function CampaignPendingCallsTab({
         )}
       </div>
 
-      {/* 2. Optional Filters (Hidden by default until toggled) */}
       <div
         style={{
           padding: "16px 18px",
@@ -1580,7 +1571,6 @@ export default function CampaignPendingCallsTab({
 
         {filtersOpen && (
           <form onSubmit={handleApplyFilters} style={{ display: "grid", gap: 14, paddingTop: 4 }}>
-            {/* Call type */}
             <fieldset style={{ border: "none", padding: 0, margin: 0, display: "grid", gap: 6 }}>
               <legend style={{ fontSize: 13, fontWeight: 700, color: "#0f172a", marginBottom: 4 }}>
                 Call type
@@ -1617,7 +1607,6 @@ export default function CampaignPendingCallsTab({
               </label>
             </fieldset>
 
-            {/* Due by */}
             <div style={{ display: "grid", gap: 6, maxWidth: 280 }}>
               <label
                 htmlFor="pending-due-by"
@@ -1639,7 +1628,6 @@ export default function CampaignPendingCallsTab({
               />
             </div>
 
-            {/* Dispositions (only from campaign's configured disposition list) */}
             <div style={{ display: "grid", gap: 8 }}>
               <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>Dispositions</div>
               {campaignDispositions.length > 0 ? (
@@ -1678,7 +1666,6 @@ export default function CampaignPendingCallsTab({
               )}
             </div>
 
-            {/* Field-wise filter */}
             <div
               style={{
                 display: "grid",
@@ -1779,7 +1766,6 @@ export default function CampaignPendingCallsTab({
         )}
       </div>
 
-      {/* 3. Start Calling */}
       <div
         style={{
           padding: "16px 18px",
