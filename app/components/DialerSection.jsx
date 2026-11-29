@@ -12,6 +12,10 @@ function sanitizePageSize(val) {
   return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(num)));
 }
 
+function getDispositionProjectId(disp) {
+  return disp?.project_id || disp?.campaign_id || disp?.projectId || "";
+}
+
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
     ? lead.custom_fields
@@ -275,6 +279,8 @@ export default function DialerSection({
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [localLeadPatches, setLocalLeadPatches] = useState({});
+  const [fetchedDispositionsByProject, setFetchedDispositionsByProject] = useState({});
+  const [loadingDispositions, setLoadingDispositions] = useState(false);
 
   const allActiveIds = useMemo(
     () => (activeProjects || []).map((p) => p.id).filter(Boolean),
@@ -516,16 +522,70 @@ export default function DialerSection({
     "";
   const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
 
-  // Strictly match dispositions belonging to the current lead's campaign (project_id)
+  // Fetch dispositions for the active lead's project_id whenever a campaign changes
+  useEffect(() => {
+    const targetProjectId = currentLead?.project_id;
+    if (!targetProjectId || !session?.access_token) return;
+
+    const projKey = String(targetProjectId);
+    if (projKey in fetchedDispositionsByProject) return;
+
+    let cancelled = false;
+    setLoadingDispositions(true);
+
+    (async () => {
+      try {
+        const params = new URLSearchParams({ project_id: projKey });
+        if (profile?.role === "super_admin" && selectedTenantScope) {
+          params.set("tenant_id", selectedTenantScope);
+        }
+        const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        });
+        if (!cancelled && res.ok) {
+          const list = Array.isArray(res.data?.dispositions) ? res.data.dispositions : [];
+          setFetchedDispositionsByProject((prev) => ({
+            ...prev,
+            [projKey]: list,
+          }));
+        }
+      } finally {
+        if (!cancelled) setLoadingDispositions(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentLead?.project_id,
+    session?.access_token,
+    profile?.role,
+    selectedTenantScope,
+    fetchedDispositionsByProject,
+  ]);
+
+  // Strictly match dispositions belonging to the current lead's campaign
   const campaignDispositions = useMemo(() => {
-    const all = dispositions || [];
     const targetProjectId = currentLead?.project_id;
     if (!targetProjectId) return [];
-    const exactMatch = all.filter(
-      (d) => d.project_id && String(d.project_id) === String(targetProjectId)
-    );
-    return exactMatch;
-  }, [dispositions, currentLead?.project_id]);
+    const projKey = String(targetProjectId);
+
+    const mergedMap = new Map();
+    for (const d of dispositions || []) {
+      if (String(getDispositionProjectId(d)) === projKey) {
+        const key = d?.id || d?.name;
+        if (key) mergedMap.set(String(key), d);
+      }
+    }
+    for (const d of fetchedDispositionsByProject[projKey] || []) {
+      const key = d?.id || d?.name;
+      if (key) mergedMap.set(String(key), d);
+    }
+
+    return Array.from(mergedMap.values());
+  }, [dispositions, fetchedDispositionsByProject, currentLead?.project_id]);
 
   const selectedDispositionObj = useMemo(
     () => campaignDispositions.find((d) => d.name === form.disposition) || null,
@@ -1489,7 +1549,11 @@ export default function DialerSection({
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
               Disposition ({campaignNameForLead})
             </strong>
-            {campaignDispositions.length > 0 ? (
+            {loadingDispositions && campaignDispositions.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: "#64748b" }}>
+                Loading dispositions for {campaignNameForLead}...
+              </div>
+            ) : campaignDispositions.length > 0 ? (
               <div style={{ display: "grid", gap: 6 }}>
                 {campaignDispositions.map((disp) => {
                   const isChecked = form.disposition === disp.name;
