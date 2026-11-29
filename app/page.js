@@ -276,27 +276,33 @@ export default function HomePage() {
 
   const loadCampaignAndLeadsData = useCallback(
     async (token, currentProfile, projectId = "", tenantScope = "") => {
-      const params = new URLSearchParams();
-      if (projectId) params.set("project_id", projectId);
+      const configParams = new URLSearchParams();
+      if (projectId) configParams.set("project_id", projectId);
       if (currentProfile.role === "super_admin" && tenantScope) {
-        params.set("tenant_id", tenantScope);
+        configParams.set("tenant_id", tenantScope);
       }
-      const qs = params.toString() ? `?${params.toString()}` : "";
+      const cfgQs = configParams.toString() ? `?${configParams.toString()}` : "";
+
+      const leadsParams = new URLSearchParams();
+      if (currentProfile.role === "super_admin" && tenantScope) {
+        leadsParams.set("tenant_id", tenantScope);
+      }
+      const leadsQs = leadsParams.toString() ? `?${leadsParams.toString()}` : "";
 
       const [cfgRes, leadsRes, callsRes, repRes] = await Promise.all([
-        safeJsonFetch(`/api/call-config${qs}`, {
+        safeJsonFetch(`/api/call-config${cfgQs}`, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         }),
-        safeJsonFetch(`/api/leads${qs}`, {
+        safeJsonFetch(`/api/leads${leadsQs}`, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         }),
-        safeJsonFetch(`/api/calls${qs}`, {
+        safeJsonFetch(`/api/calls${leadsQs}`, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         }),
-        safeJsonFetch(`/api/reports${qs}`, {
+        safeJsonFetch(`/api/reports${cfgQs}`, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
         }),
@@ -731,9 +737,21 @@ export default function HomePage() {
         profile={profile}
         tabs={allowedTabs}
         activeTab={activeTab}
-        onSelectTab={(tab) => {
+        onSelectTab={async (tab) => {
           setStatusMessage("");
           setActiveTab(tab);
+          if (
+            session?.access_token &&
+            profile?.id &&
+            ["Campaigns", "Dialer"].includes(tab)
+          ) {
+            await loadCampaignAndLeadsData(
+              session.access_token,
+              profile,
+              selectedProjectIdRef.current,
+              profile.role === "super_admin" ? selectedTenantScopeRef.current : ""
+            );
+          }
         }}
         onSignedOut={() => {
           hydratedOnceRef.current = false;
