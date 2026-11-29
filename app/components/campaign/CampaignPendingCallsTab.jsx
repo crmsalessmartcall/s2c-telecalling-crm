@@ -265,6 +265,9 @@ export default function CampaignPendingCallsTab({
 
   const [filtersOpen, setFiltersOpen] = useState(false);
 
+  // Collapsed by default to keep initial load fast and compact even with 20+ fields
+  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+
   const [callType, setCallType] = useState("all");
   const [dueByDate, setDueByDate] = useState("");
   const [selectedDispositions, setSelectedDispositions] = useState([]);
@@ -555,6 +558,7 @@ export default function CampaignPendingCallsTab({
       ? cf.secondary_phones
       : [];
 
+    setProspectDetailsOpen(false);
     setLeadNameVal(activeLead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(activeLead.phone || "");
@@ -588,7 +592,8 @@ export default function CampaignPendingCallsTab({
     );
 
     setFollowUpDateTime(
-      activeLead.follow_up_at && !isPastDateTimeInput(formatLocalDateTimeInput(new Date(activeLead.follow_up_at)))
+      activeLead.follow_up_at &&
+        !isPastDateTimeInput(formatLocalDateTimeInput(new Date(activeLead.follow_up_at)))
         ? formatLocalDateTimeInput(new Date(activeLead.follow_up_at))
         : ""
     );
@@ -621,6 +626,12 @@ export default function CampaignPendingCallsTab({
       return linked.some((item) => String(item || "").trim().toLowerCase() === targetLower);
     });
   }, [forms, selectedDisposition]);
+
+  function applyQuickFollowUpOffset(hoursToAdd) {
+    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
+    setFollowUpDateTime(formatLocalDateTimeInput(target));
+    setFormValidationError("");
+  }
 
   function toggleDispositionFilter(dispName) {
     setSelectedDispositions((prev) =>
@@ -999,261 +1010,289 @@ export default function CampaignPendingCallsTab({
             gap: 16,
           }}
         >
-          <div>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
             <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
               {leadNameVal || activeLead.name || "Unnamed Prospect"}
             </h3>
-          </div>
 
-          <div
-            style={{
-              border: "1px solid #bbf7d0",
-              borderRadius: 8,
-              overflow: "hidden",
-              background: "#ffffff",
-            }}
-          >
-            <div
+            <button
+              type="button"
+              onClick={() => setProspectDetailsOpen((prev) => !prev)}
               style={{
-                padding: "8px 14px",
-                background: "#dcfce7",
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #86efac",
+                background: prospectDetailsOpen ? "#dcfce7" : "#f0fdf4",
                 color: "#166534",
                 fontWeight: 700,
-                fontSize: 13,
+                fontSize: 12,
+                cursor: "pointer",
               }}
             >
-              Prospect details
-            </div>
+              {prospectDetailsOpen ? "Hide Prospect Details ▲" : "Show Prospect Details ▼"}
+            </button>
+          </div>
 
-            <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+          {prospectDetailsOpen && (
+            <div
+              style={{
+                border: "1px solid #bbf7d0",
+                borderRadius: 8,
+                overflow: "hidden",
+                background: "#ffffff",
+              }}
+            >
               <div
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "150px 1fr",
-                  alignItems: "center",
-                  gap: 10,
+                  padding: "8px 14px",
+                  background: "#dcfce7",
+                  color: "#166534",
+                  fontWeight: 700,
+                  fontSize: 13,
                 }}
               >
-                <strong style={{ color: "#334155" }}>Name</strong>
-                {editingName ? (
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <input
-                      type="text"
-                      value={leadNameVal}
-                      onChange={(e) => setLeadNameVal(e.target.value)}
-                      style={{
-                        padding: "5px 8px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        minWidth: 200,
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(false)}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Done
-                    </button>
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <span>{leadNameVal || "—"}</span>
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(true)}
-                      style={{
-                        padding: "2px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        color: "#0f766e",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      edit
-                    </button>
-                  </div>
-                )}
+                Prospect details
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Source</strong>
-                <span>{activeLead.source || "—"}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Upload Type</strong>
-                <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Created At</strong>
-                <span>{createdAtText}</span>
-              </div>
-
-              <div
-                style={{
-                  marginTop: 4,
-                  paddingTop: 10,
-                  borderTop: "1px solid #e2e8f0",
-                  display: "grid",
-                  gap: 10,
-                }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>
-                  Custom Fields
+              <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    alignItems: "center",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ color: "#334155" }}>Name</strong>
+                  {editingName ? (
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <input
+                        type="text"
+                        value={leadNameVal}
+                        onChange={(e) => setLeadNameVal(e.target.value)}
+                        style={{
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          minWidth: 200,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(false)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Done
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                      <span>{leadNameVal || "—"}</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(true)}
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 5,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          color: "#0f766e",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        edit
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {displayedCustomFields.map((cf) => {
-                  const key = cf.field_key;
-                  const editable = cf.is_editable !== false;
-                  const isEditingThis = Boolean(editable && editingFieldKeys[key]);
-                  const currentVal =
-                    key in customFieldEdits ? customFieldEdits[key] : existingCustom[key] ?? "";
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Source</strong>
+                  <span>{activeLead.source || "—"}</span>
+                </div>
 
-                  return (
-                    <div
-                      key={cf.id || key}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "150px 1fr",
-                        alignItems: "center",
-                        gap: 10,
-                      }}
-                    >
-                      <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Upload Type</strong>
+                  <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
+                </div>
 
-                      {isEditingThis ? (
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          {cf.field_type === "select" ? (
-                            <select
-                              value={currentVal}
-                              onChange={(e) =>
-                                setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
-                              }
-                              style={{
-                                padding: "5px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                              }}
-                            >
-                              <option value="">-- Select --</option>
-                              {(cf.options || []).map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              type={
-                                cf.field_type === "number"
-                                  ? "number"
-                                  : cf.field_type === "date"
-                                  ? "date"
-                                  : "text"
-                              }
-                              value={currentVal}
-                              onChange={(e) =>
-                                setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
-                              }
-                              style={{
-                                padding: "5px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                minWidth: 180,
-                              }}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
-                            }
-                            style={{
-                              padding: "4px 10px",
-                              borderRadius: 6,
-                              border: "1px solid #cbd5e1",
-                              background: "#f8fafc",
-                              fontSize: 12,
-                              cursor: "pointer",
-                            }}
-                          >
-                            Done
-                          </button>
-                        </div>
-                      ) : (
-                        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                          <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                          {editable && (
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Created At</strong>
+                  <span>{createdAtText}</span>
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 10,
+                    borderTop: "1px solid #e2e8f0",
+                    display: "grid",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>
+                    Custom Fields
+                  </div>
+
+                  {displayedCustomFields.map((cf) => {
+                    const key = cf.field_key;
+                    const editable = cf.is_editable !== false;
+                    const isEditingThis = Boolean(editable && editingFieldKeys[key]);
+                    const currentVal =
+                      key in customFieldEdits ? customFieldEdits[key] : existingCustom[key] ?? "";
+
+                    return (
+                      <div
+                        key={cf.id || key}
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "150px 1fr",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+
+                        {isEditingThis ? (
+                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                            {cf.field_type === "select" ? (
+                              <select
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
+                                }
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                }}
+                              >
+                                <option value="">-- Select --</option>
+                                {(cf.options || []).map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type={
+                                  cf.field_type === "number"
+                                    ? "number"
+                                    : cf.field_type === "date"
+                                    ? "date"
+                                    : "text"
+                                }
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
+                                }
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                  minWidth: 180,
+                                }}
+                              />
+                            )}
                             <button
                               type="button"
                               onClick={() =>
-                                setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
                               }
                               style={{
-                                padding: "2px 8px",
-                                borderRadius: 5,
+                                padding: "4px 10px",
+                                borderRadius: 6,
                                 border: "1px solid #cbd5e1",
                                 background: "#f8fafc",
-                                color: "#0f766e",
-                                fontSize: 11.5,
-                                fontWeight: 600,
+                                fontSize: 12,
                                 cursor: "pointer",
                               }}
                             >
-                              edit
+                              Done
                             </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {displayedCustomFields.length === 0 && (
-                  <div style={{ fontSize: 12, color: "#64748b" }}>
-                    No custom fields configured for this campaign.
-                  </div>
-                )}
-
-                {Object.keys(savedFormData).length > 0 && (
-                  <div
-                    style={{
-                      marginTop: 4,
-                      paddingTop: 8,
-                      borderTop: "1px dashed #cbd5e1",
-                      display: "grid",
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
-                      Saved Form Data{existingCustom.form_name ? ` (${existingCustom.form_name})` : ""}
-                    </div>
-                    {Object.entries(savedFormData).map(([fk, fv]) => (
-                      <div
-                        key={fk}
-                        style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
-                      >
-                        <strong style={{ color: "#334155" }}>{fk}</strong>
-                        <span>{String(fv)}</span>
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
+                            {editable && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                }
+                                style={{
+                                  padding: "2px 8px",
+                                  borderRadius: 5,
+                                  border: "1px solid #cbd5e1",
+                                  background: "#f8fafc",
+                                  color: "#0f766e",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                edit
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                )}
+                    );
+                  })}
+
+                  {displayedCustomFields.length === 0 && (
+                    <div style={{ fontSize: 12, color: "#64748b" }}>
+                      No custom fields configured for this campaign.
+                    </div>
+                  )}
+
+                  {Object.keys(savedFormData).length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        paddingTop: 8,
+                        borderTop: "1px dashed #cbd5e1",
+                        display: "grid",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
+                        Saved Form Data
+                        {existingCustom.form_name ? ` (${existingCustom.form_name})` : ""}
+                      </div>
+                      {Object.entries(savedFormData).map(([fk, fv]) => (
+                        <div
+                          key={fk}
+                          style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
+                        >
+                          <strong style={{ color: "#334155" }}>{fk}</strong>
+                          <span>{String(fv)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div style={{ display: "grid", gap: 6 }}>
             <div
@@ -1741,36 +1780,75 @@ export default function CampaignPendingCallsTab({
               display: "grid",
               gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
               gap: 12,
+              alignItems: "start",
             }}
           >
             {showFollowUpField && (
-              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
-                Follow-Up Date &amp; Time *
-                <input
-                  type="datetime-local"
-                  min={formatLocalDateTimeInput(new Date())}
-                  value={followUpDateTime}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    if (nextVal && isPastDateTimeInput(nextVal)) {
-                      setFormValidationError(
-                        "Backdated follow-up date and time cannot be set. Choose a current or future time."
-                      );
-                      return;
-                    }
-                    setFollowUpDateTime(nextVal);
-                    setFormValidationError("");
-                  }}
-                  style={{
-                    width: "100%",
-                    marginTop: 4,
-                    padding: "6px 8px",
-                    borderRadius: 6,
-                    border: formValidationError ? "1px solid #dc2626" : "1px solid #cbd5e1",
-                    boxSizing: "border-box",
-                  }}
-                />
-              </label>
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  border: formValidationError ? "1px solid #dc2626" : "1px solid #fde68a",
+                  background: "#fffbeb",
+                  display: "grid",
+                  gap: 6,
+                }}
+              >
+                <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                  Future Follow-Up Date &amp; Time *
+                  <input
+                    type="datetime-local"
+                    min={formatLocalDateTimeInput(new Date())}
+                    value={followUpDateTime}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      if (nextVal && isPastDateTimeInput(nextVal)) {
+                        setFormValidationError(
+                          "Backdated follow-up date and time cannot be set. Choose a current or future time."
+                        );
+                        return;
+                      }
+                      setFollowUpDateTime(nextVal);
+                      setFormValidationError("");
+                    }}
+                    style={{
+                      width: "100%",
+                      marginTop: 4,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      boxSizing: "border-box",
+                    }}
+                  />
+                </label>
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {[
+                    { label: "+1h", hours: 1 },
+                    { label: "+3h", hours: 3 },
+                    { label: "+24h", hours: 24 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyQuickFollowUpOffset(preset.hours)}
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        color: "#0f172a",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
 
             <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
@@ -2293,4 +2371,3 @@ export default function CampaignPendingCallsTab({
     </section>
   );
 }
-
