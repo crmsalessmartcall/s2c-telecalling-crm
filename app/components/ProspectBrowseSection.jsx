@@ -21,6 +21,58 @@ function getLeadFieldValue(lead, key) {
   return "";
 }
 
+function getUploadTypeLabel(lead) {
+  const cf = getCustomFields(lead);
+  const raw = String(
+    lead?.upload_type ||
+      lead?.ingestion_type ||
+      lead?.entry_type ||
+      cf?.upload_type ||
+      cf?.ingestion_type ||
+      cf?.entry_type ||
+      lead?.source ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+
+  if (
+    raw.includes("api") ||
+    raw.includes("webhook") ||
+    raw.includes("ingest") ||
+    raw.includes("rest")
+  ) {
+    return "API";
+  }
+  if (
+    raw.includes("csv") ||
+    raw.includes("excel") ||
+    raw.includes("xls") ||
+    raw.includes("xlsx") ||
+    raw.includes("file") ||
+    raw.includes("upload") ||
+    raw.includes("bulk")
+  ) {
+    return "CSV";
+  }
+  if (raw.includes("manual") || raw.includes("ui") || raw.includes("form")) {
+    return "Manual";
+  }
+  return raw ? raw.toUpperCase() : "Manual";
+}
+
+function formatCreatedDateTime(lead) {
+  const raw =
+    lead?.created_at ||
+    lead?.createdAt ||
+    getCustomFields(lead)?.created_at ||
+    "";
+  if (!raw) return "—";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return String(raw);
+  return parsed.toLocaleString();
+}
+
 function maskPhone(phone) {
   const raw = String(phone || "");
   if (!raw) return "—";
@@ -68,6 +120,7 @@ function downloadFilteredCsv(rows, userById, projectById) {
     "Status",
     "Disposition",
     "Source",
+    "Upload Type",
     "Serial Number",
     "Amount",
     "Remark",
@@ -95,6 +148,7 @@ function downloadFilteredCsv(rows, userById, projectById) {
         l.status || "new",
         l.disposition || "",
         l.source || "",
+        getUploadTypeLabel(l),
         getLeadFieldValue(l, "serial_number"),
         getLeadFieldValue(l, "amount"),
         getLeadFieldValue(l, "remark") || l.notes || "",
@@ -123,6 +177,18 @@ const filterInputStyle = {
   border: "1px solid #cbd5e1",
   background: "#ffffff",
   color: "#0f172a",
+  fontSize: 12.5,
+  boxSizing: "border-box",
+};
+
+const readOnlyInfoStyle = {
+  width: "100%",
+  marginTop: 5,
+  padding: "7px 10px",
+  borderRadius: 7,
+  border: "1px solid #e2e8f0",
+  background: "#f8fafc",
+  color: "#334155",
   fontSize: 12.5,
   boxSizing: "border-box",
 };
@@ -488,11 +554,13 @@ export default function ProspectBrowseSection({
 
   function handleCallRowClick(lead) {
     if (!lead) return;
-    if (onStartProspectCall) {
+    if (typeof onStartProspectCall === "function") {
       onStartProspectCall(lead);
       return;
     }
-    onDialLead?.(lead);
+    if (typeof onDialLead === "function") {
+      onDialLead(lead);
+    }
   }
 
   function toggleGroup(groupKey) {
@@ -670,6 +738,8 @@ export default function ProspectBrowseSection({
     const editableCustomFields = (callFields || []).filter(
       (cf) => !["amount", "remark", "serial_number"].includes(cf?.field_key)
     );
+    const fixedUploadType = getUploadTypeLabel(editingLead);
+    const fixedCreatedAt = formatCreatedDateTime(editingLead);
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -772,6 +842,16 @@ export default function ProspectBrowseSection({
                 style={filterInputStyle}
               />
             </label>
+
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              <div>Upload Type (Read-Only)</div>
+              <div style={readOnlyInfoStyle}>{fixedUploadType}</div>
+            </div>
+
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+              <div>Created At (Read-Only)</div>
+              <div style={readOnlyInfoStyle}>{fixedCreatedAt}</div>
+            </div>
 
             <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
               Amount
