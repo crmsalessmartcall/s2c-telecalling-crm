@@ -106,6 +106,7 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [dialLeadRequest, setDialLeadRequest] = useState(null);
+  const [followUpSingleLeadRequest, setFollowUpSingleLeadRequest] = useState(null);
 
   const [tenants, setTenants] = useState([]);
   const [selectedTenantScope, setSelectedTenantScope] = useState("");
@@ -562,28 +563,51 @@ export default function HomePage() {
   const handleOpenFollowUpLead = useCallback(
     async (lead) => {
       if (!lead) return;
+      let targetLead = lead;
+
+      if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
+        targetLead = { ...lead, assigned_to: profile.id };
+        setLeads((prev) =>
+          (prev || []).map((item) =>
+            item.id === lead.id ? { ...item, assigned_to: profile.id } : item
+          )
+        );
+
+        if (session?.access_token) {
+          await safeJsonFetch("/api/leads", {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              lead_ids: [lead.id],
+              assigned_to: profile.id,
+            }),
+          });
+        }
+      }
+
       if (
-        lead.project_id &&
-        String(lead.project_id) !== String(selectedProjectIdRef.current) &&
+        targetLead.project_id &&
+        String(targetLead.project_id) !== String(selectedProjectIdRef.current) &&
         session?.access_token
       ) {
-        selectedProjectIdRef.current = lead.project_id;
-        setSelectedProjectId(lead.project_id);
+        selectedProjectIdRef.current = targetLead.project_id;
+        setSelectedProjectId(targetLead.project_id);
         await loadCampaignAndLeadsData(
           session.access_token,
           profile,
-          lead.project_id,
+          targetLead.project_id,
           profile?.role === "super_admin" ? selectedTenantScopeRef.current : ""
         );
       }
 
-      if (profile?.role === "agent" && allowedTabs.includes("Dialer")) {
-        setDialLeadRequest(lead);
-        setActiveTab("Dialer");
+      setFollowUpSingleLeadRequest(targetLead);
+      if (allowedTabs.includes("Campaigns")) {
+        setActiveTab("Campaigns");
       } else if (allowedTabs.includes("Follow-Ups")) {
         setActiveTab("Follow-Ups");
-      } else if (allowedTabs.includes("Campaigns")) {
-        setActiveTab("Campaigns");
       }
     },
     [allowedTabs, loadCampaignAndLeadsData, profile, session?.access_token]
@@ -812,6 +836,8 @@ export default function HomePage() {
           dispositions={dispositions}
           leads={scopedLeads}
           callLogs={scopedCallLogs}
+          initialCallLead={followUpSingleLeadRequest}
+          onClearInitialCallLead={() => setFollowUpSingleLeadRequest(null)}
           onReloadAll={() => loadRoleData(session, profile)}
           onNotify={setStatusMessage}
           onDialLead={handleDialLeadWithAutoAssign}
