@@ -110,9 +110,10 @@ function getInteractionHistory(lead) {
   return [];
 }
 
-function isFreshLead(lead) {
-  const st = String(lead?.status || "new").toLowerCase();
-  return !lead?.last_called_at && !lead?.disposition && st === "new";
+function getFollowUpTimeMs(lead) {
+  if (!lead?.follow_up_at) return null;
+  const ms = new Date(lead.follow_up_at).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 function isFollowUpLead(lead) {
@@ -121,10 +122,35 @@ function isFollowUpLead(lead) {
   return Boolean(lead?.follow_up_at) || st === "follow_up" || disp.includes("call back");
 }
 
+function isDueOrOverdueFollowUp(lead, nowMs = Date.now()) {
+  const fuMs = getFollowUpTimeMs(lead);
+  if (fuMs !== null) {
+    return fuMs <= nowMs;
+  }
+  const st = String(lead?.status || "").toLowerCase();
+  return st === "follow_up";
+}
+
+function isFutureFollowUp(lead, nowMs = Date.now()) {
+  const fuMs = getFollowUpTimeMs(lead);
+  return fuMs !== null && fuMs > nowMs;
+}
+
+function isFreshLead(lead) {
+  if (isFollowUpLead(lead)) return false;
+  const st = String(lead?.status || "new").toLowerCase();
+  return !lead?.last_called_at && !lead?.disposition && st === "new";
+}
+
+function isCallableNow(lead, nowMs = Date.now()) {
+  if (isFutureFollowUp(lead, nowMs)) return false;
+  return true;
+}
+
 function isDueToday(lead) {
-  if (!lead?.follow_up_at) return false;
-  const parsed = new Date(lead.follow_up_at);
-  if (Number.isNaN(parsed.getTime())) return false;
+  const fuMs = getFollowUpTimeMs(lead);
+  if (fuMs === null) return false;
+  const parsed = new Date(fuMs);
   const now = new Date();
   return (
     parsed.getFullYear() === now.getFullYear() &&
@@ -133,15 +159,9 @@ function isDueToday(lead) {
   );
 }
 
-function isFutureFollowUp(lead, nowMs = Date.now()) {
-  if (!lead?.follow_up_at) return false;
-  const ms = new Date(lead.follow_up_at).getTime();
-  return !Number.isNaN(ms) && ms > nowMs;
-}
-
-function formatAvailableAfter(targetDate) {
+function formatAvailableAfter(targetDate, nowMs = Date.now()) {
   if (!targetDate) return "";
-  const diffMs = targetDate.getTime() - Date.now();
+  const diffMs = targetDate.getTime() - nowMs;
   const formattedTime = targetDate.toLocaleString();
   if (diffMs <= 0) return formattedTime;
 
@@ -169,6 +189,14 @@ function toEndOfDayMs(dateStr) {
   return Number.isNaN(d.getTime()) ? null : d.getTime();
 }
 
+function dispositionNeedsFollowUp(dispObj, dispName) {
+  if (dispObj && typeof dispObj.requires_followup === "boolean") {
+    return dispObj.requires_followup;
+  }
+  const lower = String(dispName || "").toLowerCase();
+  return lower.includes("follow") || lower.includes("call back") || lower.includes("callback");
+}
+
 export default function CampaignPendingCallsTab({
   session,
   profile,
@@ -177,6 +205,8 @@ export default function CampaignPendingCallsTab({
   dispositions = [],
   forms = [],
   pendingCallLeads = [],
+  unassignedOpenLeads = [],
+  onAllocateNextUnassignedLead,
   isAgent,
   mode = "pending",
   initialLead = null,
@@ -188,6 +218,9 @@ export default function CampaignPendingCallsTab({
   const canEditPrimaryPhone =
     !isAgent &&
     ["admin", "super_admin", "manager"].includes(String(profile?.role || "").toLowerCase());
+
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [notifiedFollowUpIds, setNotifiedFollowUpIds] = useState([]);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -208,12 +241,14 @@ export default function CampaignPendingCallsTab({
   const [callingActive, setCallingActive] = useState(false);
   const [queueIndex, setQueueIndex] = useState(0);
   const [completedLeadIds, setCompletedLeadIds] = useState([]);
+  const [claimedFromUnassigned, setClaimedFromUnassigned] = useState([]);
   const [emptyReason, setEmptyReason] = useState("");
 
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
   const [selectedDisposition, setSelectedDisposition] = useState("");
   const [followUpDateTime, setFollowUpDateTime] = useState("");
+  const [formValidationError, setFormValidationError] = useState("");
   const [remark, setRemark] = useState("");
   const [dynamicFormValues, setDynamicFormValues] = useState({});
 
@@ -230,6 +265,14 @@ export default function CampaignPendingCallsTab({
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [savingCallResult, setSavingCallResult] = useState(false);
 
+  // Live clock tick every 5 seconds so follow-ups becoming due at exact time appear & notify promptly
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 5000);
+    return () => clearInterval(timer);
+  }, []);
+
   const campaignDispositions = useMemo(() => {
     const list = [];
     const seen = new Set();
@@ -245,6 +288,19 @@ export default function CampaignPendingCallsTab({
     }
     return list;
   }, [dispositions]);
+
+  const selectedDispositionObj = useMemo(() => {
+    return (
+      campaignDispositions.find(
+        (d) => d.name.toLowerCase() === String(selectedDisposition || "").toLowerCase()
+      ) || null
+    );
+  }, [campaignDispositions, selectedDisposition]);
+
+  const showFollowUpField = useMemo(() => {
+    if (!selectedDisposition) return false;
+    return dispositionNeedsFollowUp(selectedDispositionObj, selectedDisposition);
+  }, [selectedDisposition, selectedDispositionObj]);
 
   const displayedCustomFields = useMemo(() => {
     return (callFields || []).filter((cf) => cf?.is_displayed !== false);
@@ -273,8 +329,24 @@ export default function CampaignPendingCallsTab({
   }, [callFields]);
 
   const userAllocatedLeads = useMemo(() => {
-    const list = Array.isArray(pendingCallLeads) ? pendingCallLeads : [];
-    return list.filter((lead) => {
+    const allocatedList = Array.isArray(pendingCallLeads) ? pendingCallLeads : [];
+    const claimedList = Array.isArray(claimedFromUnassigned) ? claimedFromUnassigned : [];
+    const mergedMap = new Map();
+
+    for (const l of allocatedList) {
+      if (l?.id) mergedMap.set(l.id, l);
+    }
+    for (const l of claimedList) {
+      if (l?.id) {
+        mergedMap.set(l.id, {
+          ...(mergedMap.get(l.id) || {}),
+          ...l,
+          assigned_to: profile?.id || l.assigned_to,
+        });
+      }
+    }
+
+    return Array.from(mergedMap.values()).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
       if (campaign?.id && lead.project_id && lead.project_id !== campaign.id) {
         return false;
@@ -286,41 +358,65 @@ export default function CampaignPendingCallsTab({
       if (isAgent) {
         return lead.assigned_to === profile.id;
       }
-      const hasAnyPersonalAssignments = list.some((item) => item.assigned_to === profile.id);
+      const hasAnyPersonalAssignments = Array.from(mergedMap.values()).some(
+        (item) => item.assigned_to === profile.id
+      );
       return hasAnyPersonalAssignments ? lead.assigned_to === profile.id : true;
     });
-  }, [pendingCallLeads, campaign?.id, completedLeadIds, profile?.id, isAgent]);
+  }, [pendingCallLeads, claimedFromUnassigned, campaign?.id, completedLeadIds, profile?.id, isAgent]);
 
-  const quickStats = useMemo(() => {
-    const totalCallsAvailable = userAllocatedLeads.length;
-    const followUpsList = userAllocatedLeads.filter((lead) => isFollowUpLead(lead));
-    const todayFollowUps = followUpsList.filter((lead) => isDueToday(lead)).length;
-    return {
-      totalCallsAvailable,
-      todayFollowUps,
-      overallFollowUps: followUpsList.length,
-    };
-  }, [userAllocatedLeads]);
+  // Notify agent when a scheduled follow-up becomes due at its exact time for this campaign
+  useEffect(() => {
+    if (!profile?.id) return;
+    const dueNow = userAllocatedLeads.filter((lead) => {
+      if (!lead?.id || !lead?.follow_up_at) return false;
+      const fuMs = getFollowUpTimeMs(lead);
+      return fuMs !== null && fuMs <= nowTick && !notifiedFollowUpIds.includes(lead.id);
+    });
 
-  const filteredCallingQueue = useMemo(() => {
+    if (dueNow.length > 0) {
+      const newIds = dueNow.map((l) => l.id);
+      setNotifiedFollowUpIds((prev) => Array.from(new Set([...prev, ...newIds])));
+      const campaignName = campaign?.name || "this campaign";
+      if (dueNow.length === 1) {
+        const one = dueNow[0];
+        onNotify?.(
+          `Follow-up due now for "${one.name || one.phone}" in campaign "${campaignName}".`
+        );
+      } else {
+        onNotify?.(
+          `You have ${dueNow.length} follow-up call(s) due now in campaign "${campaignName}".`
+        );
+      }
+    }
+  }, [nowTick, userAllocatedLeads, notifiedFollowUpIds, campaign?.name, profile?.id, onNotify]);
+
+  // Callable leads sorted by priority:
+  // 1) Due / overdue follow-ups (earliest scheduled follow-up first)
+  // 2) Fresh uncalled leads
+  // 3) Other currently callable leads (future follow-ups are excluded until their time arrives)
+  const callableQueue = useMemo(() => {
     const dueByMs = toEndOfDayMs(appliedFilters.dueByDate);
     const dispSet = new Set(
       (appliedFilters.dispositions || []).map((d) => String(d).toLowerCase())
     );
     const needle = String(appliedFilters.fieldValue || "").trim().toLowerCase();
 
-    return userAllocatedLeads.filter((lead) => {
+    const matching = userAllocatedLeads.filter((lead) => {
+      if (!isCallableNow(lead, nowTick)) {
+        return false;
+      }
+
       if (appliedFilters.callType === "fresh" && !isFreshLead(lead)) {
         return false;
       }
-      if (appliedFilters.callType === "follow_up" && !isFollowUpLead(lead)) {
+      if (appliedFilters.callType === "follow_up" && !isDueOrOverdueFollowUp(lead, nowTick)) {
         return false;
       }
 
       if (dueByMs !== null) {
-        if (!lead.follow_up_at) return false;
-        const fuMs = new Date(lead.follow_up_at).getTime();
-        if (Number.isNaN(fuMs) || fuMs > dueByMs) return false;
+        const fuMs = getFollowUpTimeMs(lead);
+        if (fuMs === null || fuMs > dueByMs) return false;
       }
 
       if (dispSet.size > 0) {
@@ -335,28 +431,62 @@ export default function CampaignPendingCallsTab({
 
       return true;
     });
-  }, [userAllocatedLeads, appliedFilters]);
+
+    return matching.sort((a, b) => {
+      const aDue = isDueOrOverdueFollowUp(a, nowTick);
+      const bDue = isDueOrOverdueFollowUp(b, nowTick);
+      if (aDue && !bDue) return -1;
+      if (!aDue && bDue) return 1;
+
+      if (aDue && bDue) {
+        const aTime = getFollowUpTimeMs(a) ?? 0;
+        const bTime = getFollowUpTimeMs(b) ?? 0;
+        if (aTime !== bTime) return aTime - bTime;
+      }
+
+      const aFresh = isFreshLead(a);
+      const bFresh = isFreshLead(b);
+      if (aFresh && !bFresh) return -1;
+      if (!aFresh && bFresh) return 1;
+
+      return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+    });
+  }, [userAllocatedLeads, appliedFilters, nowTick]);
+
+  const quickStats = useMemo(() => {
+    const callsAvailableNow = callableQueue.length;
+    const dueFollowUpsNow = userAllocatedLeads.filter((lead) =>
+      isDueOrOverdueFollowUp(lead, nowTick)
+    ).length;
+    const todayFollowUps = userAllocatedLeads.filter((lead) => isDueToday(lead)).length;
+    return {
+      callsAvailableNow,
+      dueFollowUpsNow,
+      todayFollowUps,
+      overallFollowUps: userAllocatedLeads.filter((lead) => isFollowUpLead(lead)).length,
+    };
+  }, [callableQueue.length, userAllocatedLeads, nowTick]);
 
   const futureFollowUpMessage = useMemo(() => {
-    const nowMs = Date.now();
     const upcoming = userAllocatedLeads
-      .filter((lead) => isFutureFollowUp(lead, nowMs))
+      .filter((lead) => isFutureFollowUp(lead, nowTick))
       .map((lead) => new Date(lead.follow_up_at))
       .filter((d) => !Number.isNaN(d.getTime()))
       .sort((a, b) => a.getTime() - b.getTime());
 
     if (upcoming.length === 0) return "";
     return `No current call available right now. Next follow-up call will be available after ${formatAvailableAfter(
-      upcoming[0]
+      upcoming[0],
+      nowTick
     )}.`;
-  }, [userAllocatedLeads]);
+  }, [userAllocatedLeads, nowTick]);
 
   const isSingleProspectMode = mode === "single" && Boolean(initialLead);
 
   const activeLead = isSingleProspectMode
     ? initialLead
-    : filteredCallingQueue.length > 0
-    ? filteredCallingQueue[Math.min(queueIndex, filteredCallingQueue.length - 1)]
+    : callableQueue.length > 0
+    ? callableQueue[Math.min(queueIndex, callableQueue.length - 1)]
     : null;
 
   useEffect(() => {
@@ -388,6 +518,7 @@ export default function CampaignPendingCallsTab({
     setCustomFieldEdits(nextEdits);
     setEditingFieldKeys({});
     setCallPlacedForLead(false);
+    setFormValidationError("");
 
     const hasValidCampaignDisp = campaignDispositions.some(
       (d) => d.name.toLowerCase() === String(activeLead.disposition || "").toLowerCase()
@@ -406,16 +537,16 @@ export default function CampaignPendingCallsTab({
 
   useEffect(() => {
     if (isSingleProspectMode || !callingActive) return;
-    if (filteredCallingQueue.length === 0) {
+    if (callableQueue.length === 0) {
       setCallingActive(false);
       setEmptyReason(futureFollowUpMessage ? "future_followup" : "no_calls");
-    } else if (queueIndex >= filteredCallingQueue.length) {
-      setQueueIndex(filteredCallingQueue.length - 1);
+    } else if (queueIndex >= callableQueue.length) {
+      setQueueIndex(callableQueue.length - 1);
     }
   }, [
     isSingleProspectMode,
     callingActive,
-    filteredCallingQueue.length,
+    callableQueue.length,
     queueIndex,
     futureFollowUpMessage,
   ]);
@@ -468,12 +599,54 @@ export default function CampaignPendingCallsTab({
     onNotify?.("Cleared filters.");
   }
 
-  function handleStartCalling() {
-    if (filteredCallingQueue.length === 0) {
+  async function tryClaimOneUnassignedLeadIfNeeded() {
+    if (!isAgent || !profile?.id) return null;
+    const alreadyClaimedIds = new Set(claimedFromUnassigned.map((l) => l.id));
+    const candidate = (unassignedOpenLeads || []).find(
+      (l) => l?.id && !alreadyClaimedIds.has(l.id) && !completedLeadIds.includes(l.id)
+    );
+    if (!candidate) return null;
+
+    const claimedLead = { ...candidate, assigned_to: profile.id };
+    setClaimedFromUnassigned((prev) => [...prev, claimedLead]);
+
+    if (typeof onAllocateNextUnassignedLead === "function") {
+      await onAllocateNextUnassignedLead(claimedLead);
+    } else if (session?.access_token) {
+      await safeJsonFetch("/api/leads", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          lead_ids: [candidate.id],
+          assigned_to: profile.id,
+        }),
+      });
+      onNotify?.(
+        `Unassigned lead "${candidate.name || candidate.phone}" allocated to you.`
+      );
+      await onReloadAll?.();
+    }
+    return claimedLead;
+  }
+
+  async function handleStartCalling() {
+    let pool = callableQueue;
+    if (pool.length === 0 && isAgent) {
+      const claimed = await tryClaimOneUnassignedLeadIfNeeded();
+      if (claimed && isCallableNow(claimed, Date.now())) {
+        pool = [claimed];
+      }
+    }
+
+    if (pool.length === 0) {
       setCallingActive(false);
       setEmptyReason(futureFollowUpMessage ? "future_followup" : "no_calls");
       return;
     }
+
     setEmptyReason("");
     setQueueIndex(0);
     setCallingActive(true);
@@ -511,8 +684,22 @@ export default function CampaignPendingCallsTab({
 
   async function persistLeadCallOutcome(lead, options = { advanceToNext: false, closeAfter: false }) {
     if (!lead) return;
+
+    if (showFollowUpField && !followUpDateTime) {
+      setFormValidationError(
+        `Disposition "${selectedDisposition}" requires a follow-up date and time.`
+      );
+      return;
+    }
+    setFormValidationError("");
+
     setSavingCallResult(true);
     try {
+      const effectiveFollowUpIso =
+        showFollowUpField && followUpDateTime
+          ? new Date(followUpDateTime).toISOString()
+          : null;
+
       const existingCustom = getCustomFields(lead);
       const existingHistory = getInteractionHistory(lead);
       const newInteractionEntry = {
@@ -536,7 +723,7 @@ export default function CampaignPendingCallsTab({
       };
 
       const isFollowUpDisp =
-        Boolean(followUpDateTime) ||
+        Boolean(effectiveFollowUpIso) ||
         String(selectedDisposition || "").toLowerCase().includes("follow") ||
         String(selectedDisposition || "").toLowerCase().includes("call back");
 
@@ -560,7 +747,7 @@ export default function CampaignPendingCallsTab({
             phone: canEditPrimaryPhone ? primaryPhoneVal.trim() || lead.phone : lead.phone,
             status: nextStatus,
             disposition: selectedDisposition || lead.disposition || null,
-            follow_up_at: followUpDateTime ? new Date(followUpDateTime).toISOString() : null,
+            follow_up_at: effectiveFollowUpIso,
             last_called_at: new Date().toISOString(),
             notes: remark.trim() || lead.notes || null,
             ...(mergedCustomFields.amount !== undefined ? { amount: mergedCustomFields.amount } : {}),
@@ -579,8 +766,10 @@ export default function CampaignPendingCallsTab({
         return;
       }
 
-      const remainingAfterThis = filteredCallingQueue.filter((item) => item.id !== lead.id);
-      setCompletedLeadIds((prev) => [...prev, lead.id]);
+      const nextCompletedIds = [...completedLeadIds, lead.id];
+      setCompletedLeadIds(nextCompletedIds);
+
+      const remainingAfterThis = callableQueue.filter((item) => item.id !== lead.id);
 
       if (options.closeAfter || !options.advanceToNext) {
         setCallingActive(false);
@@ -590,11 +779,21 @@ export default function CampaignPendingCallsTab({
         return;
       }
 
+      if (remainingAfterThis.length === 0 && isAgent) {
+        const claimed = await tryClaimOneUnassignedLeadIfNeeded();
+        if (claimed && isCallableNow(claimed, Date.now())) {
+          setQueueIndex(0);
+          setEmptyReason("");
+          onNotify?.("Allocated next unassigned lead and continued calling.");
+          return;
+        }
+      }
+
       if (remainingAfterThis.length === 0) {
         setCallingActive(false);
         const allRemainingFuture = userAllocatedLeads
-          .filter((item) => item.id !== lead.id)
-          .some((item) => isFutureFollowUp(item));
+          .filter((item) => !nextCompletedIds.includes(item.id))
+          .some((item) => isFutureFollowUp(item, Date.now()));
         setEmptyReason(allRemainingFuture ? "future_followup" : "no_calls");
         onNotify?.("Completed calling for available leads.");
       } else {
@@ -610,6 +809,7 @@ export default function CampaignPendingCallsTab({
 
   function handleCancelCall() {
     setCallPlacedForLead(false);
+    setFormValidationError("");
     if (isSingleProspectMode) {
       onExitSingleCall?.();
       return;
@@ -624,6 +824,7 @@ export default function CampaignPendingCallsTab({
     const latestThreeHistory = allHistory.slice(0, 3);
     const uploadTypeText = getUploadTypeLabel(activeLead);
     const createdAtText = formatCreatedDateTime(activeLead);
+    const isCurrentDueFollowUp = isDueOrOverdueFollowUp(activeLead, nowTick);
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -641,7 +842,7 @@ export default function CampaignPendingCallsTab({
             fontSize: 12.5,
           }}
         >
-          <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             {isSingleProspectMode ? (
               <span>
                 Prospect Calling ·{" "}
@@ -650,7 +851,22 @@ export default function CampaignPendingCallsTab({
             ) : (
               <span>
                 Active Calling Session · Lead <strong>{queueIndex + 1}</strong> of{" "}
-                <strong>{filteredCallingQueue.length}</strong> in queue
+                <strong>{callableQueue.length}</strong> in queue
+              </span>
+            )}
+            {isCurrentDueFollowUp && (
+              <span
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  background: "#fef3c7",
+                  color: "#92400e",
+                  border: "1px solid #fde68a",
+                }}
+              >
+                Due Follow-Up
               </span>
             )}
           </div>
@@ -1203,7 +1419,10 @@ export default function CampaignPendingCallsTab({
                       name="call_disposition_choice"
                       value={disp.name}
                       checked={selectedDisposition === disp.name}
-                      onChange={(e) => setSelectedDisposition(e.target.value)}
+                      onChange={(e) => {
+                        setSelectedDisposition(e.target.value);
+                        setFormValidationError("");
+                      }}
                     />
                     <span>{disp.name}</span>
                   </label>
@@ -1352,22 +1571,27 @@ export default function CampaignPendingCallsTab({
               gap: 12,
             }}
           >
-            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
-              Follow-Up Date &amp; Time (Optional)
-              <input
-                type="datetime-local"
-                value={followUpDateTime}
-                onChange={(e) => setFollowUpDateTime(e.target.value)}
-                style={{
-                  width: "100%",
-                  marginTop: 4,
-                  padding: "6px 8px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                  boxSizing: "border-box",
-                }}
-              />
-            </label>
+            {showFollowUpField && (
+              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                Follow-Up Date &amp; Time *
+                <input
+                  type="datetime-local"
+                  value={followUpDateTime}
+                  onChange={(e) => {
+                    setFollowUpDateTime(e.target.value);
+                    setFormValidationError("");
+                  }}
+                  style={{
+                    width: "100%",
+                    marginTop: 4,
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    border: formValidationError ? "1px solid #dc2626" : "1px solid #cbd5e1",
+                    boxSizing: "border-box",
+                  }}
+                />
+              </label>
+            )}
 
             <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
               Remark
@@ -1387,6 +1611,23 @@ export default function CampaignPendingCallsTab({
               />
             </label>
           </div>
+
+          {formValidationError && (
+            <div
+              role="alert"
+              style={{
+                padding: "8px 12px",
+                borderRadius: 7,
+                border: "1px solid #fca5a5",
+                background: "#fef2f2",
+                color: "#b91c1c",
+                fontSize: 12.5,
+                fontWeight: 700,
+              }}
+            >
+              {formValidationError}
+            </div>
+          )}
 
           <div
             style={{
@@ -1561,9 +1802,9 @@ export default function CampaignPendingCallsTab({
         >
           <div style={{ fontWeight: 700, color: "#334155" }}>Calls available</div>
           <div>
-            <strong>{quickStats.totalCallsAvailable}</strong>{" "}
+            <strong>{quickStats.callsAvailableNow}</strong>{" "}
             <span style={{ color: "#64748b", fontSize: 12 }}>
-              ({filteredCallingQueue.length} in active calling queue)
+              ({quickStats.dueFollowUpsNow} due follow-up(s) first)
             </span>
           </div>
 
@@ -1574,7 +1815,7 @@ export default function CampaignPendingCallsTab({
           </div>
         </div>
 
-        {(emptyReason || (filteredCallingQueue.length === 0 && futureFollowUpMessage)) && (
+        {(emptyReason || (callableQueue.length === 0 && futureFollowUpMessage)) && (
           <div
             style={{
               marginTop: 4,
@@ -1651,7 +1892,7 @@ export default function CampaignPendingCallsTab({
                   checked={callType === "all"}
                   onChange={(e) => setCallType(e.target.value)}
                 />
-                <span>Fresh and Follow up Calls</span>
+                <span>Fresh and Due Follow up Calls</span>
               </label>
               <label style={{ fontSize: 13, cursor: "pointer", display: "inline-flex", gap: 8 }}>
                 <input
@@ -1671,7 +1912,7 @@ export default function CampaignPendingCallsTab({
                   checked={callType === "follow_up"}
                   onChange={(e) => setCallType(e.target.value)}
                 />
-                <span>Only Follow Up Calls</span>
+                <span>Only Due / Overdue Follow Up Calls</span>
               </label>
             </fieldset>
 
@@ -1848,7 +2089,7 @@ export default function CampaignPendingCallsTab({
         }}
       >
         <div style={{ fontSize: 13, color: "#334155" }}>
-          Ready to call <strong>{filteredCallingQueue.length}</strong> matching lead(s) in{" "}
+          Ready to call <strong>{callableQueue.length}</strong> matching lead(s) in{" "}
           <strong>{campaign?.name || "this campaign"}</strong>.
         </div>
 
