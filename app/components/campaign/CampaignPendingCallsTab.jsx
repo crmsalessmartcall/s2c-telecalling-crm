@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
 function getCustomFields(lead) {
@@ -310,6 +310,8 @@ export default function CampaignPendingCallsTab({
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [savingCallResult, setSavingCallResult] = useState(false);
 
+  const hydratedLeadKeyRef = useRef("");
+
   useEffect(() => {
     const timer = setInterval(() => {
       setNowTick(Date.now());
@@ -535,7 +537,16 @@ export default function CampaignPendingCallsTab({
     : null;
 
   useEffect(() => {
-    if (!activeLead) return;
+    if (!activeLead?.id) {
+      hydratedLeadKeyRef.current = "";
+      return;
+    }
+    const leadSessionKey = `${activeLead.id}:${isSingleProspectMode ? "single" : "queue"}`;
+    if (hydratedLeadKeyRef.current === leadSessionKey) {
+      return;
+    }
+    hydratedLeadKeyRef.current = leadSessionKey;
+
     const cf = getCustomFields(activeLead);
     const savedFormData =
       cf.call_form_data && typeof cf.call_form_data === "object"
@@ -600,7 +611,7 @@ export default function CampaignPendingCallsTab({
     setRemark(String(getLeadFieldValue(activeLead, "remark") || activeLead.notes || ""));
     setDynamicFormValues(savedFormData);
     setExpandedHistoryIds({});
-  }, [activeLead, displayedCustomFields, campaignDispositions]);
+  }, [activeLead, isSingleProspectMode, displayedCustomFields, campaignDispositions]);
 
   useEffect(() => {
     if (isSingleProspectMode || !callingActive) return;
@@ -707,6 +718,7 @@ export default function CampaignPendingCallsTab({
   }
 
   async function handleStartCalling() {
+    hydratedLeadKeyRef.current = "";
     let pool = callableQueue;
     if (pool.length === 0 && isAgent) {
       const claimed = await tryClaimOneUnassignedLeadIfNeeded();
@@ -782,7 +794,10 @@ export default function CampaignPendingCallsTab({
           ? new Date(followUpDateTime).toISOString()
           : null;
 
-      const existingCustom = getCustomFields(lead);
+      const existingCustom = { ...getCustomFields(lead) };
+      delete existingCustom.secondary_disposition;
+      delete existingCustom.sub_disposition;
+
       const existingHistory = getInteractionHistory(lead);
       const cleanedFormData = Object.fromEntries(
         Object.entries(dynamicFormValues || {}).filter(
@@ -796,7 +811,6 @@ export default function CampaignPendingCallsTab({
         timestamp: new Date().toISOString(),
         disposition: selectedDisposition || lead.disposition || "—",
         secondary_disposition: selectedSecondaryDisposition || "",
-        sub_disposition: selectedSecondaryDisposition || "",
         comment: remark.trim() || "—",
         duration: existingCustom.call_duration || "—",
         phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
@@ -807,8 +821,6 @@ export default function CampaignPendingCallsTab({
         ...existingCustom,
         ...customFieldEdits,
         secondary_phones: secondaryNumbers,
-        secondary_disposition: selectedSecondaryDisposition || "",
-        sub_disposition: selectedSecondaryDisposition || "",
         ...(remark.trim() ? { remark: remark.trim() } : {}),
         ...(Object.keys(cleanedFormData).length > 0
           ? {
@@ -821,11 +833,12 @@ export default function CampaignPendingCallsTab({
                 ...cleanedFormData,
               },
               ...(activeFormNames.length > 0 ? { form_name: activeFormNames.join(", ") } : {}),
-              ...cleanedFormData,
             }
           : {}),
         call_history: [newInteractionEntry, ...existingHistory],
       };
+      delete mergedCustomFields.secondary_disposition;
+      delete mergedCustomFields.sub_disposition;
 
       const isFollowUpDisp =
         Boolean(effectiveFollowUpIso) ||
@@ -865,6 +878,8 @@ export default function CampaignPendingCallsTab({
           }),
         });
       }
+
+      hydratedLeadKeyRef.current = "";
 
       if (isSingleProspectMode) {
         onNotify?.(`Saved call details for ${leadNameVal.trim() || lead.name || lead.phone}.`);
@@ -915,6 +930,7 @@ export default function CampaignPendingCallsTab({
   }
 
   function handleCancelCall() {
+    hydratedLeadKeyRef.current = "";
     setCallPlacedForLead(false);
     setFormValidationError("");
     if (isSingleProspectMode) {
