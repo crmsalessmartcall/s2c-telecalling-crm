@@ -126,6 +126,7 @@ export default function HomePage() {
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [callFields, setCallFields] = useState([]);
   const [dispositions, setDispositions] = useState([]);
+  const [forms, setForms] = useState([]);
   const [leads, setLeads] = useState([]);
   const [callLogs, setCallLogs] = useState([]);
 
@@ -309,17 +310,18 @@ export default function HomePage() {
       ]);
 
       if (cfgRes.ok) {
-        setCallFields(dedupeById(cfgRes.data.call_fields || []));
-        setDispositions(dedupeById(cfgRes.data.dispositions || []));
+        setCallFields(dedupeById(cfgRes.data?.call_fields || []));
+        setDispositions(dedupeById(cfgRes.data?.dispositions || []));
+        setForms(dedupeById(cfgRes.data?.forms || []));
       }
-      if (leadsRes.ok) setLeads(dedupeById(leadsRes.data.leads || []));
-      if (callsRes.ok) setCallLogs(dedupeById(callsRes.data.calls || []));
+      if (leadsRes.ok) setLeads(dedupeById(leadsRes.data?.leads || []));
+      if (callsRes.ok) setCallLogs(dedupeById(callsRes.data?.calls || []));
       if (repRes.ok) {
         setReportData((prev) => ({
-          summary: repRes.data.summary || prev.summary,
-          dispositions: repRes.data.dispositions || {},
-          lead_statuses: repRes.data.lead_statuses || {},
-          recent_calls: dedupeById(repRes.data.recent_calls || []),
+          summary: repRes.data?.summary || prev.summary,
+          dispositions: repRes.data?.dispositions || {},
+          lead_statuses: repRes.data?.lead_statuses || {},
+          recent_calls: dedupeById(repRes.data?.recent_calls || []),
         }));
       }
     },
@@ -355,7 +357,7 @@ export default function HomePage() {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (tRes.ok) {
-          loadedTenants = dedupeById(tRes.data.tenants || []);
+          loadedTenants = dedupeById(tRes.data?.tenants || []);
           setTenants(loadedTenants);
           if (role === "super_admin" && !tenantScope && loadedTenants[0]?.id) {
             tenantScope = loadedTenants[0].id;
@@ -379,10 +381,10 @@ export default function HomePage() {
         });
         if (uRes.ok) {
           const activeSeats =
-            uRes.data.active_seats ?? uRes.data.tenant?.max_licenses ?? 0;
-          const used = uRes.data.used_licenses ?? 0;
-          setTeamUsers(dedupeById(uRes.data.users || []));
-          setTenantLicenseHistory(dedupeById(uRes.data.license_periods || []));
+            uRes.data?.active_seats ?? uRes.data?.tenant?.max_licenses ?? 0;
+          const used = uRes.data?.used_licenses ?? 0;
+          setTeamUsers(dedupeById(uRes.data?.users || []));
+          setTenantLicenseHistory(dedupeById(uRes.data?.license_periods || []));
           setLicenseInfo({
             used,
             max: activeSeats,
@@ -405,7 +407,7 @@ export default function HomePage() {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (pRes.ok) {
-          const allProj = dedupeById(pRes.data.projects || []);
+          const allProj = dedupeById(pRes.data?.projects || []);
           setProjectsCountAll(allProj.length);
           setAllProjects(allProj);
 
@@ -432,10 +434,10 @@ export default function HomePage() {
         });
         if (repRes.ok) {
           setReportData((prev) => ({
-            summary: repRes.data.summary || prev.summary,
-            dispositions: repRes.data.dispositions || {},
-            lead_statuses: repRes.data.lead_statuses || {},
-            recent_calls: dedupeById(repRes.data.recent_calls || []),
+            summary: repRes.data?.summary || prev.summary,
+            dispositions: repRes.data?.dispositions || {},
+            lead_statuses: repRes.data?.lead_statuses || {},
+            recent_calls: dedupeById(repRes.data?.recent_calls || []),
           }));
         }
       }
@@ -755,6 +757,9 @@ export default function HomePage() {
         }}
         onSignedOut={() => {
           hydratedOnceRef.current = false;
+          selectedProjectIdRef.current = "";
+          setSelectedProjectId("");
+          setForms([]);
           setSession(null);
           setProfile(null);
           setActiveTab("");
@@ -852,6 +857,7 @@ export default function HomePage() {
           }
           callFields={callFields}
           dispositions={dispositions}
+          forms={forms}
           leads={scopedLeads}
           callLogs={scopedCallLogs}
           initialCallLead={followUpSingleLeadRequest}
@@ -890,6 +896,7 @@ export default function HomePage() {
           leads={scopedLeads}
           callFields={callFields}
           dispositions={dispositions}
+          forms={forms}
           callLogs={scopedCallLogs}
           initialDialLead={dialLeadRequest}
           onClearInitialDialLead={() => setDialLeadRequest(null)}
