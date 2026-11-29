@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
 import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
 import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCallsTab";
@@ -67,6 +66,641 @@ function getItemProjectId(item) {
   return item?.project_id || item?.campaign_id || item?.projectId || "";
 }
 
+function CampaignSettingsPanel({
+  session,
+  profile,
+  selectedTenantScope,
+  campaign,
+  dispositions = [],
+  forms = [],
+  canManageCampaign,
+  onPatchCampaign,
+  onAddDisposition,
+  onDeleteDisposition,
+  onSaveForm,
+  onDeleteForm,
+  onReloadAll,
+  onNotify,
+}) {
+  const [hidePhones, setHidePhones] = useState(Boolean(campaign?.hide_phone_numbers));
+  const [savingHidePhone, setSavingHidePhone] = useState(false);
+
+  const [newDispName, setNewDispName] = useState("");
+  const [newDispSecondary, setNewDispSecondary] = useState("");
+  const [newDispRequiresFollowup, setNewDispRequiresFollowup] = useState(false);
+
+  const [editingFormId, setEditingFormId] = useState(null);
+  const [formName, setFormName] = useState("");
+  const [linkedDispositions, setLinkedDispositions] = useState([]);
+  const [formFieldsDraft, setFormFieldsDraft] = useState([
+    { key: "notes", label: "Remark", field_type: "text", options: [] },
+  ]);
+
+  useEffect(() => {
+    setHidePhones(Boolean(campaign?.hide_phone_numbers));
+  }, [campaign?.id, campaign?.hide_phone_numbers]);
+
+  async function handleSaveHidePhoneSetting(nextVal) {
+    if (!campaign?.id) return;
+    const targetVal = Boolean(nextVal);
+    setHidePhones(targetVal);
+    onPatchCampaign?.({ hide_phone_numbers: targetVal });
+    setSavingHidePhone(true);
+    try {
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/projects", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            id: campaign.id,
+            project_id: campaign.id,
+            hide_phone_numbers: targetVal,
+            tenant_id:
+              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          }),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to save hide phone number setting.");
+          return;
+        }
+      }
+      onNotify?.(
+        `Hide phone number ${targetVal ? "enabled" : "disabled"} for "${campaign.name}".`
+      );
+      await onReloadAll?.();
+    } finally {
+      setSavingHidePhone(false);
+    }
+  }
+
+  async function handleCreateDispositionSubmit(e) {
+    e.preventDefault();
+    const trimmed = newDispName.trim();
+    if (!trimmed) return;
+    const secondaryList = newDispSecondary
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    await onAddDisposition?.({
+      id: `disp-${Date.now()}`,
+      name: trimmed,
+      secondary_options: secondaryList,
+      requires_followup: newDispRequiresFollowup,
+    });
+
+    setNewDispName("");
+    setNewDispSecondary("");
+    setNewDispRequiresFollowup(false);
+  }
+
+  function startEditForm(fm) {
+    setEditingFormId(fm.id);
+    setFormName(fm.name || "");
+    setLinkedDispositions(Array.isArray(fm.linked_dispositions) ? [...fm.linked_dispositions] : []);
+    const existingFields = Array.isArray(fm.fields) && fm.fields.length > 0 ? fm.fields : [];
+    setFormFieldsDraft(
+      existingFields.map((ff, idx) => ({
+        key: ff.key || ff.name || `field_${idx + 1}`,
+        label: ff.label || ff.key || `Field ${idx + 1}`,
+        field_type: ff.field_type || "text",
+        options: Array.isArray(ff.options) ? ff.options : [],
+      }))
+    );
+  }
+
+  function resetFormEditor() {
+    setEditingFormId(null);
+    setFormName("");
+    setLinkedDispositions([]);
+    setFormFieldsDraft([{ key: "notes", label: "Remark", field_type: "text", options: [] }]);
+  }
+
+  function toggleLinkedDisposition(dispName) {
+    setLinkedDispositions((prev) =>
+      prev.includes(dispName) ? prev.filter((d) => d !== dispName) : [...prev, dispName]
+    );
+  }
+
+  function handleAddFormFieldRow() {
+    setFormFieldsDraft((prev) => [
+      ...prev,
+      {
+        key: `field_${prev.length + 1}`,
+        label: "",
+        field_type: "text",
+        options: [],
+      },
+    ]);
+  }
+
+  function handleRemoveFormFieldRow(idx) {
+    setFormFieldsDraft((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  async function handleSaveFormSubmit(e) {
+    e.preventDefault();
+    const cleanName = formName.trim();
+    if (!cleanName) return;
+
+    const cleanedFields = formFieldsDraft
+      .map((ff, i) => {
+        const cleanLabel = String(ff.label || ff.key || `Field ${i + 1}`).trim();
+        const cleanKey = String(
+          ff.key ||
+            cleanLabel
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "_")
+              .replace(/^_|_$/g, "") ||
+            `field_${i + 1}`
+        ).trim();
+        const opts = Array.isArray(ff.options)
+          ? ff.options
+          : String(ff.options || "")
+              .split(",")
+              .map((o) => o.trim())
+              .filter(Boolean);
+        return {
+          key: cleanKey,
+          label: cleanLabel,
+          field_type: ff.field_type || "text",
+          options: opts,
+        };
+      })
+      .filter((ff) => Boolean(ff.label));
+
+    const isEdit = Boolean(editingFormId);
+    await onSaveForm?.(
+      {
+        id: editingFormId || `form-${Date.now()}`,
+        name: cleanName,
+        linked_dispositions: linkedDispositions,
+        fields: cleanedFields,
+      },
+      isEdit
+    );
+    resetFormEditor();
+  }
+
+  return (
+    <div style={{ display: "grid", gap: 18 }}>
+      <div
+        style={{
+          padding: 16,
+          border: "1px solid #e2e8f0",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "grid",
+          gap: 10,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div>
+            <strong style={{ fontSize: 14, color: "#0f172a" }}>Campaign &amp; Dialer Privacy Setting</strong>
+            <div style={{ fontSize: 12, color: "#64748b" }}>
+              Masks phone numbers across campaign views, pending calls, and the dialer queue.
+            </div>
+          </div>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 13,
+              fontWeight: 700,
+              color: "#0f172a",
+              cursor: canManageCampaign ? "pointer" : "not-allowed",
+            }}
+          >
+            <input
+              type="checkbox"
+              disabled={!canManageCampaign || savingHidePhone}
+              checked={hidePhones}
+              onChange={(e) => handleSaveHidePhoneSetting(e.target.checked)}
+            />
+            <span>Hide Phone Number {savingHidePhone ? "(Saving...)" : ""}</span>
+          </label>
+        </div>
+      </div>
+
+      <div
+        style={{
+          padding: 16,
+          border: "1px solid #e2e8f0",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "grid",
+          gap: 12,
+        }}
+      >
+        <strong style={{ fontSize: 14, color: "#0f172a" }}>
+          Dispositions ({dispositions.length})
+        </strong>
+
+        {canManageCampaign && (
+          <form
+            onSubmit={handleCreateDispositionSubmit}
+            style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+          >
+            <input
+              type="text"
+              placeholder="New disposition name *"
+              value={newDispName}
+              onChange={(e) => setNewDispName(e.target.value)}
+              required
+              style={{
+                padding: "7px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 12.5,
+                minWidth: 180,
+              }}
+            />
+            <input
+              type="text"
+              placeholder="Secondary options (comma separated)"
+              value={newDispSecondary}
+              onChange={(e) => setNewDispSecondary(e.target.value)}
+              style={{
+                padding: "7px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 12.5,
+                minWidth: 220,
+              }}
+            />
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={newDispRequiresFollowup}
+                onChange={(e) => setNewDispRequiresFollowup(e.target.checked)}
+              />
+              <span>Requires Follow-Up</span>
+            </label>
+            <button
+              type="submit"
+              style={{
+                padding: "7px 13px",
+                borderRadius: 7,
+                border: "1px solid #047857",
+                background: "#059669",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              + Add Disposition
+            </button>
+          </form>
+        )}
+
+        <div style={{ display: "grid", gap: 6 }}>
+          {dispositions.map((disp) => {
+            const dispKey = disp.id || disp.name;
+            return (
+              <div
+                key={dispKey}
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 7,
+                  border: "1px solid #e2e8f0",
+                  background: "#f8fafc",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13, color: "#0f172a" }}>
+                  <strong>{disp.name}</strong>
+                  {Array.isArray(disp.secondary_options) && disp.secondary_options.length > 0 && (
+                    <span style={{ color: "#64748b", marginLeft: 8, fontSize: 12 }}>
+                      ({disp.secondary_options.join(", ")})
+                    </span>
+                  )}
+                </div>
+                {canManageCampaign && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteDisposition?.(disp.id || disp.name)}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #fecaca",
+                      background: "#fef2f2",
+                      color: "#b91c1c",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {dispositions.length === 0 && (
+            <div style={{ fontSize: 12.5, color: "#64748b" }}>No dispositions configured yet.</div>
+          )}
+        </div>
+      </div>
+
+      <div
+        style={{
+          padding: 16,
+          border: "1px solid #e2e8f0",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "grid",
+          gap: 12,
+        }}
+      >
+        <strong style={{ fontSize: 14, color: "#0f172a" }}>
+          Disposition Forms ({forms.length})
+        </strong>
+
+        {canManageCampaign && (
+          <form
+            onSubmit={handleSaveFormSubmit}
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border: "1px solid #e2e8f0",
+              background: "#f8fafc",
+              display: "grid",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <input
+                type="text"
+                placeholder={editingFormId ? "Edit form name *" : "New form name *"}
+                value={formName}
+                onChange={(e) => setFormName(e.target.value)}
+                required
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 12.5,
+                  minWidth: 220,
+                }}
+              />
+              <button
+                type="submit"
+                style={{
+                  padding: "7px 13px",
+                  borderRadius: 7,
+                  border: "1px solid #047857",
+                  background: "#059669",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                }}
+              >
+                {editingFormId ? "Update Form" : "+ Create Form"}
+              </button>
+              {editingFormId && (
+                <button
+                  type="button"
+                  onClick={resetFormEditor}
+                  style={{
+                    padding: "7px 11px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    color: "#334155",
+                    fontWeight: 600,
+                    fontSize: 12.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            {dispositions.length > 0 && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                  Link Dispositions:
+                </span>
+                {dispositions.map((disp) => {
+                  const checked = linkedDispositions.includes(disp.name);
+                  return (
+                    <label
+                      key={disp.id || disp.name}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleLinkedDisposition(disp.name)}
+                      />
+                      <span>{disp.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            <div style={{ display: "grid", gap: 6 }}>
+              {formFieldsDraft.map((ff, idx) => (
+                <div key={idx} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <input
+                    type="text"
+                    placeholder="Field label"
+                    value={ff.label}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFormFieldsDraft((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, label: val } : row))
+                      );
+                    }}
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      fontSize: 12,
+                    }}
+                  />
+                  <select
+                    value={ff.field_type}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFormFieldsDraft((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, field_type: val } : row))
+                      );
+                    }}
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="text">Text</option>
+                    <option value="number">Number</option>
+                    <option value="date">Date</option>
+                    <option value="select">Dropdown</option>
+                  </select>
+                  {ff.field_type === "select" && (
+                    <input
+                      type="text"
+                      placeholder="Options (comma separated)"
+                      value={Array.isArray(ff.options) ? ff.options.join(", ") : ff.options || ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFormFieldsDraft((prev) =>
+                          prev.map((row, i) =>
+                            i === idx
+                              ? {
+                                  ...row,
+                                  options: val
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                }
+                              : row
+                          )
+                        );
+                      }}
+                      style={{
+                        padding: "6px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 12,
+                        minWidth: 180,
+                      }}
+                    />
+                  )}
+                  {formFieldsDraft.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveFormFieldRow(idx)}
+                      style={{
+                        padding: "5px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#b91c1c",
+                        fontSize: 11.5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
+              <div>
+                <button
+                  type="button"
+                  onClick={handleAddFormFieldRow}
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add Field
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        <div style={{ display: "grid", gap: 6 }}>
+          {forms.map((fm) => (
+            <div
+              key={fm.id || fm.name}
+              style={{
+                padding: "8px 12px",
+                borderRadius: 7,
+                border: "1px solid #e2e8f0",
+                background: "#f8fafc",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 13, color: "#0f172a" }}>
+                <strong>{fm.name}</strong>
+                {Array.isArray(fm.linked_dispositions) && fm.linked_dispositions.length > 0 && (
+                  <span style={{ color: "#64748b", marginLeft: 8, fontSize: 12 }}>
+                    → {fm.linked_dispositions.join(", ")}
+                  </span>
+                )}
+              </div>
+              {canManageCampaign && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => startEditForm(fm)}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      color: "#0f172a",
+                      fontWeight: 600,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteForm?.(fm.id)}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #fecaca",
+                      background: "#fef2f2",
+                      color: "#b91c1c",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+          {forms.length === 0 && (
+            <div style={{ fontSize: 12.5, color: "#64748b" }}>No forms configured yet.</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function CampaignsSection({
   session,
   profile,
@@ -115,7 +749,7 @@ export default function CampaignsSection({
   const [activeCampaignTab, setActiveCampaignTab] = useState(
     isAgent ? "pending_calls" : "setting"
   );
-  const [prospectsSubView, setProspectsSubView] = useState("browse"); // "browse" | "manage"
+  const [prospectsSubView, setProspectsSubView] = useState("browse");
 
   const [listTab, setListTab] = useState("active");
   const [searchQuery, setSearchQuery] = useState("");
@@ -164,14 +798,15 @@ export default function CampaignsSection({
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
 
-  // Reconcile local campaign patches with reloaded server projects so hide_phone_numbers never reverts
   useEffect(() => {
     const serverById = new Map();
     for (const p of allProjects || []) {
       if (p?.id) serverById.set(String(p.id), p);
     }
     for (const p of activeProjects || []) {
-      if (p?.id) serverById.set(String(p.id), { ...(serverById.get(String(p.id)) || {}), ...p });
+      if (p?.id) {
+        serverById.set(String(p.id), { ...(serverById.get(String(p.id)) || {}), ...p });
+      }
     }
 
     setLocalCampaignPatches((prev) => {
@@ -754,6 +1389,42 @@ export default function CampaignsSection({
     });
   }
 
+  async function handleAddDispositionConfig(projectId, newDisp) {
+    if (!projectId || !newDisp?.name) return;
+    const normalizedDisp = {
+      ...newDisp,
+      id: newDisp.id || `disp-${Date.now()}`,
+      project_id: projectId,
+    };
+
+    updateCampaignConfigState(projectId, (curr) => ({
+      ...curr,
+      dispositions: [...(curr.dispositions || []), normalizedDisp],
+    }));
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch("/api/call-config", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          type: "disposition",
+          project_id: projectId,
+          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          disposition: normalizedDisp,
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save disposition on server.");
+        return;
+      }
+    }
+    onNotify?.(`Added disposition "${normalizedDisp.name}".`);
+    await onReloadAll?.();
+  }
+
   async function handleDeleteDispositionConfig(projectId, dispIdOrName) {
     if (!projectId || !dispIdOrName) return;
     updateCampaignConfigState(projectId, (curr) => ({
@@ -824,7 +1495,7 @@ export default function CampaignsSection({
         return;
       }
     }
-    onNotify?.(isEdit ? "Form updated." : "Form saved.");
+    onNotify?.(isEdit ? "Form updated." : "Form created.");
     await onReloadAll?.();
   }
 
@@ -1381,21 +2052,16 @@ export default function CampaignsSection({
       </div>
 
       {activeCampaignTab === "setting" && !isAgent && (
-        <CampaignSettingsTab
+        <CampaignSettingsPanel
           session={session}
           profile={profile}
           selectedTenantScope={selectedTenantScope}
           campaign={activeCampaign}
-          callFields={effectiveCampaignConfig.fields}
           dispositions={effectiveCampaignConfig.dispositions}
           forms={effectiveCampaignConfig.forms}
           canManageCampaign={canManageCampaign}
-          onReloadAll={onReloadAll}
-          onNotify={onNotify}
           onPatchCampaign={(patch) => patchCampaignLocal(activeCampaign.id, patch)}
-          onUpdateCampaignConfig={(updater) =>
-            updateCampaignConfigState(activeCampaign.id, updater)
-          }
+          onAddDisposition={(newDisp) => handleAddDispositionConfig(activeCampaign.id, newDisp)}
           onDeleteDisposition={(dispIdOrName) =>
             handleDeleteDispositionConfig(activeCampaign.id, dispIdOrName)
           }
@@ -1403,6 +2069,8 @@ export default function CampaignsSection({
             handleSaveFormConfig(activeCampaign.id, formPayload, isEdit)
           }
           onDeleteForm={(formId) => handleDeleteFormConfig(activeCampaign.id, formId)}
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
         />
       )}
 
