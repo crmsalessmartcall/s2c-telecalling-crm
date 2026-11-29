@@ -208,7 +208,6 @@ export default function ProspectBrowseSection({
   const [bulkDisposition, setBulkDisposition] = useState("");
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
 
-  // Full Edit Page state for a selected prospect row
   const [editingLead, setEditingLead] = useState(null);
   const [editForm, setEditForm] = useState({
     name: "",
@@ -258,7 +257,10 @@ export default function ProspectBrowseSection({
     for (const cf of callFields || []) {
       if (cf?.field_key && !seen.has(cf.field_key)) {
         seen.add(cf.field_key);
-        base.push({ key: cf.field_key, label: `${cf.label || cf.field_key} (${cf.field_key})` });
+        base.push({
+          key: cf.field_key,
+          label: `${cf.label || cf.field_key} (${cf.field_key})`,
+        });
       }
     }
     return base;
@@ -664,7 +666,6 @@ export default function ProspectBrowseSection({
     onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
   }
 
-  // Dedicated Edit Page for a single prospect
   if (editingLead) {
     const editableCustomFields = (callFields || []).filter(
       (cf) => !["amount", "remark", "serial_number"].includes(cf?.field_key)
@@ -953,7 +954,6 @@ export default function ProspectBrowseSection({
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
-      {/* Header Toolbar: Filter Toggle, Refresh, and CSV Export */}
       <div
         style={{
           padding: "12px 16px",
@@ -1041,7 +1041,6 @@ export default function ProspectBrowseSection({
         </div>
       </div>
 
-      {/* Collapsible Filter Drawer */}
       {filterDrawerOpen && (
         <form
           onSubmit={handleApplyFilters}
@@ -1054,7 +1053,6 @@ export default function ProspectBrowseSection({
             gap: 10,
           }}
         >
-          {/* Group 1: Prospect, Contact, Handler & Source */}
           <div
             style={{
               border: "1px solid #e2e8f0",
@@ -1151,7 +1149,6 @@ export default function ProspectBrowseSection({
             )}
           </div>
 
-          {/* Group 2: Created Date, Last Called & Due Date */}
           <div
             style={{
               border: "1px solid #e2e8f0",
@@ -1235,7 +1232,6 @@ export default function ProspectBrowseSection({
             )}
           </div>
 
-          {/* Group 3: Status, Dispositions & Fresh Lead Flags */}
           <div
             style={{
               border: "1px solid #e2e8f0",
@@ -1334,7 +1330,6 @@ export default function ProspectBrowseSection({
             )}
           </div>
 
-          {/* Group 4: Other Data & Custom Fields */}
           <div
             style={{
               border: "1px solid #e2e8f0",
@@ -1428,7 +1423,6 @@ export default function ProspectBrowseSection({
         </form>
       )}
 
-      {/* Summary & View Mode Bar */}
       <div
         style={{
           display: "flex",
@@ -1516,7 +1510,6 @@ export default function ProspectBrowseSection({
         </div>
       </div>
 
-      {/* Prospects Table */}
       <div
         style={{
           overflowX: "auto",
@@ -1679,7 +1672,6 @@ export default function ProspectBrowseSection({
         </table>
       </div>
 
-      {/* Pagination Controls */}
       {!showAllRows && totalPages > 1 && (
         <div
           style={{
@@ -1712,7 +1704,6 @@ export default function ProspectBrowseSection({
         </div>
       )}
 
-      {/* Enhanced Bulk Action Bar */}
       {!isAgent && (
         <form
           onSubmit={handleExecuteBulkAction}
@@ -1865,33 +1856,3 @@ export default function ProspectBrowseSection({
     </section>
   );
 }
-```[cite: 4, 14]
-
----
-
-### 3. Wiring `onStartProspectCall` to `CampaignPendingCallsTab` (`mode="single"`)
-
-In your campaign detail container (`CampaignsSection.jsx`), connect `onStartProspectCall` so clicking **Call** on a prospect row sets `singleCallLead = lead` and renders `CampaignPendingCallsTab` in single-lead mode—without switching to the separate top-level Dialer tab[cite: 2, 13, 14]:
-
-```jsx
-<ProspectBrowseSection
-  {...existingProspectBrowseProps}
-  callFields={campaignConfig?.fields || []}
-  onStartProspectCall={(lead) => {
-    setSingleCallLead(lead);
-    setActiveSubTab("pending_calls");
-  }}
-/>
-
-{activeSubTab === "pending_calls" && (
-  <CampaignPendingCallsTab
-    {...existingPendingCallsProps}
-    mode={singleCallLead ? "single" : "pending"}
-    initialLead={singleCallLead}
-    onExitSingleCall={() => setSingleCallLead(null)}
-    onDialLead={(lead) => {
-      // Keep this strictly inside the single-lead calling workspace unless explicitly configured
-      onNotify?.(`Dialing ${lead.phone}...`);
-    }}
-  />
-)}
