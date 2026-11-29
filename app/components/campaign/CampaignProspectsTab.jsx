@@ -107,6 +107,26 @@ function normalizeDbLog(row) {
   };
 }
 
+const fieldLabelStyle = {
+  display: "grid",
+  gap: 5,
+  fontSize: 12,
+  fontWeight: 700,
+  color: "#334155",
+};
+
+const fieldInputStyle = {
+  width: "100%",
+  padding: "9px 11px",
+  borderRadius: 8,
+  border: "1px solid #cbd5e1",
+  background: "#f8fafc",
+  color: "#0f172a",
+  fontSize: 13,
+  fontWeight: 500,
+  boxSizing: "border-box",
+};
+
 export default function CampaignProspectsTab({
   session,
   profile,
@@ -755,83 +775,164 @@ export default function CampaignProspectsTab({
       {prospectMode === "add_new" && (
         <div
           style={{
-            padding: 14,
+            padding: 20,
             border: "1px solid #cbd5e1",
-            borderRadius: 10,
+            borderRadius: 12,
             background: "#ffffff",
+            display: "grid",
+            gap: 16,
+            maxWidth: 820,
           }}
         >
-          <h4 style={{ marginTop: 0 }}>Add New Prospect — {campaign.name}</h4>
-          <form
-            onSubmit={handleAddSingle}
+          <div
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "baseline",
+              flexWrap: "wrap",
               gap: 8,
+              paddingBottom: 12,
+              borderBottom: "1px solid #e2e8f0",
             }}
           >
-            <input
-              placeholder="Customer Name *"
-              value={leadForm.name}
-              onChange={(e) => setLeadForm((f) => ({ ...f, name: e.target.value }))}
-              required
-            />
-            <input
-              placeholder="10-Digit Phone *"
-              value={leadForm.phone}
-              onChange={(e) => setLeadForm((f) => ({ ...f, phone: e.target.value }))}
-              required
-            />
-            <input
-              placeholder="Email"
-              value={leadForm.email}
-              onChange={(e) => setLeadForm((f) => ({ ...f, email: e.target.value }))}
-            />
-            <select
-              value={leadForm.assigned_to}
-              onChange={(e) => setLeadForm((f) => ({ ...f, assigned_to: e.target.value }))}
-            >
-              <option value="">Unassigned Pool</option>
-              {teamUsers.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.full_name || u.email} ({u.user_id || "—"})
-                </option>
-              ))}
-            </select>
-            {(callFields || []).map((cf) => (
-              <input
-                key={cf.id || cf.field_key}
-                placeholder={cf.label}
-                disabled={cf.is_editable === false}
-                value={leadForm.custom_fields[cf.field_key] || ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setLeadForm((f) => ({
-                    ...f,
-                    custom_fields: { ...f.custom_fields, [cf.field_key]: val },
-                  }));
-                }}
-              />
-            ))}
-            <input
-              placeholder="Notes"
-              value={leadForm.notes}
-              onChange={(e) => setLeadForm((f) => ({ ...f, notes: e.target.value }))}
-            />
-            <button
-              type="submit"
+            <div>
+              <h4 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
+                Add New Prospect — {campaign.name}
+              </h4>
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 3 }}>
+                Enter prospect contact details and optional campaign fields below.
+              </div>
+            </div>
+            <span style={{ fontSize: 11, color: "#64748b" }}>
+              <strong style={{ color: "#dc2626" }}>*</strong> Required fields
+            </span>
+          </div>
+
+          <form onSubmit={handleAddSingle} style={{ display: "grid", gap: 16 }}>
+            <div
               style={{
-                padding: "7px 12px",
-                borderRadius: 6,
-                border: "1px solid #15803d",
-                background: "#16a34a",
-                color: "#ffffff",
-                fontWeight: 700,
-                cursor: "pointer",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                gap: 14,
               }}
             >
-              Save Prospect
-            </button>
+              <label style={fieldLabelStyle}>
+                <span>
+                  Name <span style={{ color: "#dc2626" }}>*</span>
+                </span>
+                <input
+                  type="text"
+                  placeholder="Enter customer name"
+                  value={leadForm.name}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, name: e.target.value }))}
+                  required
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>
+                  Phone Number (10 digits) <span style={{ color: "#dc2626" }}>*</span>
+                </span>
+                <input
+                  type="tel"
+                  placeholder="Enter 10-digit number"
+                  value={leadForm.phone}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, phone: e.target.value }))}
+                  required
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>Email</span>
+                <input
+                  type="email"
+                  placeholder="name@example.com"
+                  value={leadForm.email}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, email: e.target.value }))}
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>Assigned To</span>
+                <select
+                  value={leadForm.assigned_to}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, assigned_to: e.target.value }))}
+                  style={fieldInputStyle}
+                >
+                  <option value="">Unassigned Pool</option>
+                  {teamUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.full_name || u.email} ({u.user_id || "—"})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {(callFields || []).map((cf) => (
+                <label key={cf.id || cf.field_key} style={fieldLabelStyle}>
+                  <span>{cf.label}</span>
+                  <input
+                    type="text"
+                    placeholder={`Enter ${cf.label.toLowerCase()}`}
+                    disabled={cf.is_editable === false}
+                    value={leadForm.custom_fields[cf.field_key] || ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLeadForm((f) => ({
+                        ...f,
+                        custom_fields: { ...f.custom_fields, [cf.field_key]: val },
+                      }));
+                    }}
+                    style={{
+                      ...fieldInputStyle,
+                      ...(cf.is_editable === false
+                        ? { background: "#f1f5f9", color: "#94a3b8", cursor: "not-allowed" }
+                        : {}),
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <label style={fieldLabelStyle}>
+              <span>Notes</span>
+              <textarea
+                rows={3}
+                placeholder="Add context, call notes, or remarks..."
+                value={leadForm.notes}
+                onChange={(e) => setLeadForm((f) => ({ ...f, notes: e.target.value }))}
+                style={{ ...fieldInputStyle, resize: "vertical" }}
+              />
+            </label>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 10,
+                paddingTop: 6,
+                borderTop: "1px solid #f1f5f9",
+              }}
+            >
+              <button
+                type="submit"
+                style={{
+                  padding: "9px 18px",
+                  borderRadius: 8,
+                  border: "1px solid #15803d",
+                  background: "#16a34a",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                Save Prospect
+              </button>
+            </div>
           </form>
         </div>
       )}
