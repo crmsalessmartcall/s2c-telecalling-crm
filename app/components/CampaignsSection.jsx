@@ -63,6 +63,10 @@ function getMemberCampaignId(member) {
   return member?.project_id || member?.campaign_id || "";
 }
 
+function getItemProjectId(item) {
+  return item?.project_id || item?.campaign_id || item?.projectId || "";
+}
+
 export default function CampaignsSection({
   session,
   profile,
@@ -147,11 +151,9 @@ export default function CampaignsSection({
 
   useEffect(() => {
     if (!initialCallLead?.id) return;
-    if (
-      initialCallLead.project_id &&
-      String(initialCallLead.project_id) !== String(selectedProjectId)
-    ) {
-      onSelectProject?.(initialCallLead.project_id);
+    const leadProjId = initialCallLead.project_id || initialCallLead.campaign_id;
+    if (leadProjId && String(leadProjId) !== String(selectedProjectId)) {
+      onSelectProject?.(leadProjId);
     }
     setProspectsSubView("browse");
     setActiveCampaignTab("prospects");
@@ -161,6 +163,35 @@ export default function CampaignsSection({
   useEffect(() => {
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
+
+  // Reconcile local campaign patches with reloaded server projects so hide_phone_numbers never reverts
+  useEffect(() => {
+    const serverById = new Map();
+    for (const p of allProjects || []) {
+      if (p?.id) serverById.set(String(p.id), p);
+    }
+    for (const p of activeProjects || []) {
+      if (p?.id) serverById.set(String(p.id), { ...(serverById.get(String(p.id)) || {}), ...p });
+    }
+
+    setLocalCampaignPatches((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [pid, patch] of Object.entries(next)) {
+        const srv = serverById.get(String(pid));
+        if (!srv) continue;
+        if (
+          patch.hide_phone_numbers !== undefined &&
+          Boolean(srv.hide_phone_numbers) === Boolean(patch.hide_phone_numbers)
+        ) {
+          const { hide_phone_numbers: _drop, ...rest } = next[pid];
+          next[pid] = rest;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [allProjects, activeProjects]);
 
   const effectiveAllLeads = useMemo(() => {
     const deletedSet = new Set(localDeletedLeadIds);
@@ -172,20 +203,19 @@ export default function CampaignsSection({
       }));
   }, [leads, localLeadPatches, localDeletedLeadIds]);
 
-  // Single O(N) pass over loaded leads to compute pending call counts per campaign (no extra API calls)
   const pendingCountByProjectId = useMemo(() => {
     const counts = {};
     for (const lead of effectiveAllLeads) {
-      if (!lead?.project_id) continue;
+      const pidRaw = lead?.project_id || lead?.campaign_id;
+      if (!pidRaw) continue;
       if (!isPendingCallQueueItem(lead) || hasFutureFollowUp(lead, nowTick)) continue;
       if (isAgent && profile?.id && lead.assigned_to !== profile.id) continue;
-      const pid = String(lead.project_id);
+      const pid = String(pidRaw);
       counts[pid] = (counts[pid] || 0) + 1;
     }
     return counts;
   }, [effectiveAllLeads, nowTick, isAgent, profile?.id]);
 
-  // Campaigns visible to the logged-in agent (strictly Member campaigns or campaigns with allocated leads)
   const agentAllowedCampaignIds = useMemo(() => {
     if (!isAgent || !profile?.id) return null;
     const ids = new Set();
@@ -200,8 +230,9 @@ export default function CampaignsSection({
       if (overrides?.[profile.id] === false) ids.delete(cid);
     }
     for (const l of effectiveAllLeads) {
-      if (l.assigned_to === profile.id && l.project_id) {
-        ids.add(l.project_id);
+      const pid = l.project_id || l.campaign_id;
+      if (l.assigned_to === profile.id && pid) {
+        ids.add(pid);
       }
     }
     return ids;
@@ -232,7 +263,17 @@ export default function CampaignsSection({
           : patch.status !== undefined
           ? patch.status
           : p.status || "active";
-      return { ...p, ...patch, status };
+      const hidePhone =
+        patch.hide_phone_numbers !== undefined
+          ? Boolean(patch.hide_phone_numbers)
+          : Boolean(p.hide_phone_numbers);
+
+      return {
+        ...p,
+        ...patch,
+        status,
+        hide_phone_numbers: hidePhone,
+      };
     });
 
     if (isAgent && agentAllowedCampaignIds) {
@@ -303,17 +344,21 @@ export default function CampaignsSection({
     const baseFields =
       stored?.fields !== undefined
         ? stored.fields
-        : (callFields || []).filter((f) => !f.project_id || f.project_id === selectedProjectId);
+        : (callFields || []).filter(
+            (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(selectedProjectId)
+          );
     const baseDisps =
       stored?.dispositions !== undefined
         ? stored.dispositions
         : (dispositions || []).filter(
-            (d) => !d.project_id || d.project_id === selectedProjectId
+            (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(selectedProjectId)
           );
     const baseForms =
       stored?.forms !== undefined
         ? stored.forms
-        : (forms || []).filter((fm) => !fm.project_id || fm.project_id === selectedProjectId);
+        : (forms || []).filter(
+            (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(selectedProjectId)
+          );
 
     return {
       fields: baseFields,
@@ -324,7 +369,9 @@ export default function CampaignsSection({
 
   const campaignLeads = useMemo(() => {
     if (!selectedProjectId) return [];
-    return effectiveAllLeads.filter((l) => l.project_id === selectedProjectId);
+    return effectiveAllLeads.filter(
+      (l) => String(l.project_id || l.campaign_id || "") === String(selectedProjectId)
+    );
   }, [effectiveAllLeads, selectedProjectId]);
 
   const agentAllocatedLeads = useMemo(() => {
@@ -332,7 +379,6 @@ export default function CampaignsSection({
     return campaignLeads.filter((l) => l.assigned_to === profile.id);
   }, [campaignLeads, isAgent, profile?.id]);
 
-  // Only fresh and due/overdue follow-up leads that are not closed/completed
   const pendingCallLeads = useMemo(() => {
     const openCandidates = campaignLeads.filter(
       (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
@@ -348,7 +394,7 @@ export default function CampaignsSection({
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
       (campaignMembers || [])
-        .filter((m) => getMemberCampaignId(m) === selectedProjectId)
+        .filter((m) => String(getMemberCampaignId(m)) === String(selectedProjectId))
         .map((m) => m.user_id)
     );
     const overrides = localMemberMap[selectedProjectId] || {};
@@ -589,14 +635,21 @@ export default function CampaignsSection({
       const sourceFields =
         sourceConfig.fields !== undefined
           ? sourceConfig.fields
-          : (callFields || []).filter((f) => !f.project_id || f.project_id === sourceProject.id);
+          : (callFields || []).filter(
+              (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(sourceProject.id)
+            );
       const sourceDisps =
         sourceConfig.dispositions !== undefined
           ? sourceConfig.dispositions
           : (dispositions || []).filter(
-              (d) => !d.project_id || d.project_id === sourceProject.id
+              (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(sourceProject.id)
             );
-      const sourceForms = Array.isArray(sourceConfig.forms) ? sourceConfig.forms : [];
+      const sourceForms =
+        sourceConfig.forms !== undefined
+          ? sourceConfig.forms
+          : (forms || []).filter(
+              (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(sourceProject.id)
+            );
 
       let newCampaignId = `copy-${Date.now()}`;
       let createdCampaignRecord = {
@@ -649,6 +702,7 @@ export default function CampaignsSection({
       const clonedForms = sourceForms.map((fm, i) => ({
         ...fm,
         id: `form-copy-${Date.now()}-${i}`,
+        project_id: newCampaignId,
         linked_dispositions: Array.isArray(fm.linked_dispositions)
           ? [...fm.linked_dispositions]
           : [],
@@ -685,15 +739,121 @@ export default function CampaignsSection({
     if (!projectId) return;
     setCampaignConfigsById((prev) => {
       const current = prev[projectId] || {
-        fields: (callFields || []).filter((f) => !f.project_id || f.project_id === projectId),
-        dispositions: (dispositions || []).filter(
-          (d) => !d.project_id || d.project_id === projectId
+        fields: (callFields || []).filter(
+          (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(projectId)
         ),
-        forms: (forms || []).filter((fm) => !fm.project_id || fm.project_id === projectId),
+        dispositions: (dispositions || []).filter(
+          (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(projectId)
+        ),
+        forms: (forms || []).filter(
+          (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(projectId)
+        ),
       };
       const next = typeof updater === "function" ? updater(current) : { ...current, ...updater };
       return { ...prev, [projectId]: next };
     });
+  }
+
+  async function handleDeleteDispositionConfig(projectId, dispIdOrName) {
+    if (!projectId || !dispIdOrName) return;
+    updateCampaignConfigState(projectId, (curr) => ({
+      ...curr,
+      dispositions: (curr.dispositions || []).filter(
+        (d) => String(d?.id) !== String(dispIdOrName) && String(d?.name) !== String(dispIdOrName)
+      ),
+    }));
+    if (session?.access_token) {
+      const params = new URLSearchParams({
+        project_id: String(projectId),
+        type: "disposition",
+        id: String(dispIdOrName),
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete disposition on server.");
+        return;
+      }
+    }
+    onNotify?.("Disposition deleted.");
+    await onReloadAll?.();
+  }
+
+  async function handleSaveFormConfig(projectId, formPayload, isEdit = false) {
+    if (!projectId || !formPayload) return;
+    const normalizedForm = {
+      ...formPayload,
+      id: formPayload.id || `form-${Date.now()}`,
+      project_id: projectId,
+      linked_dispositions: Array.isArray(formPayload.linked_dispositions)
+        ? formPayload.linked_dispositions
+        : [],
+      fields: Array.isArray(formPayload.fields) ? formPayload.fields : [],
+    };
+
+    updateCampaignConfigState(projectId, (curr) => {
+      const list = curr.forms || [];
+      const exists = list.some((fm) => String(fm?.id) === String(normalizedForm.id));
+      const nextForms = exists
+        ? list.map((fm) => (String(fm?.id) === String(normalizedForm.id) ? normalizedForm : fm))
+        : [...list, normalizedForm];
+      return { ...curr, forms: nextForms };
+    });
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch("/api/call-config", {
+        method: isEdit ? "PATCH" : "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          type: "form",
+          project_id: projectId,
+          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          form: normalizedForm,
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save form on server.");
+        return;
+      }
+    }
+    onNotify?.(isEdit ? "Form updated." : "Form saved.");
+    await onReloadAll?.();
+  }
+
+  async function handleDeleteFormConfig(projectId, formId) {
+    if (!projectId || !formId) return;
+    updateCampaignConfigState(projectId, (curr) => ({
+      ...curr,
+      forms: (curr.forms || []).filter((fm) => String(fm?.id) !== String(formId)),
+    }));
+    if (session?.access_token) {
+      const params = new URLSearchParams({
+        project_id: String(projectId),
+        type: "form",
+        id: String(formId),
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete form on server.");
+        return;
+      }
+    }
+    onNotify?.("Form deleted.");
+    await onReloadAll?.();
   }
 
   function updateLocalMemberState(projectId, userId, isMember) {
@@ -1236,6 +1396,13 @@ export default function CampaignsSection({
           onUpdateCampaignConfig={(updater) =>
             updateCampaignConfigState(activeCampaign.id, updater)
           }
+          onDeleteDisposition={(dispIdOrName) =>
+            handleDeleteDispositionConfig(activeCampaign.id, dispIdOrName)
+          }
+          onSaveForm={(formPayload, isEdit) =>
+            handleSaveFormConfig(activeCampaign.id, formPayload, isEdit)
+          }
+          onDeleteForm={(formId) => handleDeleteFormConfig(activeCampaign.id, formId)}
         />
       )}
 
