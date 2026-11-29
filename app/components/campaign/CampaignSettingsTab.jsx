@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { exportLeadsWithFormDataToCsv } from "@/lib/leadSampleHelpers";
 
 function toKey(raw) {
   return String(raw || "")
@@ -9,6 +10,15 @@ function toKey(raw) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
+}
+
+function normalizeSecondaryList(disp) {
+  const raw = Array.isArray(disp?.secondary_options)
+    ? disp.secondary_options
+    : Array.isArray(disp?.sub_dispositions)
+    ? disp.sub_dispositions
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
 }
 
 const SETTINGS_SECTIONS = [
@@ -26,16 +36,15 @@ export default function CampaignSettingsTab({
   callFields = [],
   dispositions = [],
   forms = [],
+  leads = [],
   canManageCampaign,
   onReloadAll,
   onNotify,
   onPatchCampaign,
   onUpdateCampaignConfig,
 }) {
-  // Active settings section selector: "details" | "disposition" | "fields" | "forms"
   const [activeSection, setActiveSection] = useState("details");
 
-  // Details & Edit mode state
   const [editingDetails, setEditingDetails] = useState(false);
   const [detailsForm, setDetailsForm] = useState({
     name: campaign?.name || "",
@@ -45,7 +54,6 @@ export default function CampaignSettingsTab({
   });
   const [savingDetails, setSavingDetails] = useState(false);
 
-  // Two-layer disposition state: Primary + Secondary sub-dispositions
   const [primaryDispName, setPrimaryDispName] = useState("");
   const [secondaryDispInput, setSecondaryDispInput] = useState("");
   const [requiresFollowup, setRequiresFollowup] = useState(false);
@@ -56,7 +64,6 @@ export default function CampaignSettingsTab({
     requires_followup: false,
   });
 
-  // Campaign Field state (Text, Number, Dropdown, Radio, Date + Editable & Display toggles + Apply)
   const [fieldForm, setFieldForm] = useState({
     label: "",
     field_type: "text",
@@ -66,7 +73,6 @@ export default function CampaignSettingsTab({
   });
   const [fieldDraftFlags, setFieldDraftFlags] = useState({});
 
-  // Create Form state (Form Name + Dynamic Fields + Link to 1 or multiple dispositions)
   const [formName, setFormName] = useState("");
   const [linkedDispositions, setLinkedDispositions] = useState([]);
   const [newFormField, setNewFormField] = useState({
@@ -76,7 +82,6 @@ export default function CampaignSettingsTab({
   });
   const [draftFormFields, setDraftFormFields] = useState([]);
 
-  // Active form submission preview when a mapped disposition is selected
   const [selectedTestDisposition, setSelectedTestDisposition] = useState("");
   const [formValues, setFormValues] = useState({
     customer_name: "",
@@ -92,8 +97,7 @@ export default function CampaignSettingsTab({
       auto_dial: Boolean(campaign?.auto_dial),
     });
     setEditingDetails(false);
-    setActiveSection("details");
-  }, [campaign]);
+  }, [campaign?.id, campaign?.name, campaign?.description, campaign?.hide_phone_numbers, campaign?.auto_dial]);
 
   useEffect(() => {
     const nextFlags = {};
@@ -121,6 +125,12 @@ export default function CampaignSettingsTab({
     return linked.includes(selectedTestDisposition);
   });
 
+  const campaignLeads = (leads || []).filter(
+    (l) =>
+      !campaign?.id ||
+      String(l.campaign_id || l.project_id || "") === String(campaign.id)
+  );
+
   async function handleSaveDetails(e) {
     e.preventDefault();
     if (!campaign?.id) return;
@@ -144,6 +154,7 @@ export default function CampaignSettingsTab({
           },
           body: JSON.stringify({
             id: campaign.id,
+            campaign_id: campaign.id,
             project_id: campaign.id,
             ...nextPatch,
             tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
@@ -172,16 +183,18 @@ export default function CampaignSettingsTab({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const createdDisp = {
+    let savedDisp = {
       id: `disp-${Date.now()}`,
       name: cleanPrimary,
       secondary_options: secondaryList,
+      sub_dispositions: secondaryList,
       requires_followup: requiresFollowup,
+      campaign_id: campaign.id,
       project_id: campaign.id,
     };
 
     if (session?.access_token) {
-      await safeJsonFetch("/api/call-config", {
+      const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -191,20 +204,33 @@ export default function CampaignSettingsTab({
           kind: "disposition",
           name: cleanPrimary,
           secondary_options: secondaryList,
+          sub_dispositions: secondaryList,
           requires_followup: requiresFollowup,
+          campaign_id: campaign.id,
           project_id: campaign.id,
           tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save disposition.");
+        return;
+      }
+      if (res.data?.disposition) {
+        savedDisp = {
+          ...res.data.disposition,
+          secondary_options: normalizeSecondaryList(res.data.disposition),
+        };
+      }
     }
 
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
-      dispositions: [...(cur.dispositions || dispositions || []), createdDisp],
+      dispositions: [...(cur.dispositions || dispositions || []), savedDisp],
     }));
     setPrimaryDispName("");
     setSecondaryDispInput("");
     setRequiresFollowup(false);
+    setActiveSection("disposition");
     onNotify?.(`Added primary disposition "${cleanPrimary}".`);
     await onReloadAll?.();
   }
@@ -219,7 +245,7 @@ export default function CampaignSettingsTab({
       .filter(Boolean);
 
     if (session?.access_token) {
-      await safeJsonFetch("/api/call-config", {
+      const res = await safeJsonFetch("/api/call-config", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
@@ -230,10 +256,16 @@ export default function CampaignSettingsTab({
           id: disp.id,
           name: updatedName,
           secondary_options: updatedSecondary,
+          sub_dispositions: updatedSecondary,
           requires_followup: editingDispForm.requires_followup,
+          campaign_id: campaign.id,
           project_id: campaign.id,
         }),
       });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to update disposition.");
+        return;
+      }
     }
 
     onUpdateCampaignConfig?.((cur) => ({
@@ -244,12 +276,14 @@ export default function CampaignSettingsTab({
               ...item,
               name: updatedName,
               secondary_options: updatedSecondary,
+              sub_dispositions: updatedSecondary,
               requires_followup: editingDispForm.requires_followup,
             }
           : item
       ),
     }));
     setEditingDispId(null);
+    setActiveSection("disposition");
     onNotify?.("Disposition updated.");
     await onReloadAll?.();
   }
@@ -264,7 +298,7 @@ export default function CampaignSettingsTab({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const createdField = {
+    let createdField = {
       id: `fld-${Date.now()}`,
       label,
       field_key: fieldKey,
@@ -272,11 +306,12 @@ export default function CampaignSettingsTab({
       options: parsedOptions,
       is_editable: Boolean(fieldForm.is_editable),
       is_displayed: Boolean(fieldForm.is_displayed),
+      campaign_id: campaign.id,
       project_id: campaign.id,
     };
 
     if (session?.access_token) {
-      await safeJsonFetch("/api/call-config", {
+      const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -290,10 +325,18 @@ export default function CampaignSettingsTab({
           options: parsedOptions,
           is_editable: createdField.is_editable,
           is_displayed: createdField.is_displayed,
+          campaign_id: campaign.id,
           project_id: campaign.id,
           tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
       });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to add campaign field.");
+        return;
+      }
+      if (res.data?.call_field || res.data?.field) {
+        createdField = res.data.call_field || res.data.field;
+      }
     }
 
     onUpdateCampaignConfig?.((cur) => ({
@@ -307,6 +350,7 @@ export default function CampaignSettingsTab({
       is_editable: true,
       is_displayed: true,
     });
+    setActiveSection("fields");
     onNotify?.(`Added campaign field "${label}".`);
     await onReloadAll?.();
   }
@@ -342,12 +386,14 @@ export default function CampaignSettingsTab({
             id: uf.id,
             is_editable: uf.is_editable,
             is_displayed: uf.is_displayed,
+            campaign_id: campaign.id,
             project_id: campaign.id,
           }),
         });
       }
     }
 
+    setActiveSection("fields");
     onNotify?.("Applied Editable & Display field settings.");
   }
 
@@ -355,7 +401,9 @@ export default function CampaignSettingsTab({
     if (!field?.id) return;
     if (session?.access_token) {
       await safeJsonFetch(
-        `/api/call-config?kind=field&id=${encodeURIComponent(field.id)}&project_id=${encodeURIComponent(campaign.id)}`,
+        `/api/call-config?kind=field&id=${encodeURIComponent(
+          field.id
+        )}&campaign_id=${encodeURIComponent(campaign.id)}`,
         {
           method: "DELETE",
           headers: { Authorization: `Bearer ${session.access_token}` },
@@ -366,6 +414,7 @@ export default function CampaignSettingsTab({
       ...cur,
       fields: (cur.fields || callFields || []).filter((f) => f.id !== field.id),
     }));
+    setActiveSection("fields");
     onNotify?.(`Deleted field "${field.label}".`);
   }
 
@@ -401,15 +450,44 @@ export default function CampaignSettingsTab({
     );
   }
 
-  function handleSaveCreatedForm(e) {
+  async function handleSaveCreatedForm(e) {
     e.preventDefault();
     if (!formName.trim()) return;
-    const createdForm = {
+
+    let createdForm = {
       id: `form-${Date.now()}`,
       name: formName.trim(),
       linked_dispositions: [...linkedDispositions],
       fields: [...draftFormFields],
+      campaign_id: campaign.id,
+      project_id: campaign.id,
     };
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch("/api/call-config", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          kind: "form",
+          name: createdForm.name,
+          linked_dispositions: createdForm.linked_dispositions,
+          fields: createdForm.fields,
+          campaign_id: campaign.id,
+          project_id: campaign.id,
+          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save form.");
+        return;
+      }
+      if (res.data?.form) {
+        createdForm = res.data.form;
+      }
+    }
 
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
@@ -419,12 +497,20 @@ export default function CampaignSettingsTab({
     setFormName("");
     setLinkedDispositions([]);
     setDraftFormFields([]);
+    setActiveSection("forms");
     onNotify?.(`Saved form "${createdForm.name}" with ${createdForm.fields.length} field(s).`);
+    await onReloadAll?.();
   }
 
   async function handleSubmitLinkedForm(e, activeForm) {
     e.preventDefault();
     if (!campaign?.id) return;
+
+    const cleanedDynamic = Object.fromEntries(
+      Object.entries(formValues.dynamic || {}).filter(
+        ([k, v]) => Boolean(k) && v !== undefined && v !== null && String(v).trim() !== ""
+      )
+    );
 
     if (session?.access_token) {
       await safeJsonFetch("/api/leads", {
@@ -439,9 +525,12 @@ export default function CampaignSettingsTab({
           disposition: selectedTestDisposition || null,
           custom_fields: {
             form_name: activeForm.name,
-            ...(formValues.dynamic || {}),
+            call_form_data: cleanedDynamic,
+            form_responses: cleanedDynamic,
+            ...cleanedDynamic,
           },
           source: "linked_campaign_form",
+          campaign_id: campaign.id,
           project_id: campaign.id,
           tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
         }),
@@ -449,18 +538,20 @@ export default function CampaignSettingsTab({
     }
 
     setFormValues({ customer_name: "", phone: "", dynamic: {} });
+    setActiveSection("forms");
     onNotify?.(`Saved "${activeForm.name}" submission under disposition "${selectedTestDisposition}".`);
     await onReloadAll?.();
   }
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      {/* Top Section Selector Buttons */}
       <div
         role="tablist"
         aria-label="Campaign Settings Sections"
         style={{
           display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
           gap: 8,
           flexWrap: "wrap",
           padding: 10,
@@ -469,51 +560,74 @@ export default function CampaignSettingsTab({
           background: "#f8fafc",
         }}
       >
-        {SETTINGS_SECTIONS.map((sec) => {
-          const isActive = activeSection === sec.id;
-          const count = sectionCounts[sec.id];
-          return (
-            <button
-              key={sec.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => setActiveSection(sec.id)}
-              style={{
-                padding: "8px 14px",
-                borderRadius: 8,
-                border: isActive ? "1px solid #047857" : "1px solid #cbd5e1",
-                background: isActive ? "#ecfdf5" : "#ffffff",
-                color: isActive ? "#047857" : "#334155",
-                fontWeight: isActive ? 700 : 600,
-                fontSize: 13,
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-              }}
-            >
-              <span>{sec.label}</span>
-              {typeof count === "number" && (
-                <span
-                  style={{
-                    padding: "1px 7px",
-                    borderRadius: 999,
-                    fontSize: 11,
-                    fontWeight: 700,
-                    background: isActive ? "#d1fae5" : "#e2e8f0",
-                    color: isActive ? "#065f46" : "#334155",
-                  }}
-                >
-                  {count}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {SETTINGS_SECTIONS.map((sec) => {
+            const isActive = activeSection === sec.id;
+            const count = sectionCounts[sec.id];
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setActiveSection(sec.id)}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: 8,
+                  border: isActive ? "1px solid #047857" : "1px solid #cbd5e1",
+                  background: isActive ? "#ecfdf5" : "#ffffff",
+                  color: isActive ? "#047857" : "#334155",
+                  fontWeight: isActive ? 700 : 600,
+                  fontSize: 13,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <span>{sec.label}</span>
+                {typeof count === "number" && (
+                  <span
+                    style={{
+                      padding: "1px 7px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      background: isActive ? "#d1fae5" : "#e2e8f0",
+                      color: isActive ? "#065f46" : "#334155",
+                    }}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={() =>
+            exportLeadsWithFormDataToCsv(
+              campaignLeads,
+              `${(campaign?.name || "campaign").replace(/\s+/g, "-").toLowerCase()}-forms.csv`
+            )
+          }
+          style={{
+            padding: "6px 12px",
+            borderRadius: 7,
+            border: "1px solid #0284c7",
+            background: "#f0f9ff",
+            color: "#0369a1",
+            fontWeight: 700,
+            fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          Export CSV (With Form Data)
+        </button>
       </div>
 
-      {/* 1. Campaign Details */}
       {activeSection === "details" && (
         <div
           style={{
@@ -690,7 +804,6 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
-      {/* 2. Two-Layer Dispositions (Primary + Secondary) */}
       {activeSection === "disposition" && (
         <div
           style={{
@@ -782,7 +895,7 @@ export default function CampaignSettingsTab({
             <tbody>
               {(dispositions || []).map((d) => {
                 const isEditing = editingDispId === d.id;
-                const secList = Array.isArray(d.secondary_options) ? d.secondary_options : [];
+                const secList = normalizeSecondaryList(d);
                 return (
                   <tr key={d.id}>
                     <td>
@@ -893,7 +1006,6 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
-      {/* 3. Campaign Fields (Text, Number, Dropdown, Radio, Date + Editable & Display + Apply) */}
       {activeSection === "fields" && (
         <div
           style={{
@@ -1112,7 +1224,6 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
-      {/* 4. Create Form (Form Name + Multiple Fields + Link to Specific or Multiple Dispositions) */}
       {activeSection === "forms" && (
         <div
           style={{
@@ -1148,7 +1259,6 @@ export default function CampaignSettingsTab({
                 />
               </label>
 
-              {/* Link Form to One or Multiple Dispositions */}
               <div style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
                   Link Form to Disposition(s) (form shows only when a linked disposition is selected):
@@ -1175,7 +1285,6 @@ export default function CampaignSettingsTab({
                 </div>
               </div>
 
-              {/* Add Fields Inside This Form */}
               <div
                 style={{
                   padding: 12,
@@ -1292,7 +1401,6 @@ export default function CampaignSettingsTab({
             </form>
           )}
 
-          {/* Disposition Triggered Form Render (Hidden unless a linked disposition is selected) */}
           <div
             style={{
               paddingTop: 12,
