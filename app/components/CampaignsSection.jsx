@@ -11,6 +11,25 @@ const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disab
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const PAGE_SIZE = 5;
 
+function getAuthToken(session) {
+  if (session?.access_token) return session.access_token;
+  if (typeof window === "undefined") return "";
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.includes("auth-token")) continue;
+      const raw = window.localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (parsed?.access_token) return parsed.access_token;
+      if (parsed?.currentSession?.access_token) return parsed.currentSession.access_token;
+    }
+  } catch {
+    // ignore storage parse errors
+  }
+  return "";
+}
+
 function isArchivedStatus(status) {
   return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
 }
@@ -107,25 +126,28 @@ function CampaignSettingsPanel({
     onPatchCampaign?.({ hide_phone_numbers: targetVal });
     setSavingHidePhone(true);
     try {
-      if (session?.access_token) {
-        const res = await safeJsonFetch("/api/projects", {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            id: campaign.id,
-            project_id: campaign.id,
-            hide_phone_numbers: targetVal,
-            tenant_id:
-              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
-          }),
-        });
-        if (!res.ok) {
-          onNotify?.(res.data?.error || "Failed to save hide phone number setting.");
-          return;
-        }
+      const token = getAuthToken(session);
+      if (!token) {
+        onNotify?.("Missing session token: please sign in again to save campaign settings.");
+        return;
+      }
+      const res = await safeJsonFetch("/api/projects", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: campaign.id,
+          project_id: campaign.id,
+          hide_phone_numbers: targetVal,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save hide phone number setting.");
+        return;
       }
       onNotify?.(
         `Hide phone number ${targetVal ? "enabled" : "disabled"} for "${campaign.name}".`
@@ -1128,12 +1150,13 @@ export default function CampaignsSection({
     const assignedLead = { ...nextUnassigned, assigned_to: profile.id };
     patchLeadsLocal([nextUnassigned.id], { assigned_to: profile.id });
 
-    if (session?.access_token) {
+    const token = getAuthToken(session);
+    if (token) {
       await safeJsonFetch("/api/leads", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           lead_ids: [nextUnassigned.id],
@@ -1157,12 +1180,13 @@ export default function CampaignsSection({
       targetLead = { ...lead, assigned_to: profile.id };
       patchLeadsLocal([lead.id], { assigned_to: profile.id });
 
-      if (session?.access_token) {
+      const token = getAuthToken(session);
+      if (token) {
         await safeJsonFetch("/api/leads", {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
             lead_ids: [lead.id],
@@ -1181,7 +1205,8 @@ export default function CampaignsSection({
 
   async function handleCreateCampaign(e) {
     e.preventDefault();
-    if (!session?.access_token || !projectForm.name.trim()) return;
+    const token = getAuthToken(session);
+    if (!token || !projectForm.name.trim()) return;
     setCreatingCampaign(true);
     try {
       const payload = {
@@ -1194,7 +1219,7 @@ export default function CampaignsSection({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(payload),
       });
@@ -1227,12 +1252,13 @@ export default function CampaignsSection({
     if (!project?.id) return false;
     setBusyProjectId(project.id);
     try {
-      if (session?.access_token) {
+      const token = getAuthToken(session);
+      if (token) {
         const res = await safeJsonFetch("/api/projects", {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
             id: project.id,
@@ -1270,14 +1296,15 @@ export default function CampaignsSection({
     if (!project?.id || !canDeleteProject) return;
     setBusyProjectId(project.id);
     try {
-      if (session?.access_token) {
+      const token = getAuthToken(session);
+      if (token) {
         const params = new URLSearchParams({ id: project.id, project_id: project.id });
         if (profile?.role === "super_admin" && selectedTenantScope) {
           params.set("tenant_id", selectedTenantScope);
         }
         const res = await safeJsonFetch(`/api/projects?${params.toString()}`, {
           method: "DELETE",
-          headers: { Authorization: `Bearer ${session.access_token}` },
+          headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) {
           onNotify?.(res.data?.error || "Only Tenant Admin can delete campaigns.");
@@ -1331,12 +1358,13 @@ export default function CampaignsSection({
         updated_at: new Date().toISOString(),
       };
 
-      if (session?.access_token) {
+      const token = getAuthToken(session);
+      if (token) {
         const res = await safeJsonFetch("/api/projects", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
             name: `${sourceProject.name} (Copy)`,
@@ -1437,16 +1465,18 @@ export default function CampaignsSection({
       dispositions: [...(curr.dispositions || []), normalizedDisp],
     }));
 
-    if (session?.access_token) {
+    const token = getAuthToken(session);
+    if (token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           type: "disposition",
           project_id: projectId,
+          campaign_id: projectId,
           tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
           disposition: normalizedDisp,
         }),
@@ -1468,9 +1498,11 @@ export default function CampaignsSection({
         (d) => String(d?.id) !== String(dispIdOrName) && String(d?.name) !== String(dispIdOrName)
       ),
     }));
-    if (session?.access_token) {
+    const token = getAuthToken(session);
+    if (token) {
       const params = new URLSearchParams({
         project_id: String(projectId),
+        campaign_id: String(projectId),
         type: "disposition",
         id: String(dispIdOrName),
       });
@@ -1479,7 +1511,7 @@ export default function CampaignsSection({
       }
       const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${session.access_token}` },
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
         onNotify?.(res.data?.error || "Failed to delete disposition on server.");
@@ -1496,6 +1528,7 @@ export default function CampaignsSection({
       ...formPayload,
       id: formPayload.id || `form-${Date.now()}`,
       project_id: projectId,
+      campaign_id: projectId,
       linked_dispositions: Array.isArray(formPayload.linked_dispositions)
         ? formPayload.linked_dispositions
         : [],
@@ -1518,16 +1551,23 @@ export default function CampaignsSection({
       return { ...prev, [pidKey]: nextList };
     });
 
-    if (session?.access_token) {
+    const token = getAuthToken(session);
+    if (token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: isEdit ? "PATCH" : "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           type: "form",
+          id: normalizedForm.id,
+          form_id: normalizedForm.id,
+          name: normalizedForm.name,
+          linked_dispositions: normalizedForm.linked_dispositions,
+          fields: normalizedForm.fields,
           project_id: projectId,
+          campaign_id: projectId,
           tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
           form: normalizedForm,
         }),
@@ -1559,18 +1599,33 @@ export default function CampaignsSection({
       forms: (curr.forms || []).filter((fm) => String(fm?.id) !== idStr),
     }));
 
-    if (session?.access_token) {
+    const token = getAuthToken(session);
+    if (token) {
       const params = new URLSearchParams({
         project_id: pidKey,
+        campaign_id: pidKey,
         type: "form",
         id: idStr,
+        form_id: idStr,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
       }
       const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${session.access_token}` },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          type: "form",
+          id: idStr,
+          form_id: idStr,
+          project_id: projectId,
+          campaign_id: projectId,
+          is_active: false,
+          deleted: true,
+        }),
       });
       if (!res.ok) {
         onNotify?.(res.data?.error || "Failed to delete form on server.");
