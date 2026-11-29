@@ -182,7 +182,10 @@ export default function HomePage() {
 
   // Top-level admins see all projects in scope; managers, supervisors, team leaders, and agents see only mapped projects
   const visibleAllProjects = useMemo(() => {
-    const base = dedupeById(allProjects || []);
+    const base = dedupeById(allProjects || []).map((p) => ({
+      ...p,
+      hide_phone_numbers: Boolean(p?.hide_phone_numbers),
+    }));
     if (!profile?.id) return [];
     if (ADMIN_ROLES.has(profile.role)) {
       return base;
@@ -407,7 +410,10 @@ export default function HomePage() {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (pRes.ok) {
-          const allProj = dedupeById(pRes.data?.projects || []);
+          const allProj = dedupeById(pRes.data?.projects || []).map((p) => ({
+            ...p,
+            hide_phone_numbers: Boolean(p?.hide_phone_numbers),
+          }));
           setProjectsCountAll(allProj.length);
           setAllProjects(allProj);
 
@@ -745,7 +751,7 @@ export default function HomePage() {
           if (
             session?.access_token &&
             profile?.id &&
-            ["Campaigns", "Dialer"].includes(tab)
+            ["Campaigns", "Dialer", "Follow-Ups"].includes(tab)
           ) {
             await loadCampaignAndLeadsData(
               session.access_token,
@@ -788,9 +794,10 @@ export default function HomePage() {
             profile={profile}
             leads={scopedLeads}
             teamUsers={teamUsers}
-            activeProjects={activeProjects}
-            selectedProjectId={selectedProjectId}
-            managerAutoDismissMs={60000}
+            activeProjects={visibleAllProjects}
+            selectedProjectId={
+              activeTab === "Follow-Ups" ? "" : selectedProjectId
+            }
             onOpenFollowUpLead={handleOpenFollowUpLead}
           />
         </div>
@@ -875,10 +882,12 @@ export default function HomePage() {
           session={session}
           profile={profile}
           selectedTenantScope={selectedTenantScope}
-          activeProjects={activeProjects}
+          activeProjects={visibleAllProjects}
           teamUsers={teamUsers}
           leads={scopedLeads}
           dispositions={dispositions}
+          forms={forms}
+          callFields={callFields}
           onReload={() => loadRoleData(session, profile)}
           onNotify={setStatusMessage}
           onDialLead={handleDialLeadWithAutoAssign}
