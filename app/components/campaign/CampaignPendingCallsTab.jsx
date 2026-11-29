@@ -88,6 +88,8 @@ function getInteractionHistory(lead) {
       id: entry?.id || `hist-${idx}`,
       timestamp: entry?.timestamp || entry?.called_at || entry?.created_at || "",
       disposition: entry?.disposition || "—",
+      secondaryDisposition:
+        entry?.secondary_disposition || entry?.sub_disposition || "",
       comment: entry?.comment || entry?.remark || entry?.notes || "—",
       duration: entry?.duration || entry?.call_duration || "—",
       details: entry?.details || entry?.info || "",
@@ -100,6 +102,12 @@ function getInteractionHistory(lead) {
         id: `hist-latest-${lead?.id || "0"}`,
         timestamp: lead.last_called_at || lead.updated_at || "",
         disposition: lead.disposition || "—",
+        secondaryDisposition:
+          lead.secondary_disposition ||
+          lead.sub_disposition ||
+          cf.secondary_disposition ||
+          cf.sub_disposition ||
+          "",
         comment: lead.notes || getLeadFieldValue(lead, "remark") || "—",
         duration: lead.call_duration || cf.call_duration || "—",
         details: cf.call_details || "",
@@ -197,6 +205,39 @@ function dispositionNeedsFollowUp(dispObj, dispName) {
   return lower.includes("follow") || lower.includes("call back") || lower.includes("callback");
 }
 
+function extractSecondaryOptions(disp) {
+  const raw = Array.isArray(disp?.secondary_options)
+    ? disp.secondary_options
+    : Array.isArray(disp?.sub_dispositions)
+    ? disp.sub_dispositions
+    : typeof disp?.secondary_options === "string"
+    ? disp.secondary_options.split(",")
+    : typeof disp?.sub_dispositions === "string"
+    ? disp.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
+function formatLocalDateTimeInput(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const yyyy = date.getFullYear();
+  const mm = pad(date.getMonth() + 1);
+  const dd = pad(date.getDate());
+  const hh = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
+}
+
+function isPastDateTimeInput(dateTimeLocalStr) {
+  if (!dateTimeLocalStr) return false;
+  const chosen = new Date(dateTimeLocalStr);
+  if (Number.isNaN(chosen.getTime())) return true;
+  const currentMinute = new Date();
+  currentMinute.setSeconds(0, 0);
+  chosen.setSeconds(0, 0);
+  return chosen.getTime() < currentMinute.getTime();
+}
+
 export default function CampaignPendingCallsTab({
   session,
   profile,
@@ -247,6 +288,7 @@ export default function CampaignPendingCallsTab({
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
   const [selectedDisposition, setSelectedDisposition] = useState("");
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
   const [followUpDateTime, setFollowUpDateTime] = useState("");
   const [formValidationError, setFormValidationError] = useState("");
   const [remark, setRemark] = useState("");
@@ -265,7 +307,6 @@ export default function CampaignPendingCallsTab({
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [savingCallResult, setSavingCallResult] = useState(false);
 
-  // Live clock tick every 5 seconds so follow-ups becoming due at exact time appear & notify promptly
   useEffect(() => {
     const timer = setInterval(() => {
       setNowTick(Date.now());
@@ -283,6 +324,7 @@ export default function CampaignPendingCallsTab({
         list.push({
           name,
           requires_followup: Boolean(d?.requires_followup),
+          secondary_options: extractSecondaryOptions(d),
         });
       }
     }
@@ -296,6 +338,10 @@ export default function CampaignPendingCallsTab({
       ) || null
     );
   }, [campaignDispositions, selectedDisposition]);
+
+  const secondaryDispositionOptions = useMemo(() => {
+    return extractSecondaryOptions(selectedDispositionObj);
+  }, [selectedDispositionObj]);
 
   const showFollowUpField = useMemo(() => {
     if (!selectedDisposition) return false;
@@ -348,7 +394,8 @@ export default function CampaignPendingCallsTab({
 
     return Array.from(mergedMap.values()).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
-      if (campaign?.id && lead.project_id && lead.project_id !== campaign.id) {
+      const leadCampaignId = lead.campaign_id || lead.project_id;
+      if (campaign?.id && leadCampaignId && leadCampaignId !== campaign.id) {
         return false;
       }
       if (completedLeadIds.includes(lead.id)) {
@@ -365,7 +412,6 @@ export default function CampaignPendingCallsTab({
     });
   }, [pendingCallLeads, claimedFromUnassigned, campaign?.id, completedLeadIds, profile?.id, isAgent]);
 
-  // Notify agent when a scheduled follow-up becomes due at its exact time for this campaign
   useEffect(() => {
     if (!profile?.id) return;
     const dueNow = userAllocatedLeads.filter((lead) => {
@@ -391,10 +437,6 @@ export default function CampaignPendingCallsTab({
     }
   }, [nowTick, userAllocatedLeads, notifiedFollowUpIds, campaign?.name, profile?.id, onNotify]);
 
-  // Callable leads sorted by priority:
-  // 1) Due / overdue follow-ups (earliest scheduled follow-up first)
-  // 2) Fresh uncalled leads
-  // 3) Other currently callable leads (future follow-ups are excluded until their time arrives)
   const callableQueue = useMemo(() => {
     const dueByMs = toEndOfDayMs(appliedFilters.dueByDate);
     const dispSet = new Set(
@@ -492,6 +534,13 @@ export default function CampaignPendingCallsTab({
   useEffect(() => {
     if (!activeLead) return;
     const cf = getCustomFields(activeLead);
+    const savedFormData =
+      cf.call_form_data && typeof cf.call_form_data === "object"
+        ? cf.call_form_data
+        : cf.form_responses && typeof cf.form_responses === "object"
+        ? cf.form_responses
+        : {};
+
     const nextEdits = {};
     for (const item of displayedCustomFields) {
       const key = item.field_key;
@@ -520,18 +569,31 @@ export default function CampaignPendingCallsTab({
     setCallPlacedForLead(false);
     setFormValidationError("");
 
-    const hasValidCampaignDisp = campaignDispositions.some(
+    const matchedDispObj = campaignDispositions.find(
       (d) => d.name.toLowerCase() === String(activeLead.disposition || "").toLowerCase()
     );
-    setSelectedDisposition(hasValidCampaignDisp ? activeLead.disposition : "");
+    const activeDispName = matchedDispObj ? matchedDispObj.name : "";
+    setSelectedDisposition(activeDispName);
+
+    const savedSec = String(
+      activeLead.secondary_disposition ||
+        activeLead.sub_disposition ||
+        cf.secondary_disposition ||
+        cf.sub_disposition ||
+        ""
+    );
+    const availableSec = extractSecondaryOptions(matchedDispObj);
+    setSelectedSecondaryDisposition(
+      availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
+    );
 
     setFollowUpDateTime(
-      activeLead.follow_up_at
-        ? new Date(activeLead.follow_up_at).toISOString().slice(0, 16)
+      activeLead.follow_up_at && !isPastDateTimeInput(formatLocalDateTimeInput(new Date(activeLead.follow_up_at)))
+        ? formatLocalDateTimeInput(new Date(activeLead.follow_up_at))
         : ""
     );
     setRemark(String(getLeadFieldValue(activeLead, "remark") || activeLead.notes || ""));
-    setDynamicFormValues({});
+    setDynamicFormValues(savedFormData);
     setExpandedHistoryIds({});
   }, [activeLead, displayedCustomFields, campaignDispositions]);
 
@@ -553,9 +615,10 @@ export default function CampaignPendingCallsTab({
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
+    const targetLower = String(selectedDisposition).trim().toLowerCase();
     return (forms || []).filter((fm) => {
       const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
-      return linked.includes(selectedDisposition);
+      return linked.some((item) => String(item || "").trim().toLowerCase() === targetLower);
     });
   }, [forms, selectedDisposition]);
 
@@ -685,11 +748,19 @@ export default function CampaignPendingCallsTab({
   async function persistLeadCallOutcome(lead, options = { advanceToNext: false, closeAfter: false }) {
     if (!lead) return;
 
-    if (showFollowUpField && !followUpDateTime) {
-      setFormValidationError(
-        `Disposition "${selectedDisposition}" requires a follow-up date and time.`
-      );
-      return;
+    if (showFollowUpField) {
+      if (!followUpDateTime) {
+        setFormValidationError(
+          `Disposition "${selectedDisposition}" requires a follow-up date and time.`
+        );
+        return;
+      }
+      if (isPastDateTimeInput(followUpDateTime)) {
+        setFormValidationError(
+          "Backdated follow-up date and time cannot be set. Choose a current or future time."
+        );
+        return;
+      }
     }
     setFormValidationError("");
 
@@ -702,22 +773,45 @@ export default function CampaignPendingCallsTab({
 
       const existingCustom = getCustomFields(lead);
       const existingHistory = getInteractionHistory(lead);
+      const cleanedFormData = Object.fromEntries(
+        Object.entries(dynamicFormValues || {}).filter(
+          ([k, v]) => Boolean(k) && v !== undefined && v !== null && String(v).trim() !== ""
+        )
+      );
+      const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
+
       const newInteractionEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
         disposition: selectedDisposition || lead.disposition || "—",
+        secondary_disposition: selectedSecondaryDisposition || "",
+        sub_disposition: selectedSecondaryDisposition || "",
         comment: remark.trim() || "—",
         duration: existingCustom.call_duration || "—",
         phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
+        form_data: Object.keys(cleanedFormData).length > 0 ? cleanedFormData : undefined,
       };
 
       const mergedCustomFields = {
         ...existingCustom,
         ...customFieldEdits,
         secondary_phones: secondaryNumbers,
+        secondary_disposition: selectedSecondaryDisposition || "",
+        sub_disposition: selectedSecondaryDisposition || "",
         ...(remark.trim() ? { remark: remark.trim() } : {}),
-        ...(Object.keys(dynamicFormValues).length > 0
-          ? { call_form_data: dynamicFormValues }
+        ...(Object.keys(cleanedFormData).length > 0
+          ? {
+              call_form_data: {
+                ...(existingCustom.call_form_data || {}),
+                ...cleanedFormData,
+              },
+              form_responses: {
+                ...(existingCustom.form_responses || {}),
+                ...cleanedFormData,
+              },
+              ...(activeFormNames.length > 0 ? { form_name: activeFormNames.join(", ") } : {}),
+              ...cleanedFormData,
+            }
           : {}),
         call_history: [newInteractionEntry, ...existingHistory],
       };
@@ -747,6 +841,8 @@ export default function CampaignPendingCallsTab({
             phone: canEditPrimaryPhone ? primaryPhoneVal.trim() || lead.phone : lead.phone,
             status: nextStatus,
             disposition: selectedDisposition || lead.disposition || null,
+            secondary_disposition: selectedSecondaryDisposition || null,
+            sub_disposition: selectedSecondaryDisposition || null,
             follow_up_at: effectiveFollowUpIso,
             last_called_at: new Date().toISOString(),
             notes: remark.trim() || lead.notes || null,
@@ -820,6 +916,12 @@ export default function CampaignPendingCallsTab({
 
   if ((isSingleProspectMode || callingActive) && activeLead) {
     const existingCustom = getCustomFields(activeLead);
+    const savedFormData =
+      existingCustom.call_form_data && typeof existingCustom.call_form_data === "object"
+        ? existingCustom.call_form_data
+        : existingCustom.form_responses && typeof existingCustom.form_responses === "object"
+        ? existingCustom.form_responses
+        : {};
     const allHistory = getInteractionHistory(activeLead);
     const latestThreeHistory = allHistory.slice(0, 3);
     const uploadTypeText = getUploadTypeLabel(activeLead);
@@ -1124,6 +1226,31 @@ export default function CampaignPendingCallsTab({
                     No custom fields configured for this campaign.
                   </div>
                 )}
+
+                {Object.keys(savedFormData).length > 0 && (
+                  <div
+                    style={{
+                      marginTop: 4,
+                      paddingTop: 8,
+                      borderTop: "1px dashed #cbd5e1",
+                      display: "grid",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
+                      Saved Form Data{existingCustom.form_name ? ` (${existingCustom.form_name})` : ""}
+                    </div>
+                    {Object.entries(savedFormData).map(([fk, fv]) => (
+                      <div
+                        key={fk}
+                        style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
+                      >
+                        <strong style={{ color: "#334155" }}>{fk}</strong>
+                        <span>{String(fv)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1183,6 +1310,7 @@ export default function CampaignPendingCallsTab({
                       >
                         <span>
                           {formattedDate} · <strong>{item.disposition}</strong>
+                          {item.secondaryDisposition ? ` (${item.secondaryDisposition})` : ""}
                         </span>
                         <span>{isOpen ? "Hide details ▲" : "View details ▼"}</span>
                       </button>
@@ -1202,6 +1330,11 @@ export default function CampaignPendingCallsTab({
                           <div>
                             <strong>Disposition:</strong> {item.disposition || "—"}
                           </div>
+                          {item.secondaryDisposition && (
+                            <div>
+                              <strong>Secondary Disposition:</strong> {item.secondaryDisposition}
+                            </div>
+                          )}
                           <div>
                             <strong>Comment / Remark:</strong> {item.comment || "—"}
                           </div>
@@ -1420,7 +1553,13 @@ export default function CampaignPendingCallsTab({
                       value={disp.name}
                       checked={selectedDisposition === disp.name}
                       onChange={(e) => {
-                        setSelectedDisposition(e.target.value);
+                        const nextDisp = e.target.value;
+                        setSelectedDisposition(nextDisp);
+                        const nextObj = campaignDispositions.find(
+                          (item) => item.name.toLowerCase() === nextDisp.toLowerCase()
+                        );
+                        const nextSecList = extractSecondaryOptions(nextObj);
+                        setSelectedSecondaryDisposition(nextSecList[0] || "");
                         setFormValidationError("");
                       }}
                     />
@@ -1442,6 +1581,39 @@ export default function CampaignPendingCallsTab({
                 No disposition configured for this campaign. Please add dispositions in the campaign{" "}
                 <strong>Setting</strong> tab first.
               </div>
+            )}
+
+            {secondaryDispositionOptions.length > 0 && (
+              <label
+                style={{
+                  marginTop: 6,
+                  maxWidth: 320,
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: "#334155",
+                  display: "grid",
+                  gap: 4,
+                }}
+              >
+                <span>Secondary Disposition ({selectedDisposition})</span>
+                <select
+                  value={selectedSecondaryDisposition}
+                  onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 13,
+                  }}
+                >
+                  {secondaryDispositionOptions.map((secOpt) => (
+                    <option key={secOpt} value={secOpt}>
+                      {secOpt}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </div>
 
@@ -1576,9 +1748,17 @@ export default function CampaignPendingCallsTab({
                 Follow-Up Date &amp; Time *
                 <input
                   type="datetime-local"
+                  min={formatLocalDateTimeInput(new Date())}
                   value={followUpDateTime}
                   onChange={(e) => {
-                    setFollowUpDateTime(e.target.value);
+                    const nextVal = e.target.value;
+                    if (nextVal && isPastDateTimeInput(nextVal)) {
+                      setFormValidationError(
+                        "Backdated follow-up date and time cannot be set. Choose a current or future time."
+                      );
+                      return;
+                    }
+                    setFollowUpDateTime(nextVal);
                     setFormValidationError("");
                   }}
                   style={{
@@ -2113,3 +2293,4 @@ export default function CampaignPendingCallsTab({
     </section>
   );
 }
+
