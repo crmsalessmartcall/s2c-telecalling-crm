@@ -4,6 +4,12 @@ import { createClient } from "@supabase/supabase-js";
 export const dynamic = "force-dynamic";
 
 const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isUuid(val) {
+  return UUID_REGEX.test(String(val || "").trim());
+}
 
 function getSupabaseServer() {
   const url =
@@ -145,7 +151,8 @@ export async function POST(req) {
     const tenantId = body?.tenant_id || null;
 
     if (kind === "form") {
-      const name = String(body?.name || "").trim();
+      const formObj = body?.form && typeof body.form === "object" ? body.form : body;
+      const name = String(formObj?.name || "").trim();
       if (!name) {
         return NextResponse.json({ error: "Form name is required." }, { status: 400 });
       }
@@ -155,11 +162,15 @@ export async function POST(req) {
         project_id: campaignId,
         tenant_id: tenantId,
         name,
-        linked_dispositions: Array.isArray(body?.linked_dispositions)
-          ? body.linked_dispositions.map((x) => String(x || "").trim()).filter(Boolean)
+        linked_dispositions: Array.isArray(formObj?.linked_dispositions)
+          ? formObj.linked_dispositions.map((x) => String(x || "").trim()).filter(Boolean)
           : [],
-        fields: Array.isArray(body?.fields) ? body.fields : [],
+        fields: Array.isArray(formObj?.fields) ? formObj.fields : [],
       };
+
+      if (isUuid(formObj?.id)) {
+        payload.id = String(formObj.id).trim();
+      }
 
       const { data, error } = await supabase
         .from("campaign_forms")
@@ -210,14 +221,18 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, call_field: data, field: data }, { status: 201 });
     }
 
-    const name = String(body?.name || "").trim();
+    const dispObj =
+      body?.disposition && typeof body.disposition === "object"
+        ? body.disposition
+        : body;
+    const name = String(dispObj?.name || "").trim();
     if (!name) {
       return NextResponse.json({ error: "Disposition name is required." }, { status: 400 });
     }
 
     const secondaryList = normalizeSecondaryList(
-      body?.secondary_options,
-      body?.sub_dispositions
+      dispObj?.secondary_options,
+      dispObj?.sub_dispositions
     );
 
     const payload = {
@@ -227,8 +242,12 @@ export async function POST(req) {
       name,
       secondary_options: secondaryList,
       sub_dispositions: secondaryList,
-      requires_followup: Boolean(body?.requires_followup),
+      requires_followup: Boolean(dispObj?.requires_followup),
     };
+
+    if (isUuid(dispObj?.id)) {
+      payload.id = String(dispObj.id).trim();
+    }
 
     const { data, error } = await supabase
       .from("dispositions")
@@ -264,12 +283,17 @@ export async function PATCH(req) {
 
     const body = await req.json();
     const kind = body?.kind || body?.type || "disposition";
-    const id = body?.id;
-    if (!id) {
-      return NextResponse.json({ error: "Record id is required." }, { status: 400 });
+    const formObj = body?.form && typeof body.form === "object" ? body.form : body;
+    const id = formObj?.id || body?.id;
+
+    if (!id || !isUuid(id)) {
+      return NextResponse.json(
+        { error: "Valid UUID record id is required to update." },
+        { status: 400 }
+      );
     }
 
-    const cid = body?.campaign_id || body?.project_id;
+    const cid = body?.campaign_id || body?.project_id || formObj?.campaign_id || formObj?.project_id;
 
     if (kind === "form") {
       const patch = {};
@@ -277,16 +301,22 @@ export async function PATCH(req) {
         patch.campaign_id = cid;
         patch.project_id = cid;
       }
-      if ("name" in body) patch.name = String(body.name || "").trim();
-      if ("linked_dispositions" in body) {
-        patch.linked_dispositions = Array.isArray(body.linked_dispositions)
-          ? body.linked_dispositions.map((x) => String(x || "").trim()).filter(Boolean)
+      if ("name" in formObj) patch.name = String(formObj.name || "").trim();
+      if ("linked_dispositions" in formObj) {
+        patch.linked_dispositions = Array.isArray(formObj.linked_dispositions)
+          ? formObj.linked_dispositions.map((x) => String(x || "").trim()).filter(Boolean)
           : [];
       }
-      if ("fields" in body) {
-        patch.fields = Array.isArray(body.fields) ? body.fields : [];
+      if ("fields" in formObj) {
+        patch.fields = Array.isArray(formObj.fields) ? formObj.fields : [];
       }
-      patch.updated_at = new Date().toISOString();
+
+      if (Object.keys(patch).length === 0) {
+        return NextResponse.json(
+          { error: "No valid fields provided to update." },
+          { status: 400 }
+        );
+      }
 
       const { data, error } = await supabase
         .from("campaign_forms")
@@ -312,6 +342,13 @@ export async function PATCH(req) {
       if ("is_displayed" in body) patch.is_displayed = Boolean(body.is_displayed);
       if ("label" in body) patch.label = String(body.label || "").trim();
 
+      if (Object.keys(patch).length === 0) {
+        return NextResponse.json(
+          { error: "No valid fields provided to update." },
+          { status: 400 }
+        );
+      }
+
       const { data, error } = await supabase
         .from("call_fields")
         .update(patch)
@@ -326,22 +363,33 @@ export async function PATCH(req) {
       return NextResponse.json({ ok: true, call_field: data, field: data });
     }
 
+    const dispObj =
+      body?.disposition && typeof body.disposition === "object"
+        ? body.disposition
+        : body;
     const patch = {};
     if (cid) {
       patch.campaign_id = cid;
       patch.project_id = cid;
     }
-    if ("name" in body) patch.name = String(body.name || "").trim();
-    if ("secondary_options" in body || "sub_dispositions" in body) {
+    if ("name" in dispObj) patch.name = String(dispObj.name || "").trim();
+    if ("secondary_options" in dispObj || "sub_dispositions" in dispObj) {
       const secondaryList = normalizeSecondaryList(
-        body?.secondary_options,
-        body?.sub_dispositions
+        dispObj?.secondary_options,
+        dispObj?.sub_dispositions
       );
       patch.secondary_options = secondaryList;
       patch.sub_dispositions = secondaryList;
     }
-    if ("requires_followup" in body) {
-      patch.requires_followup = Boolean(body.requires_followup);
+    if ("requires_followup" in dispObj) {
+      patch.requires_followup = Boolean(dispObj.requires_followup);
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return NextResponse.json(
+        { error: "No valid fields provided to update." },
+        { status: 400 }
+      );
     }
 
     const { data, error } = await supabase
@@ -384,8 +432,11 @@ export async function DELETE(req) {
 
     const kind = body?.kind || body?.type || searchParams.get("kind") || "disposition";
     const id = body?.id || searchParams.get("id") || "";
-    if (!id) {
-      return NextResponse.json({ error: "Record id is required." }, { status: 400 });
+    if (!id || !isUuid(id)) {
+      return NextResponse.json(
+        { error: "Valid UUID record id is required to delete." },
+        { status: 400 }
+      );
     }
 
     const table =
