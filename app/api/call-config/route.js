@@ -41,14 +41,15 @@ function normalizeSecondaryList(raw, fallbackRaw) {
 
 function normalizeFormRecord(row) {
   if (!row) return null;
+  const cid = row.campaign_id || row.project_id || null;
   const linked = Array.isArray(row.linked_dispositions)
     ? row.linked_dispositions.map((x) => String(x || "").trim()).filter(Boolean)
     : [];
   const fields = Array.isArray(row.fields) ? row.fields : [];
   return {
     ...row,
-    campaign_id: row.campaign_id || row.project_id || null,
-    project_id: row.project_id || row.campaign_id || null,
+    campaign_id: cid,
+    project_id: cid,
     linked_dispositions: linked,
     fields,
   };
@@ -56,14 +57,26 @@ function normalizeFormRecord(row) {
 
 function normalizeDispositionRecord(row) {
   if (!row) return null;
+  const cid = row.campaign_id || row.project_id || null;
   const list = normalizeSecondaryList(row.secondary_options, row.sub_dispositions);
   return {
     ...row,
-    campaign_id: row.campaign_id || row.project_id || null,
-    project_id: row.project_id || row.campaign_id || null,
+    campaign_id: cid,
+    project_id: cid,
     secondary_options: list,
     sub_dispositions: list,
   };
+}
+
+async function queryByCampaign(supabase, tableName, campaignId, tenantId) {
+  let query = supabase.from(tableName).select("*");
+  if (campaignId) {
+    query = query.or(`campaign_id.eq.${campaignId},project_id.eq.${campaignId}`);
+  }
+  if (tenantId) {
+    query = query.eq("tenant_id", tenantId);
+  }
+  return query;
 }
 
 export async function GET(req) {
@@ -81,25 +94,10 @@ export async function GET(req) {
       searchParams.get("campaign_id") || searchParams.get("project_id") || "";
     const tenantId = searchParams.get("tenant_id") || "";
 
-    let fieldsQuery = supabase.from("call_fields").select("*");
-    let dispQuery = supabase.from("dispositions").select("*");
-    let formsQuery = supabase.from("campaign_forms").select("*");
-
-    if (campaignId) {
-      fieldsQuery = fieldsQuery.eq("campaign_id", campaignId);
-      dispQuery = dispQuery.eq("campaign_id", campaignId);
-      formsQuery = formsQuery.eq("campaign_id", campaignId);
-    }
-    if (tenantId) {
-      fieldsQuery = fieldsQuery.eq("tenant_id", tenantId);
-      dispQuery = dispQuery.eq("tenant_id", tenantId);
-      formsQuery = formsQuery.eq("tenant_id", tenantId);
-    }
-
     const [fieldsRes, dispRes, formsRes] = await Promise.all([
-      fieldsQuery,
-      dispQuery,
-      formsQuery,
+      queryByCampaign(supabase, "call_fields", campaignId, tenantId),
+      queryByCampaign(supabase, "dispositions", campaignId, tenantId),
+      queryByCampaign(supabase, "campaign_forms", campaignId, tenantId),
     ]);
 
     if (fieldsRes.error) {
@@ -154,6 +152,7 @@ export async function POST(req) {
 
       const payload = {
         campaign_id: campaignId,
+        project_id: campaignId,
         tenant_id: tenantId,
         name,
         linked_dispositions: Array.isArray(body?.linked_dispositions)
@@ -189,6 +188,7 @@ export async function POST(req) {
 
       const payload = {
         campaign_id: campaignId,
+        project_id: campaignId,
         tenant_id: tenantId,
         label,
         field_key: fieldKey,
@@ -222,6 +222,7 @@ export async function POST(req) {
 
     const payload = {
       campaign_id: campaignId,
+      project_id: campaignId,
       tenant_id: tenantId,
       name,
       secondary_options: secondaryList,
@@ -268,8 +269,14 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "Record id is required." }, { status: 400 });
     }
 
+    const cid = body?.campaign_id || body?.project_id;
+
     if (kind === "form") {
       const patch = {};
+      if (cid) {
+        patch.campaign_id = cid;
+        patch.project_id = cid;
+      }
       if ("name" in body) patch.name = String(body.name || "").trim();
       if ("linked_dispositions" in body) {
         patch.linked_dispositions = Array.isArray(body.linked_dispositions)
@@ -297,6 +304,10 @@ export async function PATCH(req) {
 
     if (kind === "call_field" || kind === "field") {
       const patch = {};
+      if (cid) {
+        patch.campaign_id = cid;
+        patch.project_id = cid;
+      }
       if ("is_editable" in body) patch.is_editable = Boolean(body.is_editable);
       if ("is_displayed" in body) patch.is_displayed = Boolean(body.is_displayed);
       if ("label" in body) patch.label = String(body.label || "").trim();
@@ -316,6 +327,10 @@ export async function PATCH(req) {
     }
 
     const patch = {};
+    if (cid) {
+      patch.campaign_id = cid;
+      patch.project_id = cid;
+    }
     if ("name" in body) patch.name = String(body.name || "").trim();
     if ("secondary_options" in body || "sub_dispositions" in body) {
       const secondaryList = normalizeSecondaryList(
