@@ -16,6 +16,19 @@ function getDispositionProjectId(disp) {
   return disp?.project_id || disp?.campaign_id || disp?.projectId || "";
 }
 
+function extractSecondaryOptions(disp) {
+  const raw = Array.isArray(disp?.secondary_options)
+    ? disp.secondary_options
+    : Array.isArray(disp?.sub_dispositions)
+    ? disp.sub_dispositions
+    : typeof disp?.secondary_options === "string"
+    ? disp.secondary_options.split(",")
+    : typeof disp?.sub_dispositions === "string"
+    ? disp.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
     ? lead.custom_fields
@@ -143,6 +156,8 @@ function getLeadHistory(lead, matchingLogs = []) {
       id: entry?.id || `hist-${idx}`,
       timestamp: entry?.timestamp || entry?.called_at || entry?.created_at || "",
       disposition: entry?.disposition || "—",
+      secondaryDisposition:
+        entry?.secondary_disposition || entry?.sub_disposition || "",
       comment: entry?.comment || entry?.remark || entry?.notes || "—",
       duration: entry?.duration || entry?.call_duration || "—",
     }));
@@ -153,6 +168,8 @@ function getLeadHistory(lead, matchingLogs = []) {
       id: c?.id || `log-${idx}`,
       timestamp: c?.created_at || "",
       disposition: c?.disposition || c?.status || "—",
+      secondaryDisposition:
+        c?.secondary_disposition || c?.sub_disposition || "",
       comment: c?.notes || c?.remark || "—",
       duration:
         c?.duration_seconds !== undefined && c?.duration_seconds !== null
@@ -167,6 +184,8 @@ function getLeadHistory(lead, matchingLogs = []) {
         id: `hist-latest-${lead?.id || "0"}`,
         timestamp: lead.last_called_at || lead.updated_at || "",
         disposition: lead.disposition || "—",
+        secondaryDisposition:
+          lead.secondary_disposition || lead.sub_disposition || "",
         comment: lead.notes || getLeadFieldValue(lead, "remark") || "—",
         duration: lead.call_duration || cf.call_duration || "—",
       },
@@ -286,6 +305,9 @@ export default function DialerSection({
   const [fetchedConfigByProject, setFetchedConfigByProject] = useState({});
   const [loadingConfig, setLoadingConfig] = useState(false);
 
+  // Collapsed by default to keep calling screen compact and toggleable
+  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+
   const allActiveIds = useMemo(
     () => (activeProjects || []).map((p) => p.id).filter(Boolean),
     [activeProjects]
@@ -342,6 +364,7 @@ export default function DialerSection({
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
   const [dynamicFormValues, setDynamicFormValues] = useState({});
   const [validationError, setValidationError] = useState("");
   const [savingCall, setSavingCall] = useState(false);
@@ -414,6 +437,7 @@ export default function DialerSection({
       ? [cf.secondary_phone]
       : [];
 
+    setProspectDetailsOpen(false);
     setLeadNameVal(lead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(lead.phone || "");
@@ -425,6 +449,9 @@ export default function DialerSection({
     setCustomFieldEdits(nextEdits);
     setEditingFieldKeys({});
     setExpandedHistoryIds({});
+    setSelectedSecondaryDisposition(
+      String(lead.secondary_disposition || lead.sub_disposition || "")
+    );
     setDynamicFormValues(
       cf.call_form_data && typeof cf.call_form_data === "object"
         ? { ...cf.call_form_data }
@@ -595,8 +622,16 @@ export default function DialerSection({
   }, [dispositions, fetchedConfigByProject, currentLead?.project_id]);
 
   const selectedDispositionObj = useMemo(
-    () => campaignDispositions.find((d) => d.name === form.disposition) || null,
+    () =>
+      campaignDispositions.find(
+        (d) => String(d.name || "").toLowerCase() === String(form.disposition || "").toLowerCase()
+      ) || null,
     [campaignDispositions, form.disposition]
+  );
+
+  const secondaryDispositionOptions = useMemo(
+    () => extractSecondaryOptions(selectedDispositionObj),
+    [selectedDispositionObj]
   );
 
   const showFollowUpInput = useMemo(() => {
@@ -606,6 +641,7 @@ export default function DialerSection({
 
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
+    const targetLower = String(form.disposition).trim().toLowerCase();
     const projKey = currentLead?.project_id ? String(currentLead.project_id) : "";
     const allForms = [
       ...(forms || []),
@@ -619,7 +655,7 @@ export default function DialerSection({
         continue;
       }
       const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
-      if (linked.includes(form.disposition)) {
+      if (linked.some((item) => String(item || "").trim().toLowerCase() === targetLower)) {
         deduped.set(String(fm.id || fm.name), fm);
       }
     }
@@ -735,6 +771,7 @@ export default function DialerSection({
     setQueueLeadIds([]);
     setQueueIndex(0);
     setCallPlacedLocal(false);
+    setSelectedSecondaryDisposition("");
     setValidationError("");
     setForm((prev) => ({
       ...prev,
@@ -782,7 +819,12 @@ export default function DialerSection({
   }
 
   function handleDispositionChange(nextDispositionName) {
-    const dispObj = campaignDispositions.find((d) => d.name === nextDispositionName);
+    const dispObj = campaignDispositions.find(
+      (d) => String(d.name || "").toLowerCase() === String(nextDispositionName || "").toLowerCase()
+    );
+    const nextSecOptions = extractSecondaryOptions(dispObj);
+    setSelectedSecondaryDisposition(nextSecOptions[0] || "");
+
     const needsFu = dispositionRequiresFollowUp(dispObj, nextDispositionName);
     const earliestFuture = getFutureMinLocalInput();
     setForm((prev) => {
@@ -860,12 +902,16 @@ export default function DialerSection({
         ? profile.id
         : currentLead?.assigned_to || null;
 
-      const existingCf = getCustomFields(currentLead);
+      const existingCf = { ...getCustomFields(currentLead) };
+      delete existingCf.secondary_disposition;
+      delete existingCf.sub_disposition;
+
       const existingHistory = getLeadHistory(currentLead);
       const newHistoryEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
         disposition: form.disposition || currentLead?.disposition || "—",
+        secondary_disposition: selectedSecondaryDisposition || "",
         comment: form.notes.trim() || "—",
         duration: `${duration}s`,
       };
@@ -875,6 +921,7 @@ export default function DialerSection({
           ([k, v]) => Boolean(k) && v !== undefined && v !== null && String(v).trim() !== ""
         )
       );
+      const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
 
       const mergedFormData = {
         ...(existingCf.call_form_data && typeof existingCf.call_form_data === "object"
@@ -890,10 +937,16 @@ export default function DialerSection({
         ...(extraNumbers.length > 0 ? { secondary_phones: extraNumbers } : {}),
         ...(form.notes.trim() ? { remark: form.notes.trim() } : {}),
         ...(Object.keys(mergedFormData).length > 0
-          ? { call_form_data: mergedFormData, form_responses: mergedFormData }
+          ? {
+              call_form_data: mergedFormData,
+              form_responses: mergedFormData,
+              ...(activeFormNames.length > 0 ? { form_name: activeFormNames.join(", ") } : {}),
+            }
           : {}),
         call_history: [newHistoryEntry, ...existingHistory],
       };
+      delete mergedCustomFields.secondary_disposition;
+      delete mergedCustomFields.sub_disposition;
 
       const res = await safeJsonFetch("/api/calls", {
         method: "POST",
@@ -909,6 +962,8 @@ export default function DialerSection({
           phone: phoneToSave,
           status: form.status,
           disposition: form.disposition || null,
+          secondary_disposition: selectedSecondaryDisposition || null,
+          sub_disposition: selectedSecondaryDisposition || null,
           notes: form.notes || null,
           duration_seconds: duration,
           follow_up_at: effectiveFollowUpIso,
@@ -929,6 +984,8 @@ export default function DialerSection({
           phone: canEditPrimaryPhone ? phoneToSave : currentLead?.phone,
           status: nextLeadStatus,
           disposition: form.disposition || currentLead?.disposition || null,
+          secondary_disposition: selectedSecondaryDisposition || null,
+          sub_disposition: selectedSecondaryDisposition || null,
           follow_up_at: effectiveFollowUpIso,
           last_called_at: new Date().toISOString(),
           notes: form.notes || currentLead?.notes || null,
@@ -1088,229 +1145,258 @@ export default function DialerSection({
             gap: 16,
           }}
         >
-          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
-            {leadNameVal || currentLead.name || "Prospect"}
-          </h3>
-
           <div
             style={{
-              border: "1px solid #bbf7d0",
-              borderRadius: 8,
-              overflow: "hidden",
-              background: "#ffffff",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
             }}
           >
-            <div
+            <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
+              {leadNameVal || currentLead.name || "Prospect"}
+            </h3>
+
+            <button
+              type="button"
+              onClick={() => setProspectDetailsOpen((prev) => !prev)}
               style={{
-                padding: "8px 14px",
-                background: "#dcfce7",
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #86efac",
+                background: prospectDetailsOpen ? "#dcfce7" : "#f0fdf4",
                 color: "#166534",
                 fontWeight: 700,
-                fontSize: 13,
+                fontSize: 12,
+                cursor: "pointer",
               }}
             >
-              Prospect details
-            </div>
+              {prospectDetailsOpen ? "Hide Prospect Details ▲" : "Show Prospect Details ▼"}
+            </button>
+          </div>
 
-            <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+          {prospectDetailsOpen && (
+            <div
+              style={{
+                border: "1px solid #bbf7d0",
+                borderRadius: 8,
+                overflow: "hidden",
+                background: "#ffffff",
+              }}
+            >
               <div
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "150px 1fr",
-                  alignItems: "center",
-                  gap: 10,
+                  padding: "8px 14px",
+                  background: "#dcfce7",
+                  color: "#166534",
+                  fontWeight: 700,
+                  fontSize: 13,
                 }}
               >
-                <strong style={{ color: "#334155" }}>Name</strong>
-                {editingName ? (
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <input
-                      type="text"
-                      value={leadNameVal}
-                      onChange={(e) => setLeadNameVal(e.target.value)}
-                      style={{
-                        padding: "5px 8px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        minWidth: 200,
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(false)}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Done
-                    </button>
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                    <span>{leadNameVal || currentLead.name || "—"}</span>
-                    <button
-                      type="button"
-                      onClick={() => setEditingName(true)}
-                      style={{
-                        padding: "2px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        color: "#0f766e",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      edit
-                    </button>
-                  </div>
-                )}
+                Prospect details
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Campaign</strong>
-                <span>{campaignNameForLead}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Source</strong>
-                <span>{currentLead.source || getLeadFieldValue(currentLead, "source") || "manual"}</span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Upload Type</strong>
-                <span>
-                  {currentLead.upload_type ||
-                    getLeadFieldValue(currentLead, "upload_type") ||
-                    "Manual"}
-                </span>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                <strong style={{ color: "#334155" }}>Created At</strong>
-                <span>
-                  {currentLead.created_at
-                    ? new Date(currentLead.created_at).toLocaleString()
-                    : "—"}
-                </span>
-              </div>
-
-              {displayedCustomFields.length > 0 && (
-                <>
-                  <div
-                    style={{
-                      borderTop: "1px solid #e2e8f0",
-                      paddingTop: 8,
-                      fontWeight: 700,
-                      color: "#334155",
-                      fontSize: 12.5,
-                    }}
-                  >
-                    Custom Fields
-                  </div>
-                  {displayedCustomFields.map((cf) => {
-                    const key = cf.field_key;
-                    const editable = cf.is_editable !== false;
-                    const isEditingThis = Boolean(editable && editingFieldKeys[key]);
-                    const currentVal =
-                      key in customFieldEdits
-                        ? customFieldEdits[key]
-                        : getLeadFieldValue(currentLead, key);
-
-                    return (
-                      <div
-                        key={cf.id || key}
+              <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    alignItems: "center",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ color: "#334155" }}>Name</strong>
+                  {editingName ? (
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <input
+                        type="text"
+                        value={leadNameVal}
+                        onChange={(e) => setLeadNameVal(e.target.value)}
                         style={{
-                          display: "grid",
-                          gridTemplateColumns: "150px 1fr",
-                          alignItems: "center",
-                          gap: 10,
+                          padding: "5px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          minWidth: 200,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(false)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          fontSize: 12,
+                          cursor: "pointer",
                         }}
                       >
-                        <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
-                        {isEditingThis ? (
-                          <div
-                            style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
-                          >
-                            <input
-                              type={
-                                cf.field_type === "number"
-                                  ? "number"
-                                  : cf.field_type === "date"
-                                  ? "date"
-                                  : "text"
-                              }
-                              value={currentVal}
-                              onChange={(e) =>
-                                setCustomFieldEdits((prev) => ({
-                                  ...prev,
-                                  [key]: e.target.value,
-                                }))
-                              }
-                              style={{
-                                padding: "5px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                minWidth: 180,
-                              }}
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
-                              }
-                              style={{
-                                padding: "4px 10px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                background: "#f8fafc",
-                                fontSize: 12,
-                                cursor: "pointer",
-                              }}
+                        Done
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                      <span>{leadNameVal || currentLead.name || "—"}</span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingName(true)}
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 5,
+                          border: "1px solid #cbd5e1",
+                          background: "#f8fafc",
+                          color: "#0f766e",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        edit
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Campaign</strong>
+                  <span>{campaignNameForLead}</span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Source</strong>
+                  <span>{currentLead.source || getLeadFieldValue(currentLead, "source") || "manual"}</span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Upload Type</strong>
+                  <span>
+                    {currentLead.upload_type ||
+                      getLeadFieldValue(currentLead, "upload_type") ||
+                      "Manual"}
+                  </span>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                  <strong style={{ color: "#334155" }}>Created At</strong>
+                  <span>
+                    {currentLead.created_at
+                      ? new Date(currentLead.created_at).toLocaleString()
+                      : "—"}
+                  </span>
+                </div>
+
+                {displayedCustomFields.length > 0 && (
+                  <>
+                    <div
+                      style={{
+                        borderTop: "1px solid #e2e8f0",
+                        paddingTop: 8,
+                        fontWeight: 700,
+                        color: "#334155",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      Custom Fields
+                    </div>
+                    {displayedCustomFields.map((cf) => {
+                      const key = cf.field_key;
+                      const editable = cf.is_editable !== false;
+                      const isEditingThis = Boolean(editable && editingFieldKeys[key]);
+                      const currentVal =
+                        key in customFieldEdits
+                          ? customFieldEdits[key]
+                          : getLeadFieldValue(currentLead, key);
+
+                      return (
+                        <div
+                          key={cf.id || key}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "150px 1fr",
+                            alignItems: "center",
+                            gap: 10,
+                          }}
+                        >
+                          <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+                          {isEditingThis ? (
+                            <div
+                              style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
                             >
-                              Done
-                            </button>
-                          </div>
-                        ) : (
-                          <div
-                            style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}
-                          >
-                            <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
-                            {editable && (
+                              <input
+                                type={
+                                  cf.field_type === "number"
+                                    ? "number"
+                                    : cf.field_type === "date"
+                                    ? "date"
+                                    : "text"
+                                }
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomFieldEdits((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                }
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                  minWidth: 180,
+                                }}
+                              />
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
                                 }
                                 style={{
-                                  padding: "2px 8px",
-                                  borderRadius: 5,
+                                  padding: "4px 10px",
+                                  borderRadius: 6,
                                   border: "1px solid #cbd5e1",
                                   background: "#f8fafc",
-                                  color: "#0f766e",
-                                  fontSize: 11.5,
-                                  fontWeight: 600,
+                                  fontSize: 12,
                                   cursor: "pointer",
                                 }}
                               >
-                                edit
+                                Done
                               </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </>
-              )}
+                            </div>
+                          ) : (
+                            <div
+                              style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}
+                            >
+                              <span>{currentVal !== "" ? String(currentVal) : "N/A"}</span>
+                              {editable && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                  }
+                                  style={{
+                                    padding: "2px 8px",
+                                    borderRadius: 5,
+                                    border: "1px solid #cbd5e1",
+                                    background: "#f8fafc",
+                                    color: "#0f766e",
+                                    fontSize: 11.5,
+                                    fontWeight: 600,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  edit
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
           <div style={{ display: "grid", gap: 6 }}>
             <div
@@ -1370,6 +1456,7 @@ export default function DialerSection({
                       >
                         <span>
                           {tsLabel} · <strong>{item.disposition}</strong>
+                          {item.secondaryDisposition ? ` (${item.secondaryDisposition})` : ""}
                         </span>
                         <span>{isOpen ? "Hide ▲" : "Details ▼"}</span>
                       </button>
@@ -1383,7 +1470,11 @@ export default function DialerSection({
                             color: "#334155",
                           }}
                         >
-                          <strong>Remark:</strong> {item.comment || "—"} |{" "}
+                          <strong>Disposition:</strong> {item.disposition || "—"}
+                          {item.secondaryDisposition
+                            ? ` (${item.secondaryDisposition})`
+                            : ""}{" "}
+                          | <strong>Remark:</strong> {item.comment || "—"} |{" "}
                           <strong>Duration:</strong> {item.duration || "—"}
                         </div>
                       )}
@@ -1574,7 +1665,7 @@ export default function DialerSection({
             )}
           </div>
 
-          <div style={{ display: "grid", gap: 6 }}>
+          <div style={{ display: "grid", gap: 8 }}>
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
               Disposition ({campaignNameForLead})
             </strong>
@@ -1613,6 +1704,39 @@ export default function DialerSection({
               <div style={{ fontSize: 12.5, color: "#64748b" }}>
                 No dispositions configured for {campaignNameForLead}.
               </div>
+            )}
+
+            {secondaryDispositionOptions.length > 0 && (
+              <label
+                style={{
+                  marginTop: 4,
+                  maxWidth: 320,
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: "#334155",
+                  display: "grid",
+                  gap: 4,
+                }}
+              >
+                <span>Secondary Disposition ({form.disposition})</span>
+                <select
+                  value={selectedSecondaryDisposition}
+                  onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 13,
+                  }}
+                >
+                  {secondaryDispositionOptions.map((secOpt) => (
+                    <option key={secOpt} value={secOpt}>
+                      {secOpt}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </div>
 
@@ -1713,45 +1837,113 @@ export default function DialerSection({
                 border: "1px solid #cbd5e1",
                 background: "#f8fafc",
                 display: "grid",
-                gap: 8,
+                gap: 10,
               }}
             >
-              <strong style={{ fontSize: 12.5, color: "#0f172a" }}>Disposition Form</strong>
+              <strong style={{ fontSize: 13, color: "#0f172a" }}>Form</strong>
               {matchedForms.map((fm) => (
-                <div
-                  key={fm.id}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-                    gap: 10,
-                  }}
-                >
-                  {(fm.fields || []).map((ff) => {
-                    const fieldKey = ff.key || ff.name || ff.label;
-                    return (
-                      <label key={fieldKey} style={{ fontSize: 12, fontWeight: 600 }}>
-                        {ff.label || fieldKey}
-                        <input
-                          type={ff.field_type === "number" ? "number" : "text"}
-                          value={dynamicFormValues[fieldKey] || ""}
-                          onChange={(e) =>
-                            setDynamicFormValues((prev) => ({
-                              ...prev,
-                              [fieldKey]: e.target.value,
-                            }))
-                          }
-                          style={{
-                            width: "100%",
-                            marginTop: 4,
-                            padding: "6px 8px",
-                            borderRadius: 6,
-                            border: "1px solid #cbd5e1",
-                            background: "#ffffff",
-                          }}
-                        />
-                      </label>
-                    );
-                  })}
+                <div key={fm.id} style={{ display: "grid", gap: 8 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                    {fm.name}
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                      gap: 10,
+                    }}
+                  >
+                    {(fm.fields || []).map((ff) => {
+                      const fieldKey = ff.key || ff.name || ff.label;
+                      const val = dynamicFormValues[fieldKey] ?? "";
+                      if (ff.field_type === "select") {
+                        return (
+                          <label key={fieldKey} style={{ fontSize: 12, fontWeight: 600 }}>
+                            {ff.label || fieldKey}
+                            <select
+                              value={val}
+                              onChange={(e) =>
+                                setDynamicFormValues((prev) => ({
+                                  ...prev,
+                                  [fieldKey]: e.target.value,
+                                }))
+                              }
+                              style={{
+                                width: "100%",
+                                marginTop: 4,
+                                padding: "6px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                                background: "#ffffff",
+                              }}
+                            >
+                              <option value="">-- Select --</option>
+                              {(ff.options || []).map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        );
+                      }
+                      if (ff.field_type === "radio") {
+                        return (
+                          <div key={fieldKey} style={{ fontSize: 12, fontWeight: 600 }}>
+                            <div>{ff.label || fieldKey}</div>
+                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                              {(ff.options || []).map((opt) => (
+                                <label key={opt} style={{ fontWeight: 400, cursor: "pointer" }}>
+                                  <input
+                                    type="radio"
+                                    name={`dialer_form_${fm.id}_${fieldKey}`}
+                                    checked={val === opt}
+                                    onChange={() =>
+                                      setDynamicFormValues((prev) => ({
+                                        ...prev,
+                                        [fieldKey]: opt,
+                                      }))
+                                    }
+                                  />{" "}
+                                  {opt}
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      }
+                      return (
+                        <label key={fieldKey} style={{ fontSize: 12, fontWeight: 600 }}>
+                          {ff.label || fieldKey}
+                          <input
+                            type={
+                              ff.field_type === "number"
+                                ? "number"
+                                : ff.field_type === "date"
+                                ? "date"
+                                : "text"
+                            }
+                            value={val}
+                            onChange={(e) =>
+                              setDynamicFormValues((prev) => ({
+                                ...prev,
+                                [fieldKey]: e.target.value,
+                              }))
+                            }
+                            style={{
+                              width: "100%",
+                              marginTop: 4,
+                              padding: "6px 8px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              background: "#ffffff",
+                              boxSizing: "border-box",
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               ))}
             </div>
