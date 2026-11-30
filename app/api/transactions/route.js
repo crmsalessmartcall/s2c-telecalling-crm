@@ -99,26 +99,119 @@ function resolveTenantId(profile, requestedTenantId) {
   return profile.tenant_id || null;
 }
 
-async function attachFreshProofUrls(supabase, rows = []) {
-  const enriched = [];
-  for (const tx of rows) {
-    const proofPath = tx?.metadata?.proof_path || tx?.proof_path || "";
-    if (!proofPath) {
-      enriched.push(tx);
-      continue;
+async function resolveTenantName(supabase, tenantId, creatorId) {
+  if (tenantId) {
+    const { data: tRow } = await supabase
+      .from("tenants")
+      .select("id, name, company_name, legal_name")
+      .eq("id", tenantId)
+      .maybeSingle();
+    const label = tRow?.name || tRow?.company_name || tRow?.legal_name;
+    if (label) return label;
+  }
+
+  if (creatorId) {
+    const { data: pRow } = await supabase
+      .from("profiles")
+      .select("id, full_name, email, tenant_id")
+      .eq("id", creatorId)
+      .maybeSingle();
+    if (pRow?.tenant_id) {
+      const { data: tRow2 } = await supabase
+        .from("tenants")
+        .select("id, name, company_name, legal_name")
+        .eq("id", pRow.tenant_id)
+        .maybeSingle();
+      const label2 = tRow2?.name || tRow2?.company_name || tRow2?.legal_name;
+      if (label2) return label2;
     }
-    const { data: signed } = await supabase.storage
-      .from("payment-proofs")
-      .createSignedUrl(proofPath, 60 * 60 * 6);
+    if (pRow?.full_name || pRow?.email) {
+      return pRow.full_name || pRow.email;
+    }
+  }
+
+  return tenantId ? `Tenant (${String(tenantId).slice(0, 8)})` : "Unknown Tenant";
+}
+
+async function enrichTransactions(supabase, rows = []) {
+  const tenantIds = [
+    ...new Set((rows || []).map((r) => r.tenant_id).filter(Boolean)),
+  ];
+  const creatorIds = [
+    ...new Set((rows || []).map((r) => r.created_by).filter(Boolean)),
+  ];
+
+  const tenantMap = new Map();
+  if (tenantIds.length > 0) {
+    const { data: tRows } = await supabase
+      .from("tenants")
+      .select("id, name, company_name, legal_name")
+      .in("id", tenantIds);
+    for (const t of tRows || []) {
+      tenantMap.set(
+        String(t.id),
+        t.name || t.company_name || t.legal_name || `Tenant (${String(t.id).slice(0, 8)})`
+      );
+    }
+  }
+
+  const profileMap = new Map();
+  if (creatorIds.length > 0) {
+    const { data: pRows } = await supabase
+      .from("profiles")
+      .select("id, full_name, email, tenant_id")
+      .in("id", creatorIds);
+    for (const p of pRows || []) {
+      profileMap.set(String(p.id), p);
+    }
+  }
+
+  const enriched = [];
+  for (const tx of rows || []) {
+    const proofPath =
+      tx?.proof_path || tx?.metadata?.proof_path || "";
+    const proofName =
+      tx?.proof_name || tx?.metadata?.proof_name || (proofPath ? proofPath.split("/").pop() : "");
+    const proofType =
+      tx?.proof_type || tx?.metadata?.proof_type || "";
+
+    let proofUrl = tx?.metadata?.proof_url || "";
+    if (proofPath) {
+      const { data: signed } = await supabase.storage
+        .from("payment-proofs")
+        .createSignedUrl(proofPath, 60 * 60 * 6);
+      if (signed?.signedUrl) {
+        proofUrl = signed.signedUrl;
+      }
+    }
+
+    const creator = tx.created_by ? profileMap.get(String(tx.created_by)) : null;
+    const tenantName =
+      (tx.tenant_id && tenantMap.get(String(tx.tenant_id))) ||
+      (creator?.tenant_id && tenantMap.get(String(creator.tenant_id))) ||
+      tx?.metadata?.tenant_name ||
+      creator?.full_name ||
+      creator?.email ||
+      (tx.tenant_id ? `Tenant (${String(tx.tenant_id).slice(0, 8)})` : "Unknown Tenant");
+
     enriched.push({
       ...tx,
+      tenant_name: tenantName,
+      proof_path: proofPath || null,
+      proof_name: proofName || null,
+      proof_type: proofType || null,
+      proof_url: proofUrl || null,
       metadata: {
         ...(tx.metadata || {}),
-        proof_path: proofPath,
-        proof_url: signed?.signedUrl || tx?.metadata?.proof_url || "",
+        tenant_name: tenantName,
+        proof_path: proofPath || null,
+        proof_name: proofName || null,
+        proof_type: proofType || null,
+        proof_url: proofUrl || null,
       },
     });
   }
+
   return enriched;
 }
 
@@ -236,8 +329,8 @@ export async function GET(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const rowsWithProofUrls = await attachFreshProofUrls(supabase, data || []);
-    const pendingCount = rowsWithProofUrls.filter(
+    const rowsEnriched = await enrichTransactions(supabase, data || []);
+    const pendingCount = rowsEnriched.filter(
       (t) => t.status === "pending"
     ).length;
 
@@ -246,7 +339,7 @@ export async function GET(req) {
       pricing_matrix: PRICING_MATRIX,
       can_approve: APPROVER_ROLES.has(caller.profile.role),
       pending_count: pendingCount,
-      transactions: rowsWithProofUrls,
+      transactions: rowsEnriched,
     });
   } catch (err) {
     return NextResponse.json(
@@ -285,9 +378,15 @@ export async function POST(req) {
 
     const { data: tenantRow } = await supabase
       .from("tenants")
-      .select("id, name, company_name, pan_number, gstin")
+      .select("id, name, company_name, legal_name, pan_number, gstin")
       .eq("id", tenantId)
       .maybeSingle();
+
+    const tenantName = await resolveTenantName(
+      supabase,
+      tenantId,
+      caller.profile.id
+    );
 
     const seatsAdded = Number(body.seats_added ?? body.users_count ?? 0);
     const months = Number(body.months ?? 0);
@@ -333,14 +432,15 @@ export async function POST(req) {
       );
     }
 
+    // Never add seats on submission — strictly 'pending' until Super Admin approves
     const status = "pending";
     const planCode = `${seatsAdded}u_${effectiveMonths}m_${quote.rate_per_user_per_month_rupees}inr`;
     const orderId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const invoiceNumber = `INV-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
+    const receiptNumber = `RCPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
 
     const metaPayload = {
       mode: "super_admin_approval_required",
-      tenant_name: tenantRow?.name || tenantRow?.company_name || tenantId,
+      tenant_name: tenantName,
       pan_number: panNumber || null,
       gstin: gstin || null,
       payment_method: paymentMethod,
@@ -355,8 +455,9 @@ export async function POST(req) {
       gst_applicable: false,
       gst_rate_percent: 18,
       gst_note:
-        "GST is additional; currently GST is not collected so no GST invoice is issued. Standard non-GST invoice only; once GST starts, 18% GST will apply with a GST invoice.",
-      invoice_number: invoiceNumber,
+        "GST is additional; currently GST is not collected so no GST invoice is issued. Standard receipt/invoice only; once GST starts, 18% GST will apply with a GST invoice.",
+      invoice_number: receiptNumber,
+      receipt_number: receiptNumber,
       requested_by_email: caller.profile.email || null,
       requested_by_role: caller.profile.role || null,
     };
@@ -392,10 +493,12 @@ export async function POST(req) {
       return NextResponse.json({ error: insErr.message }, { status: 400 });
     }
 
+    const [enrichedTx] = await enrichTransactions(supabase, [createdTx]);
+
     return NextResponse.json(
       {
         ok: true,
-        transaction: createdTx,
+        transaction: enrichedTx,
         quote,
       },
       { status: 201 }
@@ -459,10 +562,16 @@ export async function PATCH(req) {
 
     if (tx.status === "paid") {
       return NextResponse.json(
-        { error: "This payment is already approved." },
+        { error: "This payment is already approved and seats are already added." },
         { status: 400 }
       );
     }
+
+    const tenantName = await resolveTenantName(
+      supabase,
+      tx.tenant_id,
+      tx.created_by
+    );
 
     if (action === "reject") {
       const { data: rejectedTx, error: rejErr } = await supabase
@@ -471,6 +580,7 @@ export async function PATCH(req) {
           status: "rejected",
           metadata: {
             ...(tx.metadata || {}),
+            tenant_name: tenantName,
             rejected_by: caller.profile.id,
             rejected_by_email: caller.profile.email || null,
             rejected_at: new Date().toISOString(),
@@ -487,24 +597,28 @@ export async function PATCH(req) {
         return NextResponse.json({ error: rejErr.message }, { status: 400 });
       }
 
+      const [enrichedRejected] = await enrichTransactions(supabase, [rejectedTx]);
       return NextResponse.json({
         ok: true,
-        transaction: rejectedTx,
+        transaction: enrichedRejected,
       });
     }
 
     const nowIso = new Date().toISOString();
     const seatsAdded = Number(tx.seats_added || 0);
     const durationDays = Number(tx.duration_days || 30);
-    const invoiceNumber =
+    const receiptNumber =
+      tx.metadata?.receipt_number ||
       tx.metadata?.invoice_number ||
-      `INV-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
+      `RCPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const panNumber = normalizePan(tx.pan_number || tx.metadata?.pan_number);
     const gstin = normalizeGstin(tx.gstin || tx.metadata?.gstin);
 
     const updatedMeta = {
       ...(tx.metadata || {}),
-      invoice_number: invoiceNumber,
+      tenant_name: tenantName,
+      invoice_number: receiptNumber,
+      receipt_number: receiptNumber,
       pan_number: panNumber || null,
       gstin: gstin || null,
       approved_by: caller.profile.id,
@@ -532,7 +646,7 @@ export async function PATCH(req) {
       return NextResponse.json({ error: appErr.message }, { status: 400 });
     }
 
-    const reasonText = `Super Admin Approved (${tx.gateway || "manual"}) +${seatsAdded} seats, ${durationDays}d · Inv: ${invoiceNumber}`;
+    const reasonText = `Super Admin Approved (${tenantName}) +${seatsAdded} seats, ${durationDays}d · Receipt: ${receiptNumber}`;
     const grant = await applySeatLicenseGrant(
       supabase,
       tx.tenant_id,
@@ -546,9 +660,11 @@ export async function PATCH(req) {
       return NextResponse.json({ error: grant.error }, { status: 400 });
     }
 
+    const [enrichedApproved] = await enrichTransactions(supabase, [approvedTx]);
+
     return NextResponse.json({
       ok: true,
-      transaction: approvedTx,
+      transaction: enrichedApproved,
       license_update: grant,
     });
   } catch (err) {
