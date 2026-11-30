@@ -4,6 +4,7 @@ import {
   extractCustomFieldsFromRow,
   normalizeAndValidatePhone,
 } from "@/lib/ingestHelpers";
+import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
 
@@ -184,7 +185,40 @@ export async function GET(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, leads: data || [] });
+    const allLeads = data || [];
+    if (!tenantId || HIERARCHY_ADMIN_ROLES.has(profile.role)) {
+      return NextResponse.json({ ok: true, leads: allLeads });
+    }
+
+    const [{ data: profiles }, { data: members }] = await Promise.all([
+      supabase.from("profiles").select("id, reports_to").eq("tenant_id", tenantId),
+      supabase.from("campaign_members").select("project_id, user_id"),
+    ]);
+
+    const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
+    const allowedProjectIds = new Set(
+      (members || [])
+        .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
+        .map((m) => String(m.project_id))
+    );
+
+    for (const l of allLeads) {
+      if (l?.project_id && l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
+        allowedProjectIds.add(String(l.project_id));
+      }
+    }
+
+    const scopedLeads = allLeads.filter((l) => {
+      if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
+        return true;
+      }
+      if (!l?.assigned_to && l?.project_id && allowedProjectIds.has(String(l.project_id))) {
+        return true;
+      }
+      return false;
+    });
+
+    return NextResponse.json({ ok: true, leads: scopedLeads });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to fetch leads." },
