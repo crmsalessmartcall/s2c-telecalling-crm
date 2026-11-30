@@ -82,11 +82,15 @@ function formatINR(amount = 0) {
 }
 
 function getTenantLabel(tx) {
-  return (
-    tx?.tenant_name ||
-    tx?.metadata?.tenant_name ||
-    (tx?.tenant_id ? `Tenant (${String(tx.tenant_id).slice(0, 8)})` : "Unknown Tenant")
-  );
+  const explicit = tx?.tenant_name || tx?.metadata?.tenant_name;
+  if (explicit && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(explicit)) {
+    return explicit;
+  }
+  const idStr = String(tx?.tenant_id || explicit || "").trim().toLowerCase();
+  if (idStr === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
+    return "simple2call";
+  }
+  return explicit || (idStr ? `simple2call (${idStr.slice(0, 8)})` : "simple2call");
 }
 
 export default function TransactionSection({
@@ -214,11 +218,11 @@ export default function TransactionSection({
 
       setUploadedProof({
         proof_path: data.proof_path,
-        proof_name: data.proof_name,
-        proof_type: data.proof_type,
-        proof_url: data.proof_url,
+        proof_name: data.proof_name || file.name,
+        proof_type: data.proof_type || file.type,
+        proof_url: data.proof_url || "",
       });
-      onNotify?.(`Uploaded proof "${data.proof_name}".`);
+      onNotify?.(`Uploaded proof "${data.proof_name || file.name}".`);
     } catch (err) {
       setErrorMsg(err?.message || "Proof upload failed.");
       setProofFile(null);
@@ -239,6 +243,11 @@ export default function TransactionSection({
     setErrorMsg("");
 
     try {
+      const fallbackLocalUrl =
+        !uploadedProof?.proof_url && proofFile
+          ? URL.createObjectURL(proofFile)
+          : "";
+
       const res = await safeJsonFetch("/api/transactions", {
         method: "POST",
         headers: {
@@ -256,9 +265,9 @@ export default function TransactionSection({
           pan_number: panNumber.trim().toUpperCase(),
           gstin: gstin.trim().toUpperCase(),
           proof_path: uploadedProof?.proof_path || "",
-          proof_name: uploadedProof?.proof_name || "",
-          proof_type: uploadedProof?.proof_type || "",
-          proof_url: uploadedProof?.proof_url || "",
+          proof_name: uploadedProof?.proof_name || proofFile?.name || "",
+          proof_type: uploadedProof?.proof_type || proofFile?.type || "",
+          proof_url: uploadedProof?.proof_url || fallbackLocalUrl || "",
           ...(isSuperAdmin && selectedTenantScope
             ? { tenant_id: selectedTenantScope }
             : {}),
@@ -399,7 +408,7 @@ export default function TransactionSection({
                   </div>
 
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {proofUrl && (
+                    {(proofUrl || proofName) && (
                       <button
                         type="button"
                         onClick={() => setPreviewProofTx(pt)}
@@ -810,7 +819,7 @@ export default function TransactionSection({
         )}
       </div>
 
-      {/* Structured Transactions Queue (Search + Status Filter + Tenant + Proof + Receipt) */}
+      {/* Structured Transactions Queue */}
       <div
         style={{
           padding: 20,
@@ -949,37 +958,44 @@ export default function TransactionSection({
                         )}
                       </td>
                       <td style={{ padding: "8px 10px", fontSize: 12 }}>
-                        {proofUrl ? (
+                        {proofUrl || proofName ? (
                           <div style={{ display: "grid", gap: 4 }}>
                             <span
                               style={{
-                                maxWidth: 150,
+                                maxWidth: 160,
                                 overflow: "hidden",
                                 textOverflow: "ellipsis",
                                 whiteSpace: "nowrap",
                                 color: "#0f172a",
+                                fontWeight: 600,
                               }}
-                              title={proofName}
+                              title={proofName || "Attached Proof"}
                             >
-                              {proofName || "Attached File"}
+                              {proofName || "Attached Proof"}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => setPreviewProofTx(tx)}
-                              style={{
-                                padding: "3px 8px",
-                                borderRadius: 5,
-                                border: "1px solid #0284c7",
-                                background: "#f0f9ff",
-                                color: "#0369a1",
-                                fontSize: 11,
-                                fontWeight: 700,
-                                cursor: "pointer",
-                                width: "fit-content",
-                              }}
-                            >
-                              View Proof
-                            </button>
+                            {proofUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewProofTx(tx)}
+                                style={{
+                                  padding: "3px 8px",
+                                  borderRadius: 5,
+                                  border: "1px solid #0284c7",
+                                  background: "#f0f9ff",
+                                  color: "#0369a1",
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  cursor: "pointer",
+                                  width: "fit-content",
+                                }}
+                              >
+                                View Proof
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: 11, color: "#64748b" }}>
+                                Stored
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <span style={{ color: "#94a3b8" }}>No file</span>
