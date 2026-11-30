@@ -90,7 +90,7 @@ function getTenantLabel(tx) {
   if (idStr === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
     return "simple2call";
   }
-  return explicit || (idStr ? `simple2call (${idStr.slice(0, 8)})` : "simple2call");
+  return explicit || (idStr ? `Tenant (${idStr.slice(0, 8)})` : "Unknown Tenant");
 }
 
 export default function TransactionSection({
@@ -211,7 +211,10 @@ export default function TransactionSection({
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setErrorMsg(data?.error || "Failed to upload payment proof.");
+        const errText =
+          data?.error || `Proof upload failed (HTTP ${res.status}).`;
+        setErrorMsg(errText);
+        onNotify?.(errText);
         setProofFile(null);
         return;
       }
@@ -224,7 +227,9 @@ export default function TransactionSection({
       });
       onNotify?.(`Uploaded proof "${data.proof_name || file.name}".`);
     } catch (err) {
-      setErrorMsg(err?.message || "Proof upload failed.");
+      const errText = err?.message || "Proof upload failed.";
+      setErrorMsg(errText);
+      onNotify?.(errText);
       setProofFile(null);
     } finally {
       setUploadingProof(false);
@@ -243,11 +248,6 @@ export default function TransactionSection({
     setErrorMsg("");
 
     try {
-      const fallbackLocalUrl =
-        !uploadedProof?.proof_url && proofFile
-          ? URL.createObjectURL(proofFile)
-          : "";
-
       const res = await safeJsonFetch("/api/transactions", {
         method: "POST",
         headers: {
@@ -265,9 +265,9 @@ export default function TransactionSection({
           pan_number: panNumber.trim().toUpperCase(),
           gstin: gstin.trim().toUpperCase(),
           proof_path: uploadedProof?.proof_path || "",
-          proof_name: uploadedProof?.proof_name || proofFile?.name || "",
-          proof_type: uploadedProof?.proof_type || proofFile?.type || "",
-          proof_url: uploadedProof?.proof_url || fallbackLocalUrl || "",
+          proof_name: uploadedProof?.proof_name || "",
+          proof_type: uploadedProof?.proof_type || "",
+          proof_url: uploadedProof?.proof_url || "",
           ...(isSuperAdmin && selectedTenantScope
             ? { tenant_id: selectedTenantScope }
             : {}),
@@ -739,6 +739,11 @@ export default function TransactionSection({
               {uploadedProof && (
                 <span style={{ fontSize: 11, color: "#15803d" }}>
                   Uploaded: {uploadedProof.proof_name}
+                </span>
+              )}
+              {!uploadingProof && !uploadedProof && proofFile && (
+                <span style={{ fontSize: 11, color: "#b91c1c" }}>
+                  Upload failed for {proofFile.name} — see error below.
                 </span>
               )}
             </label>
