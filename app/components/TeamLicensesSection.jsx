@@ -3,6 +3,10 @@
 import { useMemo, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import {
+  normalizeTelephonyType,
+  validateTelephonyAndPhone,
+} from "@/lib/hierarchy";
 
 function pickFirst(obj, keys = []) {
   if (!obj || typeof obj !== "object") return undefined;
@@ -72,6 +76,28 @@ function resolveLicenseLabel(row) {
   return "—";
 }
 
+function getAllowedManagers(teamUsers, role, excludeId = null) {
+  const activePool = (teamUsers || []).filter(
+    (u) => u.is_active !== false && (!excludeId || String(u.id) !== String(excludeId))
+  );
+  if (role === "agent") {
+    return activePool.filter((u) =>
+      ["tenant_admin", "admin", "supervisor", "team_leader"].includes(u.role)
+    );
+  }
+  if (role === "team_leader") {
+    return activePool.filter((u) =>
+      ["tenant_admin", "admin", "supervisor"].includes(u.role)
+    );
+  }
+  if (role === "supervisor") {
+    return activePool.filter((u) =>
+      ["tenant_admin", "admin", "supervisor"].includes(u.role)
+    );
+  }
+  return activePool;
+}
+
 export default function TeamLicensesSection({
   session,
   profile,
@@ -86,8 +112,21 @@ export default function TeamLicensesSection({
   onToggleUserActive,
   onDeleteUser,
 }) {
-  const [statusTab, setStatusTab] = useState("active"); // "active" | "disabled"
+  const [statusTab, setStatusTab] = useState("active");
   const [showLicenseHistory, setShowLicenseHistory] = useState(false);
+  const [showAddForm, setShowAddForm] = useState(false);
+
+  const [newUserForm, setNewUserForm] = useState({
+    user_id: "",
+    full_name: "",
+    email: "",
+    password: "",
+    role: "agent",
+    reports_to: profile?.id || "",
+    telephony_type: "mobile",
+    phone_number: "",
+  });
+  const [creatingUser, setCreatingUser] = useState(false);
 
   const [editingUserId, setEditingUserId] = useState(null);
   const [editForm, setEditForm] = useState({
@@ -95,9 +134,21 @@ export default function TeamLicensesSection({
     user_id: "",
     email: "",
     role: "agent",
+    reports_to: "",
+    telephony_type: "mobile",
+    phone_number: "",
+    password: "",
   });
   const [savingEdit, setSavingEdit] = useState(false);
   const [busyUserKey, setBusyUserKey] = useState(null);
+
+  const userById = useMemo(() => {
+    const map = new Map();
+    for (const u of teamUsers || []) {
+      if (u?.id) map.set(String(u.id), u);
+    }
+    return map;
+  }, [teamUsers]);
 
   const activeUsers = useMemo(
     () => (teamUsers || []).filter((u) => u.is_active !== false),
@@ -131,6 +182,72 @@ export default function TeamLicensesSection({
     };
   }, [activeUsers.length, licenseSummary]);
 
+  const newUserManagers = useMemo(
+    () => getAllowedManagers(teamUsers, newUserForm.role, null),
+    [teamUsers, newUserForm.role]
+  );
+
+  const editUserManagers = useMemo(
+    () => getAllowedManagers(teamUsers, editForm.role, editingUserId),
+    [teamUsers, editForm.role, editingUserId]
+  );
+
+  async function handleCreateUser(e) {
+    e.preventDefault();
+    const telCheck = validateTelephonyAndPhone(
+      newUserForm.telephony_type,
+      newUserForm.phone_number
+    );
+    if (!telCheck.valid) {
+      onNotify?.(telCheck.error);
+      return;
+    }
+
+    setCreatingUser(true);
+    try {
+      const res = await safeJsonFetch("/api/tenant/users", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(session?.access_token
+            ? { Authorization: `Bearer ${session.access_token}` }
+            : {}),
+        },
+        body: JSON.stringify({
+          user_id: newUserForm.user_id.trim(),
+          full_name: newUserForm.full_name.trim(),
+          email: newUserForm.email.trim().toLowerCase(),
+          password: newUserForm.password,
+          role: newUserForm.role,
+          reports_to: newUserForm.reports_to || null,
+          telephony_type: telCheck.telephony_type,
+          phone_number: telCheck.phone_number,
+        }),
+      });
+
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to create team member.");
+        return;
+      }
+
+      setNewUserForm({
+        user_id: "",
+        full_name: "",
+        email: "",
+        password: "",
+        role: "agent",
+        reports_to: profile?.id || "",
+        telephony_type: "mobile",
+        phone_number: "",
+      });
+      setShowAddForm(false);
+      onNotify?.(`Created user "${res.data?.user?.full_name || newUserForm.full_name}".`);
+      await onReload?.();
+    } finally {
+      setCreatingUser(false);
+    }
+  }
+
   function startEditing(user) {
     setEditingUserId(user.id);
     setEditForm({
@@ -138,6 +255,10 @@ export default function TeamLicensesSection({
       user_id: user.user_id || "",
       email: user.email || "",
       role: user.role || "agent",
+      reports_to: user.reports_to || "",
+      telephony_type: normalizeTelephonyType(user.telephony_type),
+      phone_number: user.phone_number || "",
+      password: "",
     });
   }
 
@@ -145,15 +266,16 @@ export default function TeamLicensesSection({
     setEditingUserId(null);
   }
 
-  async function patchUserFallback(user, fieldsToUpdate) {
+  async function patchUserViaApi(user, fieldsToUpdate) {
     if (session?.access_token) {
-      const res = await safeJsonFetch("/api/users", {
+      const res = await safeJsonFetch("/api/tenant/users", {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
+          id: user.id,
           user_id_pk: user.id,
           ...fieldsToUpdate,
           ...(profile?.role === "super_admin" && selectedTenantScope
@@ -162,9 +284,7 @@ export default function TeamLicensesSection({
         }),
       });
       if (res.ok) return { ok: true };
-      if (res.status !== 404 && res.status !== 405) {
-        return { ok: false, error: res.data?.error || "Failed to update user." };
-      }
+      return { ok: false, error: res.data?.error || "Failed to update user." };
     }
 
     if (!supabase) {
@@ -183,19 +303,38 @@ export default function TeamLicensesSection({
   async function handleSaveEdit(e, user) {
     e.preventDefault();
     if (!user?.id) return;
+
+    const telCheck = validateTelephonyAndPhone(
+      editForm.telephony_type,
+      editForm.phone_number
+    );
+    if (!telCheck.valid) {
+      onNotify?.(telCheck.error);
+      return;
+    }
+
+    if (editForm.password && editForm.password.length < 6) {
+      onNotify?.("Password must be at least 6 characters.");
+      return;
+    }
+
     setSavingEdit(true);
     try {
       const payload = {
         full_name: editForm.full_name.trim(),
         user_id: editForm.user_id.trim(),
-        email: editForm.email.trim(),
+        email: editForm.email.trim().toLowerCase(),
         role: editForm.role,
+        reports_to: editForm.reports_to || null,
+        telephony_type: telCheck.telephony_type,
+        phone_number: telCheck.phone_number,
+        ...(editForm.password ? { password: editForm.password } : {}),
       };
 
       if (onUpdateUser) {
         await onUpdateUser(user, { user_id_pk: user.id, ...payload });
       } else {
-        const result = await patchUserFallback(user, payload);
+        const result = await patchUserViaApi(user, payload);
         if (!result.ok) {
           onNotify?.(result.error || "Failed to update user details.");
           return;
@@ -218,7 +357,7 @@ export default function TeamLicensesSection({
       if (onToggleUserActive) {
         await onToggleUserActive(user, nextActive);
       } else {
-        const result = await patchUserFallback(user, { is_active: nextActive });
+        const result = await patchUserViaApi(user, { is_active: nextActive });
         if (!result.ok) {
           onNotify?.(result.error || "Failed to update user status.");
           return;
@@ -245,34 +384,6 @@ export default function TeamLicensesSection({
     try {
       if (onResetPassword) {
         await onResetPassword(user);
-      } else if (session?.access_token) {
-        const res = await safeJsonFetch("/api/users/reset-password", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            user_id_pk: user.id,
-            email: user.email,
-          }),
-        });
-        if (!res.ok) {
-          if (res.status === 404 || res.status === 405) {
-            if (!user.email) {
-              onNotify?.("User has no email address for password reset.");
-              return;
-            }
-            const { error } = await supabase.auth.resetPasswordForEmail(user.email);
-            if (error) {
-              onNotify?.(error.message);
-              return;
-            }
-          } else {
-            onNotify?.(res.data?.error || "Failed to send password reset.");
-            return;
-          }
-        }
       } else if (user.email) {
         const { error } = await supabase.auth.resetPasswordForEmail(user.email);
         if (error) {
@@ -294,15 +405,15 @@ export default function TeamLicensesSection({
       if (onDeleteUser) {
         await onDeleteUser(user);
       } else if (session?.access_token) {
-        const res = await safeJsonFetch("/api/users", {
+        const res = await safeJsonFetch("/api/tenant/users", {
           method: "DELETE",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${session.access_token}`,
           },
-          body: JSON.stringify({ user_id_pk: user.id }),
+          body: JSON.stringify({ id: user.id }),
         });
-        if (!res.ok && res.status !== 404 && res.status !== 405) {
+        if (!res.ok) {
           onNotify?.(res.data?.error || "Failed to delete user.");
           return;
         }
@@ -318,7 +429,7 @@ export default function TeamLicensesSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* Top License Availability Header + History Toggle */}
+      {/* Top License Availability Header + Add User + History Toggle */}
       <div
         style={{
           padding: "14px 16px",
@@ -372,23 +483,188 @@ export default function TeamLicensesSection({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowLicenseHistory((prev) => !prev)}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={() => setShowAddForm((prev) => !prev)}
+            style={{
+              padding: "7px 13px",
+              borderRadius: 7,
+              border: "1px solid #1d4ed8",
+              background: showAddForm ? "#1e40af" : "#2563eb",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {showAddForm ? "Close User Form" : "+ Add Team Member"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowLicenseHistory((prev) => !prev)}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: showLicenseHistory ? "#eef2ff" : "#f8fafc",
+              color: "#0f172a",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {showLicenseHistory ? "Hide License History" : "License History"}
+          </button>
+        </div>
+      </div>
+
+      {/* Add User Form with Hierarchy & Telephony */}
+      {showAddForm && (
+        <form
+          onSubmit={handleCreateUser}
           style={{
-            padding: "7px 12px",
-            borderRadius: 7,
+            padding: 16,
             border: "1px solid #cbd5e1",
-            background: showLicenseHistory ? "#eef2ff" : "#f8fafc",
-            color: "#0f172a",
-            fontWeight: 600,
-            fontSize: 12,
-            cursor: "pointer",
+            borderRadius: 10,
+            background: "#f8fafc",
+            display: "grid",
+            gap: 12,
           }}
         >
-          {showLicenseHistory ? "Hide License History" : "License History"}
-        </button>
-      </div>
+          <h4 style={{ margin: 0, fontSize: 14 }}>Create Team Member (RBAC &amp; Telephony)</h4>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              User ID *
+              <input
+                type="text"
+                placeholder="e.g. tl_rahul or sv1"
+                value={newUserForm.user_id}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, user_id: e.target.value }))}
+                required
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Full Name *
+              <input
+                type="text"
+                placeholder="Full name"
+                value={newUserForm.full_name}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, full_name: e.target.value }))}
+                required
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Email (Gmail / Official allowed) *
+              <input
+                type="email"
+                placeholder="user@gmail.com or company.com"
+                value={newUserForm.email}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, email: e.target.value }))}
+                required
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Password *
+              <input
+                type="password"
+                placeholder="Min 6 chars"
+                value={newUserForm.password}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, password: e.target.value }))}
+                minLength={6}
+                required
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Role *
+              <select
+                value={newUserForm.role}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, role: e.target.value }))}
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              >
+                <option value="agent">agent</option>
+                <option value="team_leader">team_leader</option>
+                <option value="supervisor">supervisor</option>
+              </select>
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Reports To
+              <select
+                value={newUserForm.reports_to}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, reports_to: e.target.value }))}
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              >
+                <option value="">Tenant Admin (Direct)</option>
+                {newUserManagers.map((mgr) => (
+                  <option key={mgr.id} value={mgr.id}>
+                    {mgr.full_name || mgr.email} ({mgr.user_id || mgr.role}) — {mgr.role}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Telephony Option *
+              <select
+                value={newUserForm.telephony_type}
+                onChange={(e) =>
+                  setNewUserForm((f) => ({ ...f, telephony_type: e.target.value }))
+                }
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              >
+                <option value="mobile">mobile (Phone optional)</option>
+                <option value="simple2call">simple2call (Phone mandatory)</option>
+              </select>
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Phone Number{" "}
+              {newUserForm.telephony_type === "simple2call" ? (
+                <span style={{ color: "#b91c1c" }}>*</span>
+              ) : (
+                <span style={{ color: "#64748b", fontWeight: 400 }}>(Optional)</span>
+              )}
+              <input
+                type="tel"
+                placeholder="e.g. 9822334455"
+                value={newUserForm.phone_number}
+                onChange={(e) => setNewUserForm((f) => ({ ...f, phone_number: e.target.value }))}
+                required={newUserForm.telephony_type === "simple2call"}
+                style={{ padding: "7px 9px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff" }}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="submit"
+              disabled={creatingUser}
+              style={{
+                padding: "7px 14px",
+                borderRadius: 6,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {creatingUser ? "Creating..." : "Create User"}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Collapsible Tenant License History */}
       {showLicenseHistory && (
@@ -535,32 +811,6 @@ export default function TeamLicensesSection({
               Disabled Users ({disabledUsers.length})
             </button>
           </div>
-
-          {statusTab === "disabled" && (
-            <div
-              style={{
-                padding: "6px 12px",
-                borderRadius: 8,
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
-                fontSize: 12,
-                color: "#334155",
-                display: "flex",
-                gap: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <span>
-                Total Licenses: <strong>{seatStats.totalLicenses}</strong>
-              </span>
-              <span>
-                Available Licenses: <strong>{seatStats.availableLicenses}</strong>
-              </span>
-              <span>
-                Disabled Users: <strong>{disabledUsers.length}</strong>
-              </span>
-            </div>
-          )}
         </div>
 
         <div style={{ overflowX: "auto" }}>
@@ -575,6 +825,8 @@ export default function TeamLicensesSection({
                 <th>Name</th>
                 <th>Email</th>
                 <th>Role</th>
+                <th>Reports To</th>
+                <th>Telephony &amp; Phone</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -583,6 +835,8 @@ export default function TeamLicensesSection({
               {visibleUsers.map((u) => {
                 const isEditing = editingUserId === u.id;
                 const isDisabled = u.is_active === false;
+                const mgr = u.reports_to ? userById.get(String(u.reports_to)) : null;
+                const telMode = normalizeTelephonyType(u.telephony_type);
 
                 return (
                   <tr key={u.id} style={{ background: isEditing ? "#f8fafc" : "#ffffff" }}>
@@ -592,34 +846,26 @@ export default function TeamLicensesSection({
                           aria-label="User ID"
                           value={editForm.user_id}
                           onChange={(e) => setEditForm((f) => ({ ...f, user_id: e.target.value }))}
-                          style={{
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            border: "1px solid #94a3b8",
-                            width: 125,
-                          }}
+                          style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #94a3b8", width: 110 }}
                         />
                       ) : (
                         <code>{u.user_id || "—"}</code>
                       )}
                     </td>
+
                     <td>
                       {isEditing ? (
                         <input
                           aria-label="Full Name"
                           value={editForm.full_name}
                           onChange={(e) => setEditForm((f) => ({ ...f, full_name: e.target.value }))}
-                          style={{
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            border: "1px solid #94a3b8",
-                            width: 155,
-                          }}
+                          style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #94a3b8", width: 140 }}
                         />
                       ) : (
                         <strong>{u.full_name || "—"}</strong>
                       )}
                     </td>
+
                     <td>
                       {isEditing ? (
                         <input
@@ -627,30 +873,23 @@ export default function TeamLicensesSection({
                           aria-label="Email"
                           value={editForm.email}
                           onChange={(e) => setEditForm((f) => ({ ...f, email: e.target.value }))}
-                          style={{
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            border: "1px solid #94a3b8",
-                            width: 195,
-                          }}
+                          style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #94a3b8", width: 175 }}
                         />
                       ) : (
                         u.email || "—"
                       )}
                     </td>
+
                     <td>
                       {isEditing ? (
                         <select
                           aria-label="Role"
                           value={editForm.role}
                           onChange={(e) => setEditForm((f) => ({ ...f, role: e.target.value }))}
-                          style={{
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            border: "1px solid #94a3b8",
-                          }}
+                          style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #94a3b8" }}
                         >
                           <option value="agent">agent</option>
+                          <option value="team_leader">team_leader</option>
                           <option value="supervisor">supervisor</option>
                           <option value="tenant_admin">tenant_admin</option>
                         </select>
@@ -658,6 +897,79 @@ export default function TeamLicensesSection({
                         <code>{u.role || "agent"}</code>
                       )}
                     </td>
+
+                    <td>
+                      {isEditing ? (
+                        <select
+                          aria-label="Reports To"
+                          value={editForm.reports_to || ""}
+                          onChange={(e) => setEditForm((f) => ({ ...f, reports_to: e.target.value }))}
+                          style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #94a3b8" }}
+                        >
+                          <option value="">Tenant Admin (Direct)</option>
+                          {editUserManagers.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.full_name || m.user_id || m.email} ({m.role})
+                            </option>
+                          ))}
+                        </select>
+                      ) : mgr ? (
+                        <span>
+                          {mgr.full_name || mgr.user_id || mgr.email}{" "}
+                          <small style={{ color: "#64748b" }}>({mgr.role})</small>
+                        </span>
+                      ) : u.role === "tenant_admin" ? (
+                        <span style={{ color: "#64748b" }}>Top</span>
+                      ) : (
+                        <span>Admin (Direct)</span>
+                      )}
+                    </td>
+
+                    <td>
+                      {isEditing ? (
+                        <div style={{ display: "grid", gap: 4 }}>
+                          <select
+                            aria-label="Telephony Mode"
+                            value={editForm.telephony_type}
+                            onChange={(e) =>
+                              setEditForm((f) => ({ ...f, telephony_type: e.target.value }))
+                            }
+                            style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid #94a3b8" }}
+                          >
+                            <option value="mobile">mobile</option>
+                            <option value="simple2call">simple2call</option>
+                          </select>
+                          <input
+                            type="tel"
+                            aria-label="Phone Number"
+                            placeholder={
+                              editForm.telephony_type === "simple2call"
+                                ? "Phone (required)"
+                                : "Phone (optional)"
+                            }
+                            value={editForm.phone_number}
+                            onChange={(e) =>
+                              setEditForm((f) => ({ ...f, phone_number: e.target.value }))
+                            }
+                            style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid #94a3b8", width: 130 }}
+                          />
+                          <input
+                            type="password"
+                            aria-label="New Password"
+                            placeholder="New password (optional)"
+                            value={editForm.password}
+                            onChange={(e) => setEditForm((f) => ({ ...f, password: e.target.value }))}
+                            style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid #94a3b8", width: 130 }}
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <code>{telMode}</code>
+                          {u.phone_number ? ` • ${u.phone_number}` : ""}
+                        </div>
+                      )}
+                    </td>
+
                     <td>
                       <span
                         style={{
@@ -672,6 +984,7 @@ export default function TeamLicensesSection({
                         {isDisabled ? "Disabled" : "Active"}
                       </span>
                     </td>
+
                     <td>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         {isEditing ? (
@@ -698,7 +1011,7 @@ export default function TeamLicensesSection({
                               onClick={() => handlePasswordReset(u)}
                               style={{ padding: "5px 9px", borderRadius: 6, cursor: "pointer" }}
                             >
-                              Reset Password
+                              Reset Email
                             </button>
                             <button
                               type="button"
@@ -775,7 +1088,7 @@ export default function TeamLicensesSection({
               })}
               {visibleUsers.length === 0 && (
                 <tr>
-                  <td colSpan="6" style={{ color: "#64748b" }}>
+                  <td colSpan="8" style={{ color: "#64748b" }}>
                     {statusTab === "disabled"
                       ? "No disabled users."
                       : "No active users found."}
