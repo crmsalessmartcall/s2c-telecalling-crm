@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { computeActiveSeats, getLicensePeriodState } from "@/app/api/admin/tenants/route";
+import {
+  isOfficialEmail,
+  normalizeTelephonyType,
+  validateTelephonyAndPhone,
+  validateReportingTarget,
+} from "@/lib/hierarchy";
 
 function normalizeUserId(raw) {
   return String(raw || "")
@@ -39,6 +45,8 @@ async function suggestNextUserId(supabase, desiredId) {
   return `${base.slice(0, 15)}${Date.now().toString().slice(-5)}`;
 }
 
+const VALID_TEAM_ROLES = new Set(["supervisor", "team_leader", "agent"]);
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -56,7 +64,9 @@ export async function GET(req) {
         supabase.from("tenants").select("*").eq("id", tenantId).single(),
         supabase
           .from("profiles")
-          .select("id, user_id, full_name, email, role, is_active, created_at")
+          .select(
+            "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
+          )
           .eq("tenant_id", tenantId)
           .order("created_at", { ascending: true }),
         supabase
@@ -69,7 +79,10 @@ export async function GET(req) {
     if (uErr) return NextResponse.json({ error: uErr.message }, { status: 400 });
 
     const activeSeats = await computeActiveSeats(supabase, tenantId);
-    const list = users || [];
+    const list = (users || []).map((u) => ({
+      ...u,
+      telephony_type: normalizeTelephonyType(u.telephony_type),
+    }));
     const usedLicenses = list.filter((u) => u.is_active).length;
     const nowMs = Date.now();
 
@@ -114,7 +127,7 @@ export async function POST(req) {
     const fullName = String(body.full_name || "").trim();
     const email = String(body.email || "").trim().toLowerCase();
     const password = String(body.password || "");
-    const role = body.role || "agent";
+    const role = String(body.role || "agent").trim();
     const humanUserId = normalizeUserId(body.user_id || body.username);
 
     if (!fullName || !email || !password || !humanUserId) {
@@ -135,8 +148,35 @@ export async function POST(req) {
         { status: 400 }
       );
     }
-    if (!["supervisor", "team_leader", "agent"].includes(role)) {
-      return NextResponse.json({ error: "Invalid user role" }, { status: 400 });
+    if (!VALID_TEAM_ROLES.has(role)) {
+      return NextResponse.json(
+        { error: "Invalid user role. Allowed roles: supervisor, team_leader, agent" },
+        { status: 400 }
+      );
+    }
+
+    const telCheck = validateTelephonyAndPhone(body.telephony_type, body.phone_number);
+    if (!telCheck.valid) {
+      return NextResponse.json({ error: telCheck.error }, { status: 400 });
+    }
+
+    const tenantId = caller.profile.tenant_id;
+
+    // Fetch existing tenant profiles to validate reporting hierarchy
+    const { data: tenantProfiles } = await supabase
+      .from("profiles")
+      .select("id, role, is_active")
+      .eq("tenant_id", tenantId);
+
+    const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
+    const defaultReportsTo =
+      body.reports_to !== undefined && body.reports_to !== ""
+        ? body.reports_to
+        : caller.profile.id;
+
+    const mgrCheck = validateReportingTarget(role, defaultReportsTo, profilesById, null);
+    if (!mgrCheck.valid) {
+      return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
     }
 
     const { data: dupUserId } = await supabase
@@ -156,19 +196,12 @@ export async function POST(req) {
       );
     }
 
-    const tenantId = caller.profile.tenant_id;
     const activeSeats = await computeActiveSeats(supabase, tenantId);
-
-    const { data: existingTenantUsers } = await supabase
-      .from("profiles")
-      .select("id, is_active")
-      .eq("tenant_id", tenantId);
-
-    const activeUsersCount = (existingTenantUsers || []).filter((u) => u.is_active).length;
+    const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
     if (activeUsersCount >= activeSeats) {
       return NextResponse.json(
         {
-          error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or ask Super Admin to add a license block.`,
+          error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or add a license block.`,
         },
         { status: 409 }
       );
@@ -206,6 +239,9 @@ export async function POST(req) {
         full_name: fullName,
         email,
         role,
+        reports_to: mgrCheck.reports_to,
+        telephony_type: telCheck.telephony_type,
+        phone_number: telCheck.phone_number,
         is_active: true,
       })
       .select()
@@ -237,6 +273,7 @@ export async function PATCH(req) {
     const profileRowId =
       body.id ||
       body.profile_id ||
+      body.user_id_pk ||
       (typeof body.is_active === "boolean" || body.action === "reset_password"
         ? body.user_id
         : null);
@@ -248,7 +285,9 @@ export async function PATCH(req) {
     const tenantId = caller.profile.tenant_id;
     const { data: target } = await supabase
       .from("profiles")
-      .select("id, tenant_id, user_id, email, is_active, role")
+      .select(
+        "id, tenant_id, user_id, full_name, email, is_active, role, reports_to, telephony_type, phone_number"
+      )
       .eq("id", profileRowId)
       .eq("tenant_id", tenantId)
       .maybeSingle();
@@ -257,12 +296,60 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "User not found in your tenant" }, { status: 404 });
     }
 
-    if ((body.id || body.profile_id) && typeof body.user_id === "string") {
+    if (body.action === "reset_password" || (typeof body.password === "string" && body.password)) {
+      const nextPassword = String(body.password || "");
+      if (nextPassword.length < 6) {
+        return NextResponse.json(
+          { error: "New password must be at least 6 characters" },
+          { status: 400 }
+        );
+      }
+
+      const { error: pwErr } = await supabase.auth.admin.updateUserById(profileRowId, {
+        password: nextPassword,
+      });
+      if (pwErr) {
+        return NextResponse.json({ error: pwErr.message }, { status: 400 });
+      }
+    }
+
+    if (typeof body.is_active === "boolean" && Object.keys(body).length <= 3) {
+      if (body.is_active && !target.is_active) {
+        const activeSeats = await computeActiveSeats(supabase, tenantId);
+        const { data: members } = await supabase
+          .from("profiles")
+          .select("id, is_active")
+          .eq("tenant_id", tenantId);
+        const activeUsersCount = (members || []).filter((m) => m.is_active).length;
+
+        if (activeUsersCount >= activeSeats) {
+          return NextResponse.json(
+            {
+              error: `Cannot activate user: all ${activeSeats} active seat(s) are currently in use. Disable another user first or request more seats.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
+
+      const { data: updated, error: updErr } = await supabase
+        .from("profiles")
+        .update({ is_active: body.is_active })
+        .eq("id", profileRowId)
+        .eq("tenant_id", tenantId)
+        .select()
+        .single();
+
+      if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
+      return NextResponse.json({ user: updated });
+    }
+
+    const updates = {};
+
+    if (typeof body.user_id === "string" && body.user_id.trim()) {
       const nextUserId = normalizeUserId(body.user_id);
       const formatErr = validateUserIdFormat(nextUserId);
-      if (formatErr) {
-        return NextResponse.json({ error: formatErr }, { status: 400 });
-      }
+      if (formatErr) return NextResponse.json({ error: formatErr }, { status: 400 });
 
       const { data: conflict } = await supabase
         .from("profiles")
@@ -281,67 +368,89 @@ export async function PATCH(req) {
           { status: 409 }
         );
       }
-
-      const { data: updatedUser, error: idErr } = await supabase
-        .from("profiles")
-        .update({ user_id: nextUserId })
-        .eq("id", profileRowId)
-        .eq("tenant_id", tenantId)
-        .select()
-        .single();
-
-      if (idErr) return NextResponse.json({ error: idErr.message }, { status: 400 });
-      return NextResponse.json({ user: updatedUser });
+      updates.user_id = nextUserId;
     }
 
-    if (body.action === "reset_password" || typeof body.password === "string") {
-      const nextPassword = String(body.password || "");
-      if (nextPassword.length < 6) {
-        return NextResponse.json(
-          { error: "New password must be at least 6 characters" },
-          { status: 400 }
-        );
+    if (typeof body.full_name === "string" && body.full_name.trim()) {
+      updates.full_name = body.full_name.trim();
+    }
+
+    if (typeof body.email === "string" && body.email.trim()) {
+      const cleanEmail = body.email.trim().toLowerCase();
+      const nextRoleForCheck = body.role || target.role;
+      if (nextRoleForCheck === "tenant_admin") {
+        const officialCheck = isOfficialEmail(cleanEmail);
+        if (!officialCheck.valid) {
+          return NextResponse.json({ error: officialCheck.reason }, { status: 400 });
+        }
       }
-
-      const { error: pwErr } = await supabase.auth.admin.updateUserById(profileRowId, {
-        password: nextPassword,
-      });
-
-      if (pwErr) {
-        return NextResponse.json({ error: pwErr.message }, { status: 400 });
+      if (cleanEmail !== String(target.email || "").toLowerCase()) {
+        const { error: authEmailErr } = await supabase.auth.admin.updateUserById(profileRowId, {
+          email: cleanEmail,
+          email_confirm: true,
+        });
+        if (authEmailErr) {
+          return NextResponse.json({ error: authEmailErr.message }, { status: 400 });
+        }
       }
+      updates.email = cleanEmail;
+    }
 
+    const nextRole =
+      typeof body.role === "string" && body.role.trim() ? body.role.trim() : target.role;
+    if (nextRole !== target.role) {
+      if (!["tenant_admin", "supervisor", "team_leader", "agent"].includes(nextRole)) {
+        return NextResponse.json({ error: "Invalid role specified" }, { status: 400 });
+      }
+      updates.role = nextRole;
+    }
+
+    if ("reports_to" in body) {
+      const { data: tenantProfiles } = await supabase
+        .from("profiles")
+        .select("id, role")
+        .eq("tenant_id", tenantId);
+      const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
+      const mgrCheck = validateReportingTarget(
+        nextRole,
+        body.reports_to || null,
+        profilesById,
+        profileRowId
+      );
+      if (!mgrCheck.valid) {
+        return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
+      }
+      updates.reports_to = mgrCheck.reports_to;
+    }
+
+    if ("telephony_type" in body || "phone_number" in body) {
+      const rawTelType =
+        "telephony_type" in body ? body.telephony_type : target.telephony_type;
+      const rawPhone =
+        "phone_number" in body ? body.phone_number : target.phone_number;
+      const telCheck = validateTelephonyAndPhone(rawTelType, rawPhone);
+      if (!telCheck.valid) {
+        return NextResponse.json({ error: telCheck.error }, { status: 400 });
+      }
+      updates.telephony_type = telCheck.telephony_type;
+      updates.phone_number = telCheck.phone_number;
+    }
+
+    if (typeof body.is_active === "boolean") {
+      updates.is_active = body.is_active;
+    }
+
+    if (Object.keys(updates).length === 0 && body.action === "reset_password") {
       return NextResponse.json({ ok: true, password_reset: true, id: profileRowId });
     }
 
-    if (typeof body.is_active !== "boolean") {
-      return NextResponse.json(
-        { error: "Provide boolean is_active, user_id, or a new password" },
-        { status: 400 }
-      );
+    if (Object.keys(updates).length === 0) {
+      return NextResponse.json({ error: "No valid update fields provided" }, { status: 400 });
     }
 
-    if (body.is_active && !target.is_active) {
-      const activeSeats = await computeActiveSeats(supabase, tenantId);
-      const { data: members } = await supabase
-        .from("profiles")
-        .select("id, is_active")
-        .eq("tenant_id", tenantId);
-      const activeUsersCount = (members || []).filter((m) => m.is_active).length;
-
-      if (activeUsersCount >= activeSeats) {
-        return NextResponse.json(
-          {
-            error: `Cannot activate user: all ${activeSeats} active seat(s) are currently in use. Disable another user first or request more seats.`,
-          },
-          { status: 409 }
-        );
-      }
-    }
-
-    const { data: updated, error: updErr } = await supabase
+    const { data: updatedUser, error: updErr } = await supabase
       .from("profiles")
-      .update({ is_active: body.is_active })
+      .update(updates)
       .eq("id", profileRowId)
       .eq("tenant_id", tenantId)
       .select()
@@ -349,7 +458,7 @@ export async function PATCH(req) {
 
     if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
 
-    return NextResponse.json({ user: updated });
+    return NextResponse.json({ ok: true, user: updatedUser });
   } catch (err) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
