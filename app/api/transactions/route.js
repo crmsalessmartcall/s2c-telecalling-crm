@@ -11,12 +11,8 @@ const VIEW_ROLES = new Set([
   "billing_admin",
 ]);
 
-const APPROVER_ROLES = new Set([
-  "super_admin",
-  "tenant_admin",
-  "billing",
-  "billing_admin",
-]);
+// Only Super Admin (and future Billing profile under Super Admin) can approve/reject
+const APPROVER_ROLES = new Set(["super_admin", "billing", "billing_admin"]);
 
 const REQUEST_ROLES = new Set([
   "super_admin",
@@ -28,13 +24,22 @@ const REQUEST_ROLES = new Set([
 
 const DURATION_TIERS = [1, 3, 6, 12];
 
-// Per-user monthly rates in INR by seat bracket and billing duration (months)
 const PRICING_MATRIX = [
   { minUsers: 1, maxUsers: 9, label: "1–9 Users", rates: { 1: 1000, 3: 900, 6: 800, 12: 700 } },
   { minUsers: 10, maxUsers: 49, label: "10–49 Users", rates: { 1: 950, 3: 850, 6: 750, 12: 650 } },
   { minUsers: 50, maxUsers: 99, label: "50–99 Users", rates: { 1: 900, 3: 800, 6: 700, 12: 600 } },
   { minUsers: 100, maxUsers: Infinity, label: "100+ Users", rates: { 1: 800, 3: 750, 6: 650, 12: 550 } },
 ];
+
+function normalizePan(val) {
+  const cleaned = String(val || "").trim().toUpperCase();
+  return cleaned ? cleaned.slice(0, 15) : "";
+}
+
+function normalizeGstin(val) {
+  const cleaned = String(val || "").trim().toUpperCase();
+  return cleaned ? cleaned.slice(0, 20) : "";
+}
 
 export function calculateLicenseQuote(seatsCount, monthsCount) {
   const seats = Math.max(1, Math.floor(Number(seatsCount || 1)));
@@ -48,7 +53,6 @@ export function calculateLicenseQuote(seatsCount, monthsCount) {
   if (DURATION_TIERS.includes(months)) {
     ratePerUserPerMonth = bracket.rates[months];
   } else {
-    // Interpolate smoothly across nearest slab if a custom month count is entered
     const lowerSlab =
       [...DURATION_TIERS].reverse().find((m) => m <= months) || 1;
     const upperSlab = DURATION_TIERS.find((m) => m >= months) || 12;
@@ -85,10 +89,37 @@ export function calculateLicenseQuote(seatsCount, monthsCount) {
 }
 
 function resolveTenantId(profile, requestedTenantId) {
-  if (profile.role === "super_admin" || profile.role === "billing" || profile.role === "billing_admin") {
-    return requestedTenantId || profile.tenant_id || null;
+  if (
+    profile.role === "super_admin" ||
+    profile.role === "billing" ||
+    profile.role === "billing_admin"
+  ) {
+    return requestedTenantId || null;
   }
   return profile.tenant_id || null;
+}
+
+async function attachFreshProofUrls(supabase, rows = []) {
+  const enriched = [];
+  for (const tx of rows) {
+    const proofPath = tx?.metadata?.proof_path || tx?.proof_path || "";
+    if (!proofPath) {
+      enriched.push(tx);
+      continue;
+    }
+    const { data: signed } = await supabase.storage
+      .from("payment-proofs")
+      .createSignedUrl(proofPath, 60 * 60 * 6);
+    enriched.push({
+      ...tx,
+      metadata: {
+        ...(tx.metadata || {}),
+        proof_path: proofPath,
+        proof_url: signed?.signedUrl || tx?.metadata?.proof_url || "",
+      },
+    });
+  }
+  return enriched;
 }
 
 async function applySeatLicenseGrant(
@@ -96,11 +127,12 @@ async function applySeatLicenseGrant(
   tenantId,
   seatsAdded,
   durationDays,
-  reasonText
+  reasonText,
+  taxDetails = {}
 ) {
   const { data: tenant, error: tenantFetchErr } = await supabase
     .from("tenants")
-    .select("id, max_licenses, license_type, status")
+    .select("id, max_licenses, license_type, status, pan_number, gstin")
     .eq("id", tenantId)
     .single();
 
@@ -130,13 +162,21 @@ async function applySeatLicenseGrant(
     return { error: periodErr.message };
   }
 
+  const tenantUpdatePayload = {
+    max_licenses: nextMax,
+    license_type: "paid",
+    status: "active",
+  };
+  if (taxDetails.pan_number) {
+    tenantUpdatePayload.pan_number = taxDetails.pan_number;
+  }
+  if (taxDetails.gstin) {
+    tenantUpdatePayload.gstin = taxDetails.gstin;
+  }
+
   const { data: updatedTenant, error: tenantUpdErr } = await supabase
     .from("tenants")
-    .update({
-      max_licenses: nextMax,
-      license_type: "paid",
-      status: "active",
-    })
+    .update(tenantUpdatePayload)
     .eq("id", tenantId)
     .select("*")
     .single();
@@ -196,11 +236,17 @@ export async function GET(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const rowsWithProofUrls = await attachFreshProofUrls(supabase, data || []);
+    const pendingCount = rowsWithProofUrls.filter(
+      (t) => t.status === "pending"
+    ).length;
+
     return NextResponse.json({
       ok: true,
       pricing_matrix: PRICING_MATRIX,
       can_approve: APPROVER_ROLES.has(caller.profile.role),
-      transactions: data || [],
+      pending_count: pendingCount,
+      transactions: rowsWithProofUrls,
     });
   } catch (err) {
     return NextResponse.json(
@@ -223,13 +269,13 @@ export async function POST(req) {
 
     if (!REQUEST_ROLES.has(caller.profile.role)) {
       return NextResponse.json(
-        { error: "Not authorized to submit license requests." },
+        { error: "Not authorized to submit license payment requests." },
         { status: 403 }
       );
     }
 
     const body = await req.json().catch(() => ({}));
-    const tenantId = resolveTenantId(caller.profile, body.tenant_id);
+    const tenantId = body.tenant_id || caller.profile.tenant_id || null;
     if (!tenantId) {
       return NextResponse.json(
         { error: "tenant_id is required." },
@@ -237,11 +283,18 @@ export async function POST(req) {
       );
     }
 
+    const { data: tenantRow } = await supabase
+      .from("tenants")
+      .select("id, name, company_name, pan_number, gstin")
+      .eq("id", tenantId)
+      .maybeSingle();
+
     const seatsAdded = Number(body.seats_added ?? body.users_count ?? 0);
     const months = Number(body.months ?? 0);
     const durationDays =
       months > 0 ? Math.round(months * 30) : Number(body.duration_days || 30);
-    const effectiveMonths = months > 0 ? months : Math.max(1, Math.round(durationDays / 30));
+    const effectiveMonths =
+      months > 0 ? months : Math.max(1, Math.round(durationDays / 30));
 
     if (!Number.isInteger(seatsAdded) || seatsAdded <= 0 || seatsAdded > 5000) {
       return NextResponse.json(
@@ -264,24 +317,38 @@ export async function POST(req) {
       .trim()
       .toLowerCase();
     const referenceNote = String(body.reference_note || body.utr || "").trim();
+    const proofPath = String(body.proof_path || "").trim();
+    const proofName = String(body.proof_name || "").trim();
+    const proofType = String(body.proof_type || "").trim();
+    const proofUrl = String(body.proof_url || "").trim();
+    const panNumber =
+      normalizePan(body.pan_number) || normalizePan(tenantRow?.pan_number);
+    const gstin =
+      normalizeGstin(body.gstin) || normalizeGstin(tenantRow?.gstin);
 
     if (!referenceNote) {
       return NextResponse.json(
-        { error: "Please enter a UTR / payment reference number for validation." },
+        { error: "Please enter a UTR / NEFT / UPI reference number." },
         { status: 400 }
       );
     }
 
-    // Always submit as 'pending' so Tenant Admin / Approver validates before seats are granted
     const status = "pending";
     const planCode = `${seatsAdded}u_${effectiveMonths}m_${quote.rate_per_user_per_month_rupees}inr`;
     const orderId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const invoiceNumber = `INV-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
 
     const metaPayload = {
-      mode: "manual_approval_required",
+      mode: "super_admin_approval_required",
+      tenant_name: tenantRow?.name || tenantRow?.company_name || tenantId,
+      pan_number: panNumber || null,
+      gstin: gstin || null,
       payment_method: paymentMethod,
       reference_note: referenceNote,
+      proof_path: proofPath || null,
+      proof_name: proofName || null,
+      proof_type: proofType || null,
+      proof_url: proofUrl || null,
       months: effectiveMonths,
       rate_per_user_per_month_rupees: quote.rate_per_user_per_month_rupees,
       slab_label: quote.slab_label,
@@ -307,46 +374,35 @@ export async function POST(req) {
       currency: "INR",
       status,
       paid_at: null,
+      proof_path: proofPath || null,
+      proof_name: proofName || null,
+      proof_type: proofType || null,
+      pan_number: panNumber || null,
+      gstin: gstin || null,
+      metadata: metaPayload,
     };
 
-    let txResult = await supabase
+    const { data: createdTx, error: insErr } = await supabase
       .from("transactions")
-      .insert({
-        ...baseInsert,
-        metadata: metaPayload,
-      })
+      .insert(baseInsert)
       .select("*")
       .single();
 
-    if (
-      txResult.error &&
-      /column .*metadata/i.test(txResult.error.message || "")
-    ) {
-      txResult = await supabase
-        .from("transactions")
-        .insert(baseInsert)
-        .select("*")
-        .single();
-    }
-
-    if (txResult.error) {
-      return NextResponse.json(
-        { error: txResult.error.message },
-        { status: 400 }
-      );
+    if (insErr) {
+      return NextResponse.json({ error: insErr.message }, { status: 400 });
     }
 
     return NextResponse.json(
       {
         ok: true,
-        transaction: txResult.data,
+        transaction: createdTx,
         quote,
       },
       { status: 201 }
     );
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to submit license request." },
+      { error: err?.message || "Failed to submit payment request." },
       { status: 500 }
     );
   }
@@ -363,9 +419,13 @@ export async function PATCH(req) {
       );
     }
 
+    // Strictly Super Admin (or future Billing role under Super Admin)
     if (!APPROVER_ROLES.has(caller.profile.role)) {
       return NextResponse.json(
-        { error: "Only Tenant Admin, Super Admin, or Billing can validate/approve payments." },
+        {
+          error:
+            "Only Super Admin can approve or reject license payments. Tenant Admin cannot self-approve.",
+        },
         { status: 403 }
       );
     }
@@ -376,7 +436,10 @@ export async function PATCH(req) {
 
     if (!transactionId || !["approve", "reject"].includes(action)) {
       return NextResponse.json(
-        { error: "transaction_id and valid action ('approve' or 'reject') are required." },
+        {
+          error:
+            "transaction_id and valid action ('approve' or 'reject') are required.",
+        },
         { status: 400 }
       );
     }
@@ -394,20 +457,9 @@ export async function PATCH(req) {
       );
     }
 
-    if (
-      caller.profile.role === "tenant_admin" &&
-      caller.profile.tenant_id &&
-      String(tx.tenant_id) !== String(caller.profile.tenant_id)
-    ) {
-      return NextResponse.json(
-        { error: "Cannot approve transactions outside your tenant." },
-        { status: 403 }
-      );
-    }
-
     if (tx.status === "paid") {
       return NextResponse.json(
-        { error: "This transaction is already approved and paid." },
+        { error: "This payment is already approved." },
         { status: 400 }
       );
     }
@@ -422,7 +474,9 @@ export async function PATCH(req) {
             rejected_by: caller.profile.id,
             rejected_by_email: caller.profile.email || null,
             rejected_at: new Date().toISOString(),
-            rejection_reason: String(body.reason || "").trim() || "Payment verification declined",
+            rejection_reason:
+              String(body.reason || "").trim() ||
+              "Payment proof / UTR could not be verified",
           },
         })
         .eq("id", tx.id)
@@ -445,10 +499,14 @@ export async function PATCH(req) {
     const invoiceNumber =
       tx.metadata?.invoice_number ||
       `INV-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
+    const panNumber = normalizePan(tx.pan_number || tx.metadata?.pan_number);
+    const gstin = normalizeGstin(tx.gstin || tx.metadata?.gstin);
 
     const updatedMeta = {
       ...(tx.metadata || {}),
       invoice_number: invoiceNumber,
+      pan_number: panNumber || null,
+      gstin: gstin || null,
       approved_by: caller.profile.id,
       approved_by_email: caller.profile.email || null,
       approved_by_role: caller.profile.role || null,
@@ -457,46 +515,31 @@ export async function PATCH(req) {
       gst_rate_percent: 18,
     };
 
-    let approvedRes = await supabase
+    const { data: approvedTx, error: appErr } = await supabase
       .from("transactions")
       .update({
         status: "paid",
         paid_at: nowIso,
+        pan_number: panNumber || null,
+        gstin: gstin || null,
         metadata: updatedMeta,
       })
       .eq("id", tx.id)
       .select("*")
       .single();
 
-    if (
-      approvedRes.error &&
-      /column .*metadata/i.test(approvedRes.error.message || "")
-    ) {
-      approvedRes = await supabase
-        .from("transactions")
-        .update({
-          status: "paid",
-          paid_at: nowIso,
-        })
-        .eq("id", tx.id)
-        .select("*")
-        .single();
+    if (appErr) {
+      return NextResponse.json({ error: appErr.message }, { status: 400 });
     }
 
-    if (approvedRes.error) {
-      return NextResponse.json(
-        { error: approvedRes.error.message },
-        { status: 400 }
-      );
-    }
-
-    const reasonText = `Approved Payment (${tx.gateway || "manual"}) +${seatsAdded} seats, ${durationDays}d · Inv: ${invoiceNumber}`;
+    const reasonText = `Super Admin Approved (${tx.gateway || "manual"}) +${seatsAdded} seats, ${durationDays}d · Inv: ${invoiceNumber}`;
     const grant = await applySeatLicenseGrant(
       supabase,
       tx.tenant_id,
       seatsAdded,
       durationDays,
-      reasonText
+      reasonText,
+      { pan_number: panNumber, gstin }
     );
 
     if (grant.error) {
@@ -505,7 +548,7 @@ export async function PATCH(req) {
 
     return NextResponse.json({
       ok: true,
-      transaction: approvedRes.data,
+      transaction: approvedTx,
       license_update: grant,
     });
   } catch (err) {
