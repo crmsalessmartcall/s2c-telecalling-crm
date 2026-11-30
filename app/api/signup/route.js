@@ -7,6 +7,38 @@ export const dynamic = "force-dynamic";
 const TRIAL_SEATS = 5;
 const TRIAL_DAYS = 15;
 
+function buildCandidateUserId(adminName, companyName) {
+  const baseRaw = `${adminName || ""}_${companyName || ""}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const padded = (baseRaw || "tenant_admin").padEnd(5, "_");
+  return padded.slice(0, 16);
+}
+
+async function resolveUniqueAdminUserId(supabase, adminName, companyName) {
+  const base = buildCandidateUserId(adminName, companyName);
+  const { data: similar } = await supabase
+    .from("profiles")
+    .select("user_id")
+    .ilike("user_id", `${base}%`);
+
+  const taken = new Set(
+    (similar || []).map((r) => String(r.user_id || "").trim().toLowerCase())
+  );
+
+  if (!taken.has(base) && base.length >= 4) return base;
+
+  for (let i = 1; i <= 9999; i += 1) {
+    const suffix = `_${i}`;
+    const candidate = `${base.slice(0, 20 - suffix.length)}${suffix}`;
+    if (!taken.has(candidate) && candidate.length >= 4) {
+      return candidate;
+    }
+  }
+  return `admin_${Date.now().toString().slice(-8)}`;
+}
+
 export async function POST(req) {
   try {
     const supabase = getServiceSupabase();
@@ -31,7 +63,6 @@ export async function POST(req) {
       );
     }
 
-    // Enforce official/work email only for Tenant Admin
     const emailCheck = isOfficialEmail(adminEmail);
     if (!emailCheck.valid) {
       return NextResponse.json({ error: emailCheck.reason }, { status: 400 });
@@ -49,6 +80,8 @@ export async function POST(req) {
         { status: 409 }
       );
     }
+
+    const adminUserId = await resolveUniqueAdminUserId(supabase, adminName, companyName);
 
     const startsAt = new Date();
     const endsAt = new Date(startsAt.getTime() + TRIAL_DAYS * 24 * 60 * 60 * 1000);
@@ -78,7 +111,6 @@ export async function POST(req) {
       reason: `15-day free trial (${TRIAL_SEATS} seats)`,
     });
 
-    // Create unconfirmed user so they must verify their official email first
     const { data: authData, error: authErr } = await supabase.auth.admin.createUser({
       email: adminEmail,
       password: adminPassword,
@@ -101,12 +133,13 @@ export async function POST(req) {
       .insert({
         id: authData.user.id,
         tenant_id: tenant.id,
+        user_id: adminUserId,
         full_name: adminName,
         email: adminEmail,
         role: "tenant_admin",
         telephony_type: "mobile",
         phone_number: null,
-        is_active: false, // Activated once email verification is confirmed
+        is_active: false,
       })
       .select()
       .single();
@@ -132,6 +165,7 @@ export async function POST(req) {
         },
         admin: {
           id: profile.id,
+          user_id: profile.user_id,
           email: profile.email,
           full_name: profile.full_name,
           is_active: profile.is_active,
