@@ -16,6 +16,7 @@ import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import ProfileSection from "@/app/components/ProfileSection";
+import TransactionSection from "@/app/components/TransactionSection";
 
 const ROLE_ACCESS = {
   super_admin: [
