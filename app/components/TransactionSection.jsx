@@ -19,19 +19,19 @@ const PRICING_SLABS = [
 
 const APPROVER_ROLES = new Set(["super_admin", "billing", "billing_admin"]);
 
-// Update these payment details for your organization
 const PAYMENT_DESTINATIONS = {
   neft: {
-    accountName: "Simple2Call / S2C Telecalling CRM",
-    bankName: "HDFC Bank",
-    accountNumber: "50200012345678",
-    ifsc: "HDFC0000240",
-    accountType: "Current Account",
+    accountName: "Mr. Sachin Subhash Waghmare",
+    accountNumber: "10060571752",
+    ifsc: "IDFB0040112",
+    swift: "IDFBINBBMUM",
+    bankName: "IDFC FIRST",
+    branch: "Thane Branch",
   },
   upi: {
-    upiId: "simple2call@okhdfcbank",
-    upiNumber: "+91 98223 34455",
-    payeeName: "Simple2Call",
+    payeeName: "Mr. Sachin Subhash Waghmare",
+    upiId: "mesachin38-1@oksbi",
+    upiNumber: "+91 8452066097",
   },
 };
 
@@ -81,6 +81,14 @@ function formatINR(amount = 0) {
   }
 }
 
+function getTenantLabel(tx) {
+  return (
+    tx?.tenant_name ||
+    tx?.metadata?.tenant_name ||
+    (tx?.tenant_id ? `Tenant (${String(tx.tenant_id).slice(0, 8)})` : "Unknown Tenant")
+  );
+}
+
 export default function TransactionSection({
   session,
   profile,
@@ -101,6 +109,9 @@ export default function TransactionSection({
   const [uploadingProof, setUploadingProof] = useState(false);
 
   const [transactions, setTransactions] = useState([]);
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [actionId, setActionId] = useState("");
@@ -120,6 +131,28 @@ export default function TransactionSection({
     () => (transactions || []).filter((t) => t.status === "pending"),
     [transactions]
   );
+
+  const filteredTransactions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return (transactions || []).filter((tx) => {
+      if (statusFilter !== "all" && tx.status !== statusFilter) return false;
+      if (!q) return true;
+      const haystack = [
+        getTenantLabel(tx),
+        tx.gateway_order_id,
+        tx.id,
+        tx.metadata?.reference_note,
+        tx.gateway_payment_id,
+        tx.pan_number,
+        tx.gstin,
+        tx.proof_name,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [transactions, statusFilter, searchQuery]);
 
   const loadTransactions = useCallback(async () => {
     if (!session?.access_token) return;
@@ -245,7 +278,7 @@ export default function TransactionSection({
       onNotify?.(
         `Payment submitted (${quote.users} users · ${quote.months} mo · ${formatINR(
           quote.totalAmount
-        )}). Awaiting Super Admin verification & approval.`
+        )}). Seats are NOT added yet — awaiting Super Admin approval.`
       );
       await loadTransactions();
     } finally {
@@ -288,7 +321,9 @@ export default function TransactionSection({
         setActiveInvoiceTx(updatedTx);
         setPreviewProofTx(null);
         onNotify?.(
-          `Payment approved! Added +${updatedTx.seats_added} user licenses & generated Auto Invoice.`
+          `Approved payment for ${getTenantLabel(updatedTx)}! Added +${
+            updatedTx.seats_added
+          } user licenses & generated receipt.`
         );
       } else {
         onNotify?.(`Payment request ${action}ed.`);
@@ -303,7 +338,7 @@ export default function TransactionSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* Super Admin Notification Banner for Pending Payments */}
+      {/* Structured Super Admin Pending Verification Panel */}
       {canApprove && pendingTransactions.length > 0 && (
         <div
           style={{
@@ -312,96 +347,114 @@ export default function TransactionSection({
             background: "#fffbeb",
             border: "2px solid #f59e0b",
             display: "grid",
-            gap: 8,
+            gap: 10,
           }}
         >
           <strong style={{ color: "#92400e", fontSize: 15 }}>
-            🔔 Payment Verification Alert: {pendingTransactions.length}{" "}
-            pending payment(s) received — please review proof/UTR and approve
-            to add user licenses.
+            🔔 Pending Payment Verification ({pendingTransactions.length} awaiting
+            approval) — review tenant, UTR, and attachment before adding
+            licenses.
           </strong>
-          <div style={{ display: "grid", gap: 6, fontSize: 13, color: "#78350f" }}>
-            {pendingTransactions.map((pt) => (
-              <div
-                key={pt.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 8,
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  background: "#ffffff",
-                  border: "1px solid #fde68a",
-                }}
-              >
-                <div>
-                  <strong>
-                    {pt.metadata?.tenant_name || `Tenant (${pt.tenant_id})`}
-                  </strong>{" "}
-                  — +{pt.seats_added} users ({pt.duration_days}d) ·{" "}
-                  <strong>{formatINR(Number(pt.amount || 0) / 100)}</strong> · UTR:{" "}
-                  <code>
-                    {pt.metadata?.reference_note || pt.gateway_payment_id || "—"}
-                  </code>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  {pt.metadata?.proof_url && (
+
+          <div style={{ display: "grid", gap: 8 }}>
+            {pendingTransactions.map((pt) => {
+              const proofUrl = pt.proof_url || pt.metadata?.proof_url || "";
+              const proofName = pt.proof_name || pt.metadata?.proof_name || "";
+              return (
+                <div
+                  key={pt.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "#ffffff",
+                    border: "1px solid #fde68a",
+                    fontSize: 13,
+                  }}
+                >
+                  <div style={{ display: "grid", gap: 2 }}>
+                    <div>
+                      <strong style={{ color: "#0f172a" }}>
+                        Tenant: {getTenantLabel(pt)}
+                      </strong>{" "}
+                      · +{pt.seats_added} users ({pt.duration_days}d) ·{" "}
+                      <strong>{formatINR(Number(pt.amount || 0) / 100)}</strong>
+                    </div>
+                    <div style={{ fontSize: 12, color: "#475569" }}>
+                      Mode: <code>{pt.gateway}</code> · UTR:{" "}
+                      <code>
+                        {pt.metadata?.reference_note || pt.gateway_payment_id || "—"}
+                      </code>{" "}
+                      · Attachment:{" "}
+                      {proofName ? (
+                        <strong>{proofName}</strong>
+                      ) : (
+                        <span>No file attached</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {proofUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewProofTx(pt)}
+                        style={{
+                          padding: "5px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #0284c7",
+                          background: "#f0f9ff",
+                          color: "#0369a1",
+                          fontWeight: 700,
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        View Proof
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setPreviewProofTx(pt)}
+                      disabled={actionId === pt.id}
+                      onClick={() => handleApprovalAction(pt.id, "approve")}
                       style={{
-                        padding: "4px 10px",
-                        borderRadius: 5,
-                        border: "1px solid #0284c7",
-                        background: "#f0f9ff",
-                        color: "#0369a1",
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #15803d",
+                        background: "#16a34a",
+                        color: "#ffffff",
                         fontWeight: 700,
                         fontSize: 12,
                         cursor: "pointer",
                       }}
                     >
-                      View Proof
+                      {actionId === pt.id ? "Approving..." : "Approve & Add Seats"}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={actionId === pt.id}
-                    onClick={() => handleApprovalAction(pt.id, "approve")}
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 5,
-                      border: "1px solid #15803d",
-                      background: "#16a34a",
-                      color: "#ffffff",
-                      fontWeight: 700,
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {actionId === pt.id ? "Approving..." : "Approve & Add Seats"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={actionId === pt.id}
-                    onClick={() => handleApprovalAction(pt.id, "reject")}
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 5,
-                      border: "1px solid #dc2626",
-                      background: "#ffffff",
-                      color: "#dc2626",
-                      fontWeight: 700,
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Reject
-                  </button>
+                    <button
+                      type="button"
+                      disabled={actionId === pt.id}
+                      onClick={() => handleApprovalAction(pt.id, "reject")}
+                      style={{
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #dc2626",
+                        background: "#ffffff",
+                        color: "#dc2626",
+                        fontWeight: 700,
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Reject
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -433,18 +486,24 @@ export default function TransactionSection({
             🏦 NEFT / Bank Transfer Details
           </strong>
           <div>
-            <strong>Beneficiary:</strong> {PAYMENT_DESTINATIONS.neft.accountName}
+            <strong>Name:</strong> {PAYMENT_DESTINATIONS.neft.accountName}
           </div>
           <div>
-            <strong>Bank &amp; Type:</strong> {PAYMENT_DESTINATIONS.neft.bankName} (
-            {PAYMENT_DESTINATIONS.neft.accountType})
-          </div>
-          <div>
-            <strong>Account No:</strong>{" "}
+            <strong>Account Number:</strong>{" "}
             <code>{PAYMENT_DESTINATIONS.neft.accountNumber}</code>
           </div>
           <div>
-            <strong>IFSC Code:</strong> <code>{PAYMENT_DESTINATIONS.neft.ifsc}</code>
+            <strong>IFSC:</strong> <code>{PAYMENT_DESTINATIONS.neft.ifsc}</code>
+          </div>
+          <div>
+            <strong>SWIFT Code:</strong>{" "}
+            <code>{PAYMENT_DESTINATIONS.neft.swift}</code>
+          </div>
+          <div>
+            <strong>Bank Name:</strong> {PAYMENT_DESTINATIONS.neft.bankName}
+          </div>
+          <div>
+            <strong>Branch:</strong> {PAYMENT_DESTINATIONS.neft.branch}
           </div>
         </div>
 
@@ -459,7 +518,7 @@ export default function TransactionSection({
           }}
         >
           <strong style={{ fontSize: 14, color: "#0f172a" }}>
-            📱 UPI ID &amp; UPI Number
+            📱 UPI Payment Details
           </strong>
           <div>
             <strong>Payee Name:</strong> {PAYMENT_DESTINATIONS.upi.payeeName}
@@ -472,7 +531,7 @@ export default function TransactionSection({
             <code>{PAYMENT_DESTINATIONS.upi.upiNumber}</code>
           </div>
           <div style={{ color: "#64748b", fontSize: 12 }}>
-            Share UTR / transaction ID and upload screenshot or NEFT PDF below.
+            After paying, enter UTR / transaction ID and upload screenshot or NEFT PDF below.
           </div>
         </div>
       </div>
@@ -502,7 +561,7 @@ export default function TransactionSection({
               License Calculator &amp; Payment Submission
             </h3>
             <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
-              Enter users and duration to auto-calculate price. Once submitted with proof, Super Admin verifies and approves seats.
+              Licenses are NOT added automatically on submission — seats and receipt are granted only after Super Admin approval.
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
@@ -670,7 +729,7 @@ export default function TransactionSection({
               )}
               {uploadedProof && (
                 <span style={{ fontSize: 11, color: "#15803d" }}>
-                  Attached: {uploadedProof.proof_name}
+                  Uploaded: {uploadedProof.proof_name}
                 </span>
               )}
             </label>
@@ -731,7 +790,7 @@ export default function TransactionSection({
               lineHeight: 1.45,
             }}
           >
-            <strong>GST Disclaimer:</strong> GST is additional on this pricing. Currently we are not collecting GST, so a GST invoice is not provided yet (only a standard non-GST invoice is generated upon Super Admin approval). Once GST billing starts, an additional <strong>18% GST</strong> will apply and a GST invoice will be issued.
+            <strong>GST Disclaimer:</strong> GST is additional on this pricing. Currently we are not collecting GST, so a GST invoice is not provided yet (only a standard receipt/invoice is generated once approved). Once GST billing starts, an additional <strong>18% GST</strong> will apply and a GST invoice will be issued.
           </div>
         </form>
 
@@ -751,7 +810,7 @@ export default function TransactionSection({
         )}
       </div>
 
-      {/* Transactions & Approval Table */}
+      {/* Structured Transactions Queue (Search + Status Filter + Tenant + Proof + Receipt) */}
       <div
         style={{
           padding: 20,
@@ -767,24 +826,59 @@ export default function TransactionSection({
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
           }}
         >
-          <h4 style={{ margin: 0, fontSize: 15 }}>Transactions &amp; Approval Queue</h4>
-          <button
-            type="button"
-            onClick={loadTransactions}
-            disabled={loading}
-            style={{
-              padding: "6px 12px",
-              borderRadius: 6,
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
+          <h4 style={{ margin: 0, fontSize: 15 }}>
+            Transactions &amp; Verification Queue ({filteredTransactions.length})
+          </h4>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              type="text"
+              placeholder="Search tenant, UTR, order..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                fontSize: 12,
+                minWidth: 190,
+              }}
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                fontSize: 12,
+              }}
+            >
+              <option value="all">All Statuses ({transactions.length})</option>
+              <option value="pending">Pending Approval ({pendingTransactions.length})</option>
+              <option value="paid">Approved / Paid</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <button
+              type="button"
+              onClick={loadTransactions}
+              disabled={loading}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {loading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
         </div>
 
         <div style={{ overflowX: "auto" }}>
@@ -793,36 +887,40 @@ export default function TransactionSection({
           >
             <thead>
               <tr style={{ borderBottom: "1px solid #e2e8f0", textAlign: "left" }}>
+                <th style={{ padding: "8px 10px" }}>Tenant</th>
                 <th style={{ padding: "8px 10px" }}>Order ID</th>
                 <th style={{ padding: "8px 10px" }}>Users / Duration</th>
                 <th style={{ padding: "8px 10px" }}>Amount</th>
-                <th style={{ padding: "8px 10px" }}>Mode</th>
-                <th style={{ padding: "8px 10px" }}>UTR / Ref</th>
+                <th style={{ padding: "8px 10px" }}>Mode / UTR</th>
                 <th style={{ padding: "8px 10px" }}>PAN / GSTIN</th>
-                <th style={{ padding: "8px 10px" }}>Proof</th>
+                <th style={{ padding: "8px 10px" }}>Attachment</th>
                 <th style={{ padding: "8px 10px" }}>Status</th>
-                <th style={{ padding: "8px 10px" }}>Action / Invoice</th>
+                <th style={{ padding: "8px 10px" }}>Action / Receipt</th>
               </tr>
             </thead>
             <tbody>
-              {transactions.length === 0 ? (
+              {filteredTransactions.length === 0 ? (
                 <tr>
                   <td colSpan={9} style={{ padding: 14, color: "#64748b" }}>
-                    No license transactions recorded yet.
+                    No matching license transactions found.
                   </td>
                 </tr>
               ) : (
-                transactions.map((tx) => {
+                filteredTransactions.map((tx) => {
                   const amountRupees = Number(tx.amount || 0) / 100;
                   const isPending = tx.status === "pending";
                   const isPaid = tx.status === "paid";
-                  const proofUrl = tx.metadata?.proof_url || "";
+                  const proofUrl = tx.proof_url || tx.metadata?.proof_url || "";
+                  const proofName = tx.proof_name || tx.metadata?.proof_name || "";
                   const txPan = tx.pan_number || tx.metadata?.pan_number || "";
                   const txGstin = tx.gstin || tx.metadata?.gstin || "";
 
                   return (
                     <tr key={tx.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
-                      <td style={{ padding: "8px 10px", fontFamily: "monospace" }}>
+                      <td style={{ padding: "8px 10px", fontWeight: 600 }}>
+                        {getTenantLabel(tx)}
+                      </td>
+                      <td style={{ padding: "8px 10px", fontFamily: "monospace", fontSize: 12 }}>
                         {tx.gateway_order_id || tx.id}
                       </td>
                       <td style={{ padding: "8px 10px" }}>
@@ -831,9 +929,14 @@ export default function TransactionSection({
                       <td style={{ padding: "8px 10px", fontWeight: 600 }}>
                         {formatINR(amountRupees)}
                       </td>
-                      <td style={{ padding: "8px 10px" }}>{tx.gateway}</td>
-                      <td style={{ padding: "8px 10px", color: "#475569" }}>
-                        {tx.metadata?.reference_note || tx.gateway_payment_id || "—"}
+                      <td style={{ padding: "8px 10px", fontSize: 12, color: "#475569" }}>
+                        <div>{tx.gateway}</div>
+                        <div>
+                          UTR:{" "}
+                          <code>
+                            {tx.metadata?.reference_note || tx.gateway_payment_id || "—"}
+                          </code>
+                        </div>
                       </td>
                       <td style={{ padding: "8px 10px", fontSize: 12, color: "#475569" }}>
                         {txPan || txGstin ? (
@@ -845,25 +948,41 @@ export default function TransactionSection({
                           "—"
                         )}
                       </td>
-                      <td style={{ padding: "8px 10px" }}>
+                      <td style={{ padding: "8px 10px", fontSize: 12 }}>
                         {proofUrl ? (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewProofTx(tx)}
-                            style={{
-                              padding: "3px 8px",
-                              borderRadius: 5,
-                              border: "1px solid #cbd5e1",
-                              background: "#f8fafc",
-                              fontSize: 12,
-                              fontWeight: 600,
-                              cursor: "pointer",
-                            }}
-                          >
-                            View File
-                          </button>
+                          <div style={{ display: "grid", gap: 4 }}>
+                            <span
+                              style={{
+                                maxWidth: 150,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                color: "#0f172a",
+                              }}
+                              title={proofName}
+                            >
+                              {proofName || "Attached File"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewProofTx(tx)}
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #0284c7",
+                                background: "#f0f9ff",
+                                color: "#0369a1",
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                                width: "fit-content",
+                              }}
+                            >
+                              View Proof
+                            </button>
+                          </div>
                         ) : (
-                          <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                          <span style={{ color: "#94a3b8" }}>No file</span>
                         )}
                       </td>
                       <td style={{ padding: "8px 10px" }}>
@@ -885,7 +1004,7 @@ export default function TransactionSection({
                               : "#991b1b",
                           }}
                         >
-                          {isPending ? "pending super admin approval" : tx.status}
+                          {isPending ? "pending approval" : tx.status}
                         </span>
                       </td>
                       <td style={{ padding: "8px 10px" }}>
@@ -948,7 +1067,7 @@ export default function TransactionSection({
                                 cursor: "pointer",
                               }}
                             >
-                              View Auto Invoice
+                              View Receipt
                             </button>
                           )}
                           {!isPending && !isPaid && (
@@ -972,7 +1091,7 @@ export default function TransactionSection({
       </div>
 
       {/* Proof Preview Modal / Card (Image or PDF) */}
-      {previewProofTx?.metadata?.proof_url && (
+      {previewProofTx && (
         <div
           style={{
             padding: 18,
@@ -994,31 +1113,37 @@ export default function TransactionSection({
           >
             <div>
               <h4 style={{ margin: 0, fontSize: 15 }}>
-                Payment Proof — {previewProofTx.metadata?.proof_name || "Attachment"}
+                Payment Proof —{" "}
+                {previewProofTx.proof_name ||
+                  previewProofTx.metadata?.proof_name ||
+                  "Attachment"}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
-                Order: {previewProofTx.gateway_order_id} · UTR:{" "}
+                Tenant: <strong>{getTenantLabel(previewProofTx)}</strong> · Order:{" "}
+                {previewProofTx.gateway_order_id} · UTR:{" "}
                 {previewProofTx.metadata?.reference_note || "—"}
               </p>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <a
-                href={previewProofTx.metadata.proof_url}
-                target="_blank"
-                rel="noreferrer"
-                style={{
-                  padding: "6px 12px",
-                  borderRadius: 6,
-                  border: "1px solid #0284c7",
-                  background: "#ffffff",
-                  color: "#0369a1",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  textDecoration: "none",
-                }}
-              >
-                Open in New Tab
-              </a>
+              {(previewProofTx.proof_url || previewProofTx.metadata?.proof_url) && (
+                <a
+                  href={previewProofTx.proof_url || previewProofTx.metadata?.proof_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 6,
+                    border: "1px solid #0284c7",
+                    background: "#ffffff",
+                    color: "#0369a1",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    textDecoration: "none",
+                  }}
+                >
+                  Open in New Tab
+                </a>
+              )}
               <button
                 type="button"
                 onClick={() => setPreviewProofTx(null)}
@@ -1037,9 +1162,15 @@ export default function TransactionSection({
             </div>
           </div>
 
-          {String(previewProofTx.metadata?.proof_type || "").includes("pdf") ? (
+          {!(previewProofTx.proof_url || previewProofTx.metadata?.proof_url) ? (
+            <div style={{ padding: 16, fontSize: 13, color: "#64748b" }}>
+              Attachment file URL is unavailable or no file was stored for this request.
+            </div>
+          ) : String(
+              previewProofTx.proof_type || previewProofTx.metadata?.proof_type || ""
+            ).includes("pdf") ? (
             <iframe
-              src={previewProofTx.metadata.proof_url}
+              src={previewProofTx.proof_url || previewProofTx.metadata?.proof_url}
               title="Payment Proof PDF"
               style={{
                 width: "100%",
@@ -1051,7 +1182,7 @@ export default function TransactionSection({
             />
           ) : (
             <img
-              src={previewProofTx.metadata.proof_url}
+              src={previewProofTx.proof_url || previewProofTx.metadata?.proof_url}
               alt="Payment Proof Screenshot"
               style={{
                 maxWidth: "100%",
@@ -1066,7 +1197,7 @@ export default function TransactionSection({
         </div>
       )}
 
-      {/* Auto-Generated Invoice Card after Super Admin Approval */}
+      {/* Approved Payment Receipt / Invoice Card */}
       {activeInvoiceTx && (
         <div
           style={{
@@ -1089,12 +1220,13 @@ export default function TransactionSection({
           >
             <div>
               <h4 style={{ margin: 0, fontSize: 16 }}>
-                Auto-Generated Invoice —{" "}
-                {activeInvoiceTx.metadata?.invoice_number ||
+                Payment Receipt —{" "}
+                {activeInvoiceTx.metadata?.receipt_number ||
+                  activeInvoiceTx.metadata?.invoice_number ||
                   activeInvoiceTx.gateway_order_id}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
-                Standard Non-GST Invoice (GST not currently collected)
+                Tenant: <strong>{getTenantLabel(activeInvoiceTx)}</strong> · Standard Non-GST Receipt
               </p>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -1144,6 +1276,9 @@ export default function TransactionSection({
               border: "1px solid #e2e8f0",
             }}
           >
+            <div>
+              <strong>Tenant:</strong> {getTenantLabel(activeInvoiceTx)}
+            </div>
             <div>
               <strong>Order / Ref ID:</strong> {activeInvoiceTx.gateway_order_id}
             </div>
