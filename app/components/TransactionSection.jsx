@@ -81,6 +81,18 @@ function formatINR(amount = 0) {
   }
 }
 
+function getTrackingId(tx) {
+  return (
+    tx?.tracking_id ||
+    tx?.receipt_number ||
+    tx?.metadata?.receipt_number ||
+    tx?.metadata?.invoice_number ||
+    tx?.gateway_order_id ||
+    tx?.id ||
+    ""
+  );
+}
+
 function getTenantLabel(tx) {
   const explicit = tx?.tenant_name || tx?.metadata?.tenant_name;
   if (explicit && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(explicit)) {
@@ -159,10 +171,15 @@ export default function TransactionSection({
       }
       if (statusFilter !== "all" && tx.status !== statusFilter) return false;
       if (!q) return true;
+      const trackingId = getTrackingId(tx);
       const haystack = [
-        getTenantLabel(tx),
+        trackingId,
+        tx.receipt_number,
+        tx.metadata?.receipt_number,
+        tx.metadata?.invoice_number,
         tx.gateway_order_id,
         tx.id,
+        getTenantLabel(tx),
         tx.metadata?.reference_note,
         tx.gateway_payment_id,
         tx.pan_number,
@@ -299,11 +316,14 @@ export default function TransactionSection({
         return;
       }
 
+      const createdId = getTrackingId(res.data?.transaction);
       setReferenceNote("");
       setProofFile(null);
       setUploadedProof(null);
       onNotify?.(
-        `Payment submitted (${quote.users} users · ${quote.months} mo · ${formatINR(
+        `Payment submitted (${createdId || "ID pending"} · ${quote.users} users · ${
+          quote.months
+        } mo · ${formatINR(
           quote.totalAmount
         )}). Seats are NOT added yet — awaiting Super Admin approval.`
       );
@@ -345,10 +365,11 @@ export default function TransactionSection({
 
       const updatedTx = res.data?.transaction;
       if (action === "approve" && updatedTx) {
+        const trackingId = getTrackingId(updatedTx);
         setActiveInvoiceTx(updatedTx);
         setPreviewProofTx(null);
         onNotify?.(
-          `Approved payment for ${getTenantLabel(updatedTx)}! Added +${
+          `Approved payment ${trackingId} for ${getTenantLabel(updatedTx)}! Added +${
             updatedTx.seats_added
           } user licenses & generated receipt.`
         );
@@ -379,14 +400,15 @@ export default function TransactionSection({
         >
           <strong style={{ color: "#92400e", fontSize: 15 }}>
             🔔 Pending Payment Verification ({pendingTransactions.length} awaiting
-            approval) — review tenant, UTR, and attachment before adding
-            licenses.
+            approval) — review tenant, receipt/tracking ID, UTR, and attachment
+            before adding licenses.
           </strong>
 
           <div style={{ display: "grid", gap: 8 }}>
             {pendingTransactions.map((pt) => {
               const proofUrl = pt.proof_url || pt.metadata?.proof_url || "";
               const proofName = pt.proof_name || pt.metadata?.proof_name || "";
+              const trackingId = getTrackingId(pt);
               return (
                 <div
                   key={pt.id}
@@ -408,7 +430,8 @@ export default function TransactionSection({
                       <strong style={{ color: "#0f172a" }}>
                         Tenant: {getTenantLabel(pt)}
                       </strong>{" "}
-                      · +{pt.seats_added} users ({pt.duration_days}d) ·{" "}
+                      · ID: <code>{trackingId}</code> · +{pt.seats_added} users (
+                      {pt.duration_days}d) ·{" "}
                       <strong>{formatINR(Number(pt.amount || 0) / 100)}</strong>
                     </div>
                     <div style={{ fontSize: 12, color: "#475569" }}>
@@ -891,7 +914,7 @@ export default function TransactionSection({
             )}
             <input
               type="text"
-              placeholder="Search tenant, UTR, order..."
+              placeholder="Search receipt ID, tenant, UTR..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               style={{
@@ -899,7 +922,7 @@ export default function TransactionSection({
                 borderRadius: 6,
                 border: "1px solid #cbd5e1",
                 fontSize: 12,
-                minWidth: 190,
+                minWidth: 210,
               }}
             />
             <select
@@ -943,7 +966,7 @@ export default function TransactionSection({
             <thead>
               <tr style={{ borderBottom: "1px solid #e2e8f0", textAlign: "left" }}>
                 <th style={{ padding: "8px 10px" }}>Tenant</th>
-                <th style={{ padding: "8px 10px" }}>Order ID</th>
+                <th style={{ padding: "8px 10px" }}>Tracking / Receipt ID</th>
                 <th style={{ padding: "8px 10px" }}>Users / Duration</th>
                 <th style={{ padding: "8px 10px" }}>Amount</th>
                 <th style={{ padding: "8px 10px" }}>Mode / UTR</th>
@@ -969,6 +992,7 @@ export default function TransactionSection({
                   const proofName = tx.proof_name || tx.metadata?.proof_name || "";
                   const txPan = tx.pan_number || tx.metadata?.pan_number || "";
                   const txGstin = tx.gstin || tx.metadata?.gstin || "";
+                  const trackingId = getTrackingId(tx);
 
                   return (
                     <tr key={tx.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
@@ -976,7 +1000,7 @@ export default function TransactionSection({
                         {getTenantLabel(tx)}
                       </td>
                       <td style={{ padding: "8px 10px", fontFamily: "monospace", fontSize: 12 }}>
-                        {tx.gateway_order_id || tx.id}
+                        {trackingId}
                       </td>
                       <td style={{ padding: "8px 10px" }}>
                         +{tx.seats_added} users · {tx.duration_days}d
@@ -1181,8 +1205,8 @@ export default function TransactionSection({
                   "Attachment"}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
-                Tenant: <strong>{getTenantLabel(previewProofTx)}</strong> · Order:{" "}
-                {previewProofTx.gateway_order_id} · UTR:{" "}
+                Tenant: <strong>{getTenantLabel(previewProofTx)}</strong> · ID:{" "}
+                <code>{getTrackingId(previewProofTx)}</code> · UTR:{" "}
                 {previewProofTx.metadata?.reference_note || "—"}
               </p>
             </div>
@@ -1282,10 +1306,7 @@ export default function TransactionSection({
           >
             <div>
               <h4 style={{ margin: 0, fontSize: 16 }}>
-                Payment Receipt —{" "}
-                {activeInvoiceTx.metadata?.receipt_number ||
-                  activeInvoiceTx.metadata?.invoice_number ||
-                  activeInvoiceTx.gateway_order_id}
+                Payment Receipt — {getTrackingId(activeInvoiceTx)}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
                 Tenant: <strong>{getTenantLabel(activeInvoiceTx)}</strong> · Standard Non-GST Receipt
@@ -1342,7 +1363,7 @@ export default function TransactionSection({
               <strong>Tenant:</strong> {getTenantLabel(activeInvoiceTx)}
             </div>
             <div>
-              <strong>Order / Ref ID:</strong> {activeInvoiceTx.gateway_order_id}
+              <strong>Tracking / Receipt ID:</strong> <code>{getTrackingId(activeInvoiceTx)}</code>
             </div>
             <div>
               <strong>Payment Mode:</strong> {activeInvoiceTx.gateway}
