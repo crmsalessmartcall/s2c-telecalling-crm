@@ -196,6 +196,8 @@ export async function GET(req) {
     ]);
 
     const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
+
+    // Campaigns where the user OR any descendant is mapped as a campaign member
     const allowedProjectIds = new Set(
       (members || [])
         .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
@@ -212,6 +214,7 @@ export async function GET(req) {
       if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
         return true;
       }
+      // Unassigned leads in campaigns where caller or downline is a campaign member
       if (!l?.assigned_to && l?.project_id && allowedProjectIds.has(String(l.project_id))) {
         return true;
       }
@@ -266,6 +269,24 @@ export async function POST(req) {
     );
     if (assigneeCheck.error) {
       return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
+    }
+
+    if (
+      assigneeCheck.profileId &&
+      tenantId &&
+      !HIERARCHY_ADMIN_ROLES.has(profile.role)
+    ) {
+      const { data: profiles } = await supabase
+        .from("profiles")
+        .select("id, reports_to")
+        .eq("tenant_id", tenantId);
+      const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
+      if (!allowedUserIds.has(String(assigneeCheck.profileId))) {
+        return NextResponse.json(
+          { error: "You can only assign leads to yourself or users in your reporting team." },
+          { status: 403 }
+        );
+      }
     }
 
     const cleanPhone = phoneCheck.normalized;
@@ -364,6 +385,28 @@ export async function PATCH(req) {
       if (assigneeCheck.error) {
         return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
       }
+
+      if (
+        assigneeCheck.profileId &&
+        tenantId &&
+        !HIERARCHY_ADMIN_ROLES.has(profile.role)
+      ) {
+        const { data: profiles } = await supabase
+          .from("profiles")
+          .select("id, reports_to")
+          .eq("tenant_id", tenantId);
+        const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
+        if (!allowedUserIds.has(String(assigneeCheck.profileId))) {
+          return NextResponse.json(
+            {
+              error:
+                "You can only distribute leads to yourself or agents mapped under your hierarchy.",
+            },
+            { status: 403 }
+          );
+        }
+      }
+
       patch.assigned_to = assigneeCheck.profileId;
     }
     if ("status" in body) patch.status = body.status;
