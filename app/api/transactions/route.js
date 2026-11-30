@@ -11,7 +11,6 @@ const VIEW_ROLES = new Set([
   "billing_admin",
 ]);
 
-// Only Super Admin (and future Billing profile under Super Admin) can approve/reject
 const APPROVER_ROLES = new Set(["super_admin", "billing", "billing_admin"]);
 
 const REQUEST_ROLES = new Set([
@@ -23,8 +22,24 @@ const REQUEST_ROLES = new Set([
 ]);
 
 const KNOWN_TENANT_NAMES = {
-  "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e": "simple2call",
+  "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e": "Simple2call",
 };
+
+function generateTrackingId() {
+  const year = new Date().getFullYear();
+  const suffix = `${String(Date.now()).slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
+  return `RCPT-${year}-${suffix}`;
+}
+
+function resolveTrackingId(tx) {
+  return (
+    tx?.metadata?.receipt_number ||
+    tx?.metadata?.invoice_number ||
+    tx?.gateway_order_id ||
+    tx?.id ||
+    ""
+  );
+}
 
 function pickTenantNameFromRow(row) {
   if (!row || typeof row !== "object") return "";
@@ -37,9 +52,7 @@ function pickTenantNameFromRow(row) {
     row.title ||
     "";
   const cleaned = String(candidate || "").trim();
-  if (!cleaned) return "";
-  // Avoid displaying a person's full name if a real tenant/company name isn't set
-  return cleaned;
+  return cleaned || "";
 }
 
 function fallbackTenantName(tenantId, email) {
@@ -49,9 +62,9 @@ function fallbackTenantName(tenantId, email) {
   }
   const emailStr = String(email || "").trim().toLowerCase();
   if (emailStr.endsWith("@simple2call.com")) {
-    return "simple2call";
+    return "Simple2call";
   }
-  return idStr ? `simple2call (${idStr.slice(0, 8)})` : "simple2call";
+  return idStr ? `Tenant (${idStr.slice(0, 8)})` : "Unknown Tenant";
 }
 
 const DURATION_TIERS = [1, 3, 6, 12];
@@ -221,9 +234,12 @@ async function enrichTransactions(supabase, rows = []) {
     const tenantName =
       (effectiveTenantId && tenantMap.get(String(effectiveTenantId))) ||
       fallbackTenantName(effectiveTenantId, creator?.email);
+    const trackingId = resolveTrackingId(tx);
 
     enriched.push({
       ...tx,
+      tracking_id: trackingId,
+      receipt_number: trackingId,
       tenant_name: tenantName,
       proof_path: proofPath || null,
       proof_name: proofName || null,
@@ -231,6 +247,9 @@ async function enrichTransactions(supabase, rows = []) {
       proof_url: proofUrl || null,
       metadata: {
         ...(tx.metadata || {}),
+        tracking_id: trackingId,
+        receipt_number: trackingId,
+        invoice_number: trackingId,
         tenant_name: tenantName,
         proof_path: proofPath || null,
         proof_name: proofName || null,
@@ -462,11 +481,11 @@ export async function POST(req) {
 
     const status = "pending";
     const planCode = `${seatsAdded}u_${effectiveMonths}m_${quote.rate_per_user_per_month_rupees}inr`;
-    const orderId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const receiptNumber = `RCPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
+    const trackingId = generateTrackingId();
 
     const metaPayload = {
       mode: "super_admin_approval_required",
+      tracking_id: trackingId,
       tenant_name: tenantName,
       pan_number: panNumber || null,
       gstin: gstin || null,
@@ -483,8 +502,8 @@ export async function POST(req) {
       gst_rate_percent: 18,
       gst_note:
         "GST is additional; currently GST is not collected so no GST invoice is issued. Standard receipt/invoice only; once GST starts, 18% GST will apply with a GST invoice.",
-      invoice_number: receiptNumber,
-      receipt_number: receiptNumber,
+      invoice_number: trackingId,
+      receipt_number: trackingId,
       requested_by_email: caller.profile.email || null,
       requested_by_role: caller.profile.role || null,
     };
@@ -493,7 +512,7 @@ export async function POST(req) {
       tenant_id: tenantId,
       created_by: caller.profile.id,
       gateway: paymentMethod,
-      gateway_order_id: orderId,
+      gateway_order_id: trackingId,
       gateway_payment_id: referenceNote,
       plan_code: planCode,
       seats_added: seatsAdded,
@@ -598,14 +617,19 @@ export async function PATCH(req) {
       tx.tenant_id,
       tx.created_by
     );
+    const trackingId = resolveTrackingId(tx) || generateTrackingId();
 
     if (action === "reject") {
       const { data: rejectedTx, error: rejErr } = await supabase
         .from("transactions")
         .update({
+          gateway_order_id: trackingId,
           status: "rejected",
           metadata: {
             ...(tx.metadata || {}),
+            tracking_id: trackingId,
+            receipt_number: trackingId,
+            invoice_number: trackingId,
             tenant_name: tenantName,
             rejected_by: caller.profile.id,
             rejected_by_email: caller.profile.email || null,
@@ -633,18 +657,15 @@ export async function PATCH(req) {
     const nowIso = new Date().toISOString();
     const seatsAdded = Number(tx.seats_added || 0);
     const durationDays = Number(tx.duration_days || 30);
-    const receiptNumber =
-      tx.metadata?.receipt_number ||
-      tx.metadata?.invoice_number ||
-      `RCPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const panNumber = normalizePan(tx.pan_number || tx.metadata?.pan_number);
     const gstin = normalizeGstin(tx.gstin || tx.metadata?.gstin);
 
     const updatedMeta = {
       ...(tx.metadata || {}),
+      tracking_id: trackingId,
       tenant_name: tenantName,
-      invoice_number: receiptNumber,
-      receipt_number: receiptNumber,
+      invoice_number: trackingId,
+      receipt_number: trackingId,
       pan_number: panNumber || null,
       gstin: gstin || null,
       approved_by: caller.profile.id,
@@ -658,6 +679,7 @@ export async function PATCH(req) {
     const { data: approvedTx, error: appErr } = await supabase
       .from("transactions")
       .update({
+        gateway_order_id: trackingId,
         status: "paid",
         paid_at: nowIso,
         pan_number: panNumber || null,
@@ -672,7 +694,7 @@ export async function PATCH(req) {
       return NextResponse.json({ error: appErr.message }, { status: 400 });
     }
 
-    const reasonText = `Super Admin Approved (${tenantName}) +${seatsAdded} seats, ${durationDays}d · Receipt: ${receiptNumber}`;
+    const reasonText = `Super Admin Approved (${tenantName}) +${seatsAdded} seats, ${durationDays}d · Receipt: ${trackingId}`;
     const grant = await applySeatLicenseGrant(
       supabase,
       tx.tenant_id,
