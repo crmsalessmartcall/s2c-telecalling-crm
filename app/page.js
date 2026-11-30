@@ -4,8 +4,10 @@ import {
   buildIngestCurlSample,
 } from "@/lib/leadSampleHelpers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { getDescendantUserIds } from "@/lib/hierarchy";
 import PortalHeader from "@/app/components/PortalHeader";
 import FollowUpAlertsBanner from "@/app/components/FollowUpAlertsBanner";
 import TenantsSection from "@/app/components/TenantsSection";
@@ -14,6 +16,7 @@ import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
+import ProfileSection from "@/app/components/ProfileSection";
 
 const ROLE_ACCESS = {
   super_admin: [
@@ -23,6 +26,7 @@ const ROLE_ACCESS = {
     "Follow-Ups",
     "Settings / Rules",
     "Dialer",
+    "Profile",
   ],
   admin: [
     "Reports",
@@ -30,14 +34,16 @@ const ROLE_ACCESS = {
     "Follow-Ups",
     "Settings / Rules",
     "Team & Licenses",
+    "Profile",
   ],
   manager: [
     "Reports",
     "Campaigns",
     "Follow-Ups",
     "Settings / Rules",
+    "Profile",
   ],
-  platform_ops: ["Tenants & Licenses", "Reports"],
+  platform_ops: ["Tenants & Licenses", "Reports", "Profile"],
   tenant_admin: [
     "Team & Licenses",
     "Reports",
@@ -45,6 +51,7 @@ const ROLE_ACCESS = {
     "Follow-Ups",
     "Settings / Rules",
     "Dialer",
+    "Profile",
   ],
   supervisor: [
     "Reports",
@@ -52,6 +59,7 @@ const ROLE_ACCESS = {
     "Follow-Ups",
     "Settings / Rules",
     "Dialer",
+    "Profile",
   ],
   team_leader: [
     "Reports",
@@ -59,8 +67,9 @@ const ROLE_ACCESS = {
     "Follow-Ups",
     "Settings / Rules",
     "Dialer",
+    "Profile",
   ],
-  agent: ["Campaigns", "Dialer", "Follow-Ups"],
+  agent: ["Campaigns", "Dialer", "Follow-Ups", "Profile"],
 };
 
 const DEFAULT_LANDING_TAB = {
@@ -158,29 +167,34 @@ export default function HomePage() {
   const allowedTabs = useMemo(
     () =>
       profile?.role
-        ? ROLE_ACCESS[profile.role] || ["Campaigns", "Dialer", "Follow-Ups"]
+        ? ROLE_ACCESS[profile.role] || ["Campaigns", "Dialer", "Follow-Ups", "Profile"]
         : [],
     [profile?.role]
   );
 
-  // Project IDs where the current non-admin user is mapped in campaign_members (or has an assigned lead)
+  // Recursive downline user IDs (self + all direct/indirect reports_to subordinates)
+  const hierarchyUserIds = useMemo(() => {
+    if (!profile?.id) return new Set();
+    return getDescendantUserIds(teamUsers || [], profile.id);
+  }, [profile?.id, teamUsers]);
+
+  // Project IDs mapped to the user or anyone in their reporting downline
   const memberCampaignIdsForUser = useMemo(() => {
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
     const ids = new Set(
       (campaignMembers || [])
-        .filter((m) => String(m.user_id) === String(profile.id))
+        .filter((m) => hierarchyUserIds.has(String(m.user_id)))
         .map((m) => String(m.project_id || m.campaign_id))
         .filter(Boolean)
     );
     for (const l of leads || []) {
-      if (String(l.assigned_to) === String(profile.id) && l.project_id) {
+      if (l.assigned_to && hierarchyUserIds.has(String(l.assigned_to)) && l.project_id) {
         ids.add(String(l.project_id));
       }
     }
     return ids;
-  }, [profile, campaignMembers, leads]);
+  }, [profile, campaignMembers, leads, hierarchyUserIds]);
 
-  // Top-level admins see all projects in scope; managers, supervisors, team leaders, and agents see only mapped projects
   const visibleAllProjects = useMemo(() => {
     const base = dedupeById(allProjects || []).map((p) => ({
       ...p,
@@ -223,10 +237,10 @@ export default function HomePage() {
 
   const scopedLeads = useMemo(() => {
     const uniqueLeads = dedupeById(leads || []);
-    if (profile?.role !== "agent" || !profile?.id) return uniqueLeads;
+    if (!profile?.id || ADMIN_ROLES.has(profile.role)) return uniqueLeads;
     const allowedIds = memberCampaignIdsForUser;
     return uniqueLeads.filter((l) => {
-      if (String(l.assigned_to) === String(profile.id)) return true;
+      if (l.assigned_to && hierarchyUserIds.has(String(l.assigned_to))) return true;
       if (
         allowedIds &&
         allowedIds.size > 0 &&
@@ -238,7 +252,7 @@ export default function HomePage() {
       }
       return false;
     });
-  }, [leads, profile, memberCampaignIdsForUser]);
+  }, [leads, profile, memberCampaignIdsForUser, hierarchyUserIds]);
 
   const scopedCallLogs = useMemo(() => dedupeById(callLogs || []), [callLogs]);
 
@@ -347,7 +361,7 @@ export default function HomePage() {
           ? overrideTenantScope
           : selectedTenantScopeRef.current;
 
-      const tabs = ROLE_ACCESS[role] || ["Campaigns", "Dialer", "Follow-Ups"];
+      const tabs = ROLE_ACCESS[role] || ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
       const landingTab = DEFAULT_LANDING_TAB[role] || tabs[0];
       setActiveTab((prev) =>
         !forceLandingTab && prev && tabs.includes(prev) ? prev : landingTab
@@ -372,12 +386,8 @@ export default function HomePage() {
 
       await loadCampaignMembers(token, currentProfile, tenantScope);
 
-      if (
-        ["admin", "manager", "tenant_admin", "supervisor", "team_leader"].includes(
-          role
-        ) &&
-        currentProfile.tenant_id
-      ) {
+      // Load tenant users for all tenant roles so hierarchy downlines & reporting names resolve
+      if (currentProfile.tenant_id) {
         const uRes = await safeJsonFetch("/api/tenant/users", {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
@@ -386,7 +396,8 @@ export default function HomePage() {
           const activeSeats =
             uRes.data?.active_seats ?? uRes.data?.tenant?.max_licenses ?? 0;
           const used = uRes.data?.used_licenses ?? 0;
-          setTeamUsers(dedupeById(uRes.data?.users || []));
+          const usersList = dedupeById(uRes.data?.users || []);
+          setTeamUsers(usersList);
           setTenantLicenseHistory(dedupeById(uRes.data?.license_periods || []));
           setLicenseInfo({
             used,
@@ -394,6 +405,10 @@ export default function HomePage() {
             remaining: Math.max(0, activeSeats - used),
             overCapacity: Math.max(0, used - activeSeats),
           });
+          const refreshedSelf = usersList.find((u) => u.id === currentProfile.id);
+          if (refreshedSelf) {
+            setProfile((prev) => ({ ...(prev || {}), ...refreshedSelf }));
+          }
         }
       }
 
@@ -451,7 +466,6 @@ export default function HomePage() {
     [loadCampaignAndLeadsData, loadCampaignMembers]
   );
 
-  // Re-fetch latest campaign member mappings when switching to Campaigns
   useEffect(() => {
     if (session?.access_token && profile?.id && activeTab === "Campaigns") {
       loadCampaignMembers(
@@ -498,7 +512,7 @@ export default function HomePage() {
           setProfile(null);
           setAuthError(
             seatCheck.data?.error ||
-              "Login blocked: no active seat license available."
+              "Login blocked: please verify your email or check your active seat license."
           );
           return;
         }
@@ -713,6 +727,12 @@ export default function HomePage() {
             {submittingLogin ? "Signing In..." : "Sign In"}
           </button>
         </form>
+        <div style={{ marginTop: 14, fontSize: 13 }}>
+          New organization?{" "}
+          <Link href="/signup" style={{ color: "#2563eb", fontWeight: 600 }}>
+            Start 15-Day Free Trial (5 Seats)
+          </Link>
+        </div>
         {authError && (
           <p style={{ color: "#b91c1c", marginTop: 12, fontSize: 13 }}>
             {authError}
@@ -915,6 +935,16 @@ export default function HomePage() {
       )}
 
       {activeTab === "Reports" && <ReportsSection reportData={reportData} />}
+
+      {activeTab === "Profile" && (
+        <ProfileSection
+          session={session}
+          profile={profile}
+          teamUsers={teamUsers}
+          onSaved={() => hydrateSession(false)}
+          onNotify={setStatusMessage}
+        />
+      )}
     </div>
   );
 }
