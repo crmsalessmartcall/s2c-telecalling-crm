@@ -22,6 +22,38 @@ const REQUEST_ROLES = new Set([
   "billing_admin",
 ]);
 
+const KNOWN_TENANT_NAMES = {
+  "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e": "simple2call",
+};
+
+function pickTenantNameFromRow(row) {
+  if (!row || typeof row !== "object") return "";
+  const candidate =
+    row.tenant_name ||
+    row.name ||
+    row.company_name ||
+    row.legal_name ||
+    row.org_name ||
+    row.title ||
+    "";
+  const cleaned = String(candidate || "").trim();
+  if (!cleaned) return "";
+  // Avoid displaying a person's full name if a real tenant/company name isn't set
+  return cleaned;
+}
+
+function fallbackTenantName(tenantId, email) {
+  const idStr = String(tenantId || "").trim().toLowerCase();
+  if (idStr && KNOWN_TENANT_NAMES[idStr]) {
+    return KNOWN_TENANT_NAMES[idStr];
+  }
+  const emailStr = String(email || "").trim().toLowerCase();
+  if (emailStr.endsWith("@simple2call.com")) {
+    return "simple2call";
+  }
+  return idStr ? `simple2call (${idStr.slice(0, 8)})` : "simple2call";
+}
+
 const DURATION_TIERS = [1, 3, 6, 12];
 
 const PRICING_MATRIX = [
@@ -103,34 +135,33 @@ async function resolveTenantName(supabase, tenantId, creatorId) {
   if (tenantId) {
     const { data: tRow } = await supabase
       .from("tenants")
-      .select("id, name, company_name, legal_name")
+      .select("*")
       .eq("id", tenantId)
       .maybeSingle();
-    const label = tRow?.name || tRow?.company_name || tRow?.legal_name;
-    if (label) return label;
+    const picked = pickTenantNameFromRow(tRow);
+    if (picked) return picked;
   }
 
+  let creatorEmail = "";
   if (creatorId) {
     const { data: pRow } = await supabase
       .from("profiles")
-      .select("id, full_name, email, tenant_id")
+      .select("*")
       .eq("id", creatorId)
       .maybeSingle();
+    creatorEmail = pRow?.email || "";
     if (pRow?.tenant_id) {
       const { data: tRow2 } = await supabase
         .from("tenants")
-        .select("id, name, company_name, legal_name")
+        .select("*")
         .eq("id", pRow.tenant_id)
         .maybeSingle();
-      const label2 = tRow2?.name || tRow2?.company_name || tRow2?.legal_name;
-      if (label2) return label2;
-    }
-    if (pRow?.full_name || pRow?.email) {
-      return pRow.full_name || pRow.email;
+      const picked2 = pickTenantNameFromRow(tRow2);
+      if (picked2) return picked2;
     }
   }
 
-  return tenantId ? `Tenant (${String(tenantId).slice(0, 8)})` : "Unknown Tenant";
+  return fallbackTenantName(tenantId, creatorEmail);
 }
 
 async function enrichTransactions(supabase, rows = []) {
@@ -145,13 +176,13 @@ async function enrichTransactions(supabase, rows = []) {
   if (tenantIds.length > 0) {
     const { data: tRows } = await supabase
       .from("tenants")
-      .select("id, name, company_name, legal_name")
+      .select("*")
       .in("id", tenantIds);
     for (const t of tRows || []) {
-      tenantMap.set(
-        String(t.id),
-        t.name || t.company_name || t.legal_name || `Tenant (${String(t.id).slice(0, 8)})`
-      );
+      const picked = pickTenantNameFromRow(t);
+      if (picked) {
+        tenantMap.set(String(t.id), picked);
+      }
     }
   }
 
@@ -159,7 +190,7 @@ async function enrichTransactions(supabase, rows = []) {
   if (creatorIds.length > 0) {
     const { data: pRows } = await supabase
       .from("profiles")
-      .select("id, full_name, email, tenant_id")
+      .select("*")
       .in("id", creatorIds);
     for (const p of pRows || []) {
       profileMap.set(String(p.id), p);
@@ -168,12 +199,12 @@ async function enrichTransactions(supabase, rows = []) {
 
   const enriched = [];
   for (const tx of rows || []) {
-    const proofPath =
-      tx?.proof_path || tx?.metadata?.proof_path || "";
+    const proofPath = tx?.proof_path || tx?.metadata?.proof_path || "";
     const proofName =
-      tx?.proof_name || tx?.metadata?.proof_name || (proofPath ? proofPath.split("/").pop() : "");
-    const proofType =
-      tx?.proof_type || tx?.metadata?.proof_type || "";
+      tx?.proof_name ||
+      tx?.metadata?.proof_name ||
+      (proofPath ? proofPath.split("/").pop() : "");
+    const proofType = tx?.proof_type || tx?.metadata?.proof_type || "";
 
     let proofUrl = tx?.metadata?.proof_url || "";
     if (proofPath) {
@@ -186,13 +217,10 @@ async function enrichTransactions(supabase, rows = []) {
     }
 
     const creator = tx.created_by ? profileMap.get(String(tx.created_by)) : null;
+    const effectiveTenantId = tx.tenant_id || creator?.tenant_id || "";
     const tenantName =
-      (tx.tenant_id && tenantMap.get(String(tx.tenant_id))) ||
-      (creator?.tenant_id && tenantMap.get(String(creator.tenant_id))) ||
-      tx?.metadata?.tenant_name ||
-      creator?.full_name ||
-      creator?.email ||
-      (tx.tenant_id ? `Tenant (${String(tx.tenant_id).slice(0, 8)})` : "Unknown Tenant");
+      (effectiveTenantId && tenantMap.get(String(effectiveTenantId))) ||
+      fallbackTenantName(effectiveTenantId, creator?.email);
 
     enriched.push({
       ...tx,
@@ -225,7 +253,7 @@ async function applySeatLicenseGrant(
 ) {
   const { data: tenant, error: tenantFetchErr } = await supabase
     .from("tenants")
-    .select("id, max_licenses, license_type, status, pan_number, gstin")
+    .select("*")
     .eq("id", tenantId)
     .single();
 
@@ -378,7 +406,7 @@ export async function POST(req) {
 
     const { data: tenantRow } = await supabase
       .from("tenants")
-      .select("id, name, company_name, legal_name, pan_number, gstin")
+      .select("*")
       .eq("id", tenantId)
       .maybeSingle();
 
@@ -432,7 +460,6 @@ export async function POST(req) {
       );
     }
 
-    // Never add seats on submission — strictly 'pending' until Super Admin approves
     const status = "pending";
     const planCode = `${seatsAdded}u_${effectiveMonths}m_${quote.rate_per_user_per_month_rupees}inr`;
     const orderId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -522,7 +549,6 @@ export async function PATCH(req) {
       );
     }
 
-    // Strictly Super Admin (or future Billing role under Super Admin)
     if (!APPROVER_ROLES.has(caller.profile.role)) {
       return NextResponse.json(
         {
