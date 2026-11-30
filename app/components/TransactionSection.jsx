@@ -88,7 +88,7 @@ function getTenantLabel(tx) {
   }
   const idStr = String(tx?.tenant_id || explicit || "").trim().toLowerCase();
   if (idStr === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
-    return "simple2call";
+    return "Simple2call";
   }
   return explicit || (idStr ? `Tenant (${idStr.slice(0, 8)})` : "Unknown Tenant");
 }
@@ -113,6 +113,8 @@ export default function TransactionSection({
   const [uploadingProof, setUploadingProof] = useState(false);
 
   const [transactions, setTransactions] = useState([]);
+  // Default to "all" for Super Admin so incoming requests from every tenant (like ipru) appear
+  const [tenantFilter, setTenantFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -131,6 +133,16 @@ export default function TransactionSection({
     [usersCount, durationMonths]
   );
 
+  const tenantOptions = useMemo(() => {
+    const map = new Map();
+    for (const tx of transactions || []) {
+      if (tx.tenant_id) {
+        map.set(String(tx.tenant_id), getTenantLabel(tx));
+      }
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [transactions]);
+
   const pendingTransactions = useMemo(
     () => (transactions || []).filter((t) => t.status === "pending"),
     [transactions]
@@ -139,6 +151,9 @@ export default function TransactionSection({
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return (transactions || []).filter((tx) => {
+      if (isSuperAdmin && tenantFilter !== "all" && String(tx.tenant_id) !== tenantFilter) {
+        return false;
+      }
       if (statusFilter !== "all" && tx.status !== statusFilter) return false;
       if (!q) return true;
       const haystack = [
@@ -156,19 +171,15 @@ export default function TransactionSection({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [transactions, statusFilter, searchQuery]);
+  }, [transactions, isSuperAdmin, tenantFilter, statusFilter, searchQuery]);
 
   const loadTransactions = useCallback(async () => {
     if (!session?.access_token) return;
     setLoading(true);
     setErrorMsg("");
     try {
-      const params = new URLSearchParams();
-      if (isSuperAdmin && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      const qs = params.toString() ? `?${params.toString()}` : "";
-      const res = await safeJsonFetch(`/api/transactions${qs}`, {
+      // Do NOT restrict Super Admin to a single selectedTenantScope on load so all tenants (e.g. ipru) are visible
+      const res = await safeJsonFetch("/api/transactions", {
         cache: "no-store",
         headers: { Authorization: `Bearer ${session.access_token}` },
       });
@@ -182,7 +193,7 @@ export default function TransactionSection({
     } finally {
       setLoading(false);
     }
-  }, [session?.access_token, isSuperAdmin, selectedTenantScope]);
+  }, [session?.access_token]);
 
   useEffect(() => {
     loadTransactions();
@@ -248,6 +259,13 @@ export default function TransactionSection({
     setErrorMsg("");
 
     try {
+      const targetTenantId =
+        isSuperAdmin && tenantFilter !== "all"
+          ? tenantFilter
+          : isSuperAdmin && selectedTenantScope
+          ? selectedTenantScope
+          : "";
+
       const res = await safeJsonFetch("/api/transactions", {
         method: "POST",
         headers: {
@@ -268,9 +286,7 @@ export default function TransactionSection({
           proof_name: uploadedProof?.proof_name || "",
           proof_type: uploadedProof?.proof_type || "",
           proof_url: uploadedProof?.proof_url || "",
-          ...(isSuperAdmin && selectedTenantScope
-            ? { tenant_id: selectedTenantScope }
-            : {}),
+          ...(targetTenantId ? { tenant_id: targetTenantId } : {}),
         }),
       });
 
@@ -540,221 +556,27 @@ export default function TransactionSection({
             <code>{PAYMENT_DESTINATIONS.upi.upiNumber}</code>
           </div>
           <div style={{ color: "#64748b", fontSize: 12 }}>
-            After paying, enter UTR / transaction ID and upload screenshot or NEFT PDF below.
+            {isSuperAdmin
+              ? "Receiving account details shared with tenants for NEFT/UPI payments."
+              : "After paying, enter UTR / transaction ID and upload screenshot or NEFT PDF below."}
           </div>
         </div>
       </div>
 
-      {/* License Calculator & Payment Submission Form */}
-      <div
-        style={{
-          padding: 20,
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#ffffff",
-          display: "grid",
-          gap: 16,
-        }}
-      >
+      {/* License Calculator & Payment Submission Form (Shown for Tenant Admins) */}
+      {!isSuperAdmin && (
         <div
           style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 12,
+            padding: 20,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+            display: "grid",
+            gap: 16,
           }}
         >
-          <div>
-            <h3 style={{ margin: 0, fontSize: 17 }}>
-              License Calculator &amp; Payment Submission
-            </h3>
-            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
-              Licenses are NOT added automatically on submission — seats and receipt are granted only after Super Admin approval.
-            </p>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#f1f5f9",
-                border: "1px solid #cbd5e1",
-                fontWeight: 700,
-              }}
-            >
-              Total Seats: {licenseSummary.total_seats ?? 0}
-            </span>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#eff6ff",
-                border: "1px solid #bfdbfe",
-                color: "#1d4ed8",
-                fontWeight: 700,
-              }}
-            >
-              Used: {licenseSummary.used_seats ?? 0}
-            </span>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#f0fdf4",
-                border: "1px solid #bbf7d0",
-                color: "#15803d",
-                fontWeight: 700,
-              }}
-            >
-              Available: {licenseSummary.available_seats ?? 0}
-            </span>
-          </div>
-        </div>
-
-        <form onSubmit={handleSubmitRequest} style={{ display: "grid", gap: 14 }}>
           <div
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-              gap: 12,
-            }}
-          >
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              Users (Seats)
-              <input
-                type="number"
-                min={1}
-                max={5000}
-                value={usersCount}
-                onChange={(e) => setUsersCount(e.target.value)}
-                required
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              />
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              Duration
-              <select
-                value={durationMonths}
-                onChange={(e) => setDurationMonths(Number(e.target.value))}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              >
-                {DURATION_OPTIONS.map((opt) => (
-                  <option key={opt.months} value={opt.months}>
-                    {opt.label} ({opt.months * 30} days)
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              Payment Mode
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value)}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              >
-                <option value="bank_transfer">NEFT / Bank Transfer</option>
-                <option value="upi_manual">UPI ID / UPI Number</option>
-              </select>
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              UTR / Payment Reference *
-              <input
-                type="text"
-                placeholder="Enter UTR or transaction ID"
-                value={referenceNote}
-                onChange={(e) => setReferenceNote(e.target.value)}
-                required
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              />
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              PAN (Optional)
-              <input
-                type="text"
-                placeholder="e.g. ABCDE1234F"
-                value={panNumber}
-                onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              />
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              GSTIN (Optional)
-              <input
-                type="text"
-                placeholder="e.g. 27ABCDE1234F1Z5"
-                value={gstin}
-                onChange={(e) => setGstin(e.target.value.toUpperCase())}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                }}
-              />
-            </label>
-
-            <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
-              Payment Screenshot or NEFT PDF
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp,application/pdf"
-                onChange={handleProofFileChange}
-                style={{
-                  padding: "6px 8px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                  fontSize: 12,
-                }}
-              />
-              {uploadingProof && (
-                <span style={{ fontSize: 11, color: "#1d4ed8" }}>
-                  Uploading proof...
-                </span>
-              )}
-              {uploadedProof && (
-                <span style={{ fontSize: 11, color: "#15803d" }}>
-                  Uploaded: {uploadedProof.proof_name}
-                </span>
-              )}
-              {!uploadingProof && !uploadedProof && proofFile && (
-                <span style={{ fontSize: 11, color: "#b91c1c" }}>
-                  Upload failed for {proofFile.name} — see error below.
-                </span>
-              )}
-            </label>
-          </div>
-
-          <div
-            style={{
-              padding: 14,
-              borderRadius: 8,
-              background: "#f8fafc",
-              border: "1px solid #cbd5e1",
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
@@ -762,67 +584,265 @@ export default function TransactionSection({
               gap: 12,
             }}
           >
-            <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
-              <div>
-                <strong>Slab:</strong> {quote.slabLabel} ·{" "}
-                <strong>Rate:</strong> {formatINR(quote.ratePerMonth)} / user / month
-                ({formatINR(quote.perUserTotal)} / user for {quote.months} mo)
-              </div>
-              <div style={{ fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
-                Calculated Amount: {formatINR(quote.totalAmount)}{" "}
-                <span style={{ fontSize: 12, fontWeight: 500, color: "#475569" }}>
-                  (No GST collected currently)
-                </span>
-              </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 17 }}>
+                License Calculator &amp; Payment Submission
+              </h3>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
+                Licenses are NOT added automatically on submission — seats and receipt are granted only after Super Admin approval.
+              </p>
             </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#f1f5f9",
+                  border: "1px solid #cbd5e1",
+                  fontWeight: 700,
+                }}
+              >
+                Total Seats: {licenseSummary.total_seats ?? 0}
+              </span>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#eff6ff",
+                  border: "1px solid #bfdbfe",
+                  color: "#1d4ed8",
+                  fontWeight: 700,
+                }}
+              >
+                Used: {licenseSummary.used_seats ?? 0}
+              </span>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#f0fdf4",
+                  border: "1px solid #bbf7d0",
+                  color: "#15803d",
+                  fontWeight: 700,
+                }}
+              >
+                Available: {licenseSummary.available_seats ?? 0}
+              </span>
+            </div>
+          </div>
 
-            <button
-              type="submit"
-              disabled={submitting || uploadingProof}
+          <form onSubmit={handleSubmitRequest} style={{ display: "grid", gap: 14 }}>
+            <div
               style={{
-                padding: "9px 16px",
-                borderRadius: 7,
-                border: "1px solid #1d4ed8",
-                background: "#2563eb",
-                color: "#ffffff",
-                fontWeight: 700,
-                cursor: "pointer",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                gap: 12,
               }}
             >
-              {submitting ? "Submitting..." : "Submit Payment for Super Admin Approval"}
-            </button>
-          </div>
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                Users (Seats)
+                <input
+                  type="number"
+                  min={1}
+                  max={5000}
+                  value={usersCount}
+                  onChange={(e) => setUsersCount(e.target.value)}
+                  required
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                />
+              </label>
 
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 7,
-              background: "#fffbeb",
-              border: "1px solid #fde68a",
-              color: "#92400e",
-              fontSize: 12,
-              lineHeight: 1.45,
-            }}
-          >
-            <strong>GST Disclaimer:</strong> GST is additional on this pricing. Currently we are not collecting GST, so a GST invoice is not provided yet (only a standard receipt/invoice is generated once approved). Once GST billing starts, an additional <strong>18% GST</strong> will apply and a GST invoice will be issued.
-          </div>
-        </form>
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                Duration
+                <select
+                  value={durationMonths}
+                  onChange={(e) => setDurationMonths(Number(e.target.value))}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                >
+                  {DURATION_OPTIONS.map((opt) => (
+                    <option key={opt.months} value={opt.months}>
+                      {opt.label} ({opt.months * 30} days)
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-        {errorMsg && (
-          <div
-            style={{
-              padding: "8px 12px",
-              borderRadius: 6,
-              background: "#fef2f2",
-              border: "1px solid #fecaca",
-              color: "#b91c1c",
-              fontSize: 13,
-            }}
-          >
-            {errorMsg}
-          </div>
-        )}
-      </div>
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                Payment Mode
+                <select
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                >
+                  <option value="bank_transfer">NEFT / Bank Transfer</option>
+                  <option value="upi_manual">UPI ID / UPI Number</option>
+                </select>
+              </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                UTR / Payment Reference *
+                <input
+                  type="text"
+                  placeholder="Enter UTR or transaction ID"
+                  value={referenceNote}
+                  onChange={(e) => setReferenceNote(e.target.value)}
+                  required
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                />
+              </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                PAN (Optional)
+                <input
+                  type="text"
+                  placeholder="e.g. ABCDE1234F"
+                  value={panNumber}
+                  onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                />
+              </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                GSTIN (Optional)
+                <input
+                  type="text"
+                  placeholder="e.g. 27ABCDE1234F1Z5"
+                  value={gstin}
+                  onChange={(e) => setGstin(e.target.value.toUpperCase())}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                  }}
+                />
+              </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
+                Payment Screenshot or NEFT PDF
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,application/pdf"
+                  onChange={handleProofFileChange}
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    fontSize: 12,
+                  }}
+                />
+                {uploadingProof && (
+                  <span style={{ fontSize: 11, color: "#1d4ed8" }}>
+                    Uploading proof...
+                  </span>
+                )}
+                {uploadedProof && (
+                  <span style={{ fontSize: 11, color: "#15803d" }}>
+                    Uploaded: {uploadedProof.proof_name}
+                  </span>
+                )}
+                {!uploadingProof && !uploadedProof && proofFile && (
+                  <span style={{ fontSize: 11, color: "#b91c1c" }}>
+                    Upload failed for {proofFile.name} — see error below.
+                  </span>
+                )}
+              </label>
+            </div>
+
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 8,
+                background: "#f8fafc",
+                border: "1px solid #cbd5e1",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 12,
+              }}
+            >
+              <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                <div>
+                  <strong>Slab:</strong> {quote.slabLabel} ·{" "}
+                  <strong>Rate:</strong> {formatINR(quote.ratePerMonth)} / user / month
+                  ({formatINR(quote.perUserTotal)} / user for {quote.months} mo)
+                </div>
+                <div style={{ fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
+                  Calculated Amount: {formatINR(quote.totalAmount)}{" "}
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "#475569" }}>
+                    (No GST collected currently)
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting || uploadingProof}
+                style={{
+                  padding: "9px 16px",
+                  borderRadius: 7,
+                  border: "1px solid #1d4ed8",
+                  background: "#2563eb",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                {submitting ? "Submitting..." : "Submit Payment for Super Admin Approval"}
+              </button>
+            </div>
+
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 7,
+                background: "#fffbeb",
+                border: "1px solid #fde68a",
+                color: "#92400e",
+                fontSize: 12,
+                lineHeight: 1.45,
+              }}
+            >
+              <strong>GST Disclaimer:</strong> GST is additional on this pricing. Currently we are not collecting GST, so a GST invoice is not provided yet (only a standard receipt/invoice is generated once approved). Once GST billing starts, an additional <strong>18% GST</strong> will apply and a GST invoice will be issued.
+            </div>
+          </form>
+
+          {errorMsg && (
+            <div
+              style={{
+                padding: "8px 12px",
+                borderRadius: 6,
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                color: "#b91c1c",
+                fontSize: 13,
+              }}
+            >
+              {errorMsg}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Structured Transactions Queue */}
       <div
@@ -848,6 +868,25 @@ export default function TransactionSection({
             Transactions &amp; Verification Queue ({filteredTransactions.length})
           </h4>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {isSuperAdmin && tenantOptions.length > 0 && (
+              <select
+                value={tenantFilter}
+                onChange={(e) => setTenantFilter(e.target.value)}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 12,
+                }}
+              >
+                <option value="all">All Tenants ({tenantOptions.length})</option>
+                {tenantOptions.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               type="text"
               placeholder="Search tenant, UTR, order..."
