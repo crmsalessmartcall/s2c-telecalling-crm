@@ -113,7 +113,6 @@ export default function TransactionSection({
   const [uploadingProof, setUploadingProof] = useState(false);
 
   const [transactions, setTransactions] = useState([]);
-  // Default to "all" for Super Admin so incoming requests from every tenant (like ipru) appear
   const [tenantFilter, setTenantFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -151,7 +150,11 @@ export default function TransactionSection({
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return (transactions || []).filter((tx) => {
-      if (isSuperAdmin && tenantFilter !== "all" && String(tx.tenant_id) !== tenantFilter) {
+      if (
+        isSuperAdmin &&
+        tenantFilter !== "all" &&
+        String(tx.tenant_id) !== tenantFilter
+      ) {
         return false;
       }
       if (statusFilter !== "all" && tx.status !== statusFilter) return false;
@@ -178,7 +181,6 @@ export default function TransactionSection({
     setLoading(true);
     setErrorMsg("");
     try {
-      // Do NOT restrict Super Admin to a single selectedTenantScope on load so all tenants (e.g. ipru) are visible
       const res = await safeJsonFetch("/api/transactions", {
         cache: "no-store",
         headers: { Authorization: `Bearer ${session.access_token}` },
@@ -484,86 +486,86 @@ export default function TransactionSection({
         </div>
       )}
 
-      {/* NEFT & UPI Payment Details Card */}
-      <div
-        style={{
-          padding: 16,
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#f8fafc",
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-          gap: 14,
-          fontSize: 13,
-        }}
-      >
+      {/* NEFT & UPI Payment Details Card (Hidden for Super Admin) */}
+      {!isSuperAdmin && (
         <div
           style={{
-            padding: 12,
-            borderRadius: 8,
-            background: "#ffffff",
-            border: "1px solid #e2e8f0",
+            padding: 16,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#f8fafc",
             display: "grid",
-            gap: 4,
+            gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+            gap: 14,
+            fontSize: 13,
           }}
         >
-          <strong style={{ fontSize: 14, color: "#0f172a" }}>
-            🏦 NEFT / Bank Transfer Details
-          </strong>
-          <div>
-            <strong>Name:</strong> {PAYMENT_DESTINATIONS.neft.accountName}
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              background: "#ffffff",
+              border: "1px solid #e2e8f0",
+              display: "grid",
+              gap: 4,
+            }}
+          >
+            <strong style={{ fontSize: 14, color: "#0f172a" }}>
+              🏦 NEFT / Bank Transfer Details
+            </strong>
+            <div>
+              <strong>Name:</strong> {PAYMENT_DESTINATIONS.neft.accountName}
+            </div>
+            <div>
+              <strong>Account Number:</strong>{" "}
+              <code>{PAYMENT_DESTINATIONS.neft.accountNumber}</code>
+            </div>
+            <div>
+              <strong>IFSC:</strong> <code>{PAYMENT_DESTINATIONS.neft.ifsc}</code>
+            </div>
+            <div>
+              <strong>SWIFT Code:</strong>{" "}
+              <code>{PAYMENT_DESTINATIONS.neft.swift}</code>
+            </div>
+            <div>
+              <strong>Bank Name:</strong> {PAYMENT_DESTINATIONS.neft.bankName}
+            </div>
+            <div>
+              <strong>Branch:</strong> {PAYMENT_DESTINATIONS.neft.branch}
+            </div>
           </div>
-          <div>
-            <strong>Account Number:</strong>{" "}
-            <code>{PAYMENT_DESTINATIONS.neft.accountNumber}</code>
-          </div>
-          <div>
-            <strong>IFSC:</strong> <code>{PAYMENT_DESTINATIONS.neft.ifsc}</code>
-          </div>
-          <div>
-            <strong>SWIFT Code:</strong>{" "}
-            <code>{PAYMENT_DESTINATIONS.neft.swift}</code>
-          </div>
-          <div>
-            <strong>Bank Name:</strong> {PAYMENT_DESTINATIONS.neft.bankName}
-          </div>
-          <div>
-            <strong>Branch:</strong> {PAYMENT_DESTINATIONS.neft.branch}
+
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              background: "#ffffff",
+              border: "1px solid #e2e8f0",
+              display: "grid",
+              gap: 4,
+            }}
+          >
+            <strong style={{ fontSize: 14, color: "#0f172a" }}>
+              📱 UPI Payment Details
+            </strong>
+            <div>
+              <strong>Payee Name:</strong> {PAYMENT_DESTINATIONS.upi.payeeName}
+            </div>
+            <div>
+              <strong>UPI ID:</strong> <code>{PAYMENT_DESTINATIONS.upi.upiId}</code>
+            </div>
+            <div>
+              <strong>UPI Number:</strong>{" "}
+              <code>{PAYMENT_DESTINATIONS.upi.upiNumber}</code>
+            </div>
+            <div style={{ color: "#64748b", fontSize: 12 }}>
+              After paying, enter UTR / transaction ID and upload screenshot or NEFT PDF below.
+            </div>
           </div>
         </div>
+      )}
 
-        <div
-          style={{
-            padding: 12,
-            borderRadius: 8,
-            background: "#ffffff",
-            border: "1px solid #e2e8f0",
-            display: "grid",
-            gap: 4,
-          }}
-        >
-          <strong style={{ fontSize: 14, color: "#0f172a" }}>
-            📱 UPI Payment Details
-          </strong>
-          <div>
-            <strong>Payee Name:</strong> {PAYMENT_DESTINATIONS.upi.payeeName}
-          </div>
-          <div>
-            <strong>UPI ID:</strong> <code>{PAYMENT_DESTINATIONS.upi.upiId}</code>
-          </div>
-          <div>
-            <strong>UPI Number:</strong>{" "}
-            <code>{PAYMENT_DESTINATIONS.upi.upiNumber}</code>
-          </div>
-          <div style={{ color: "#64748b", fontSize: 12 }}>
-            {isSuperAdmin
-              ? "Receiving account details shared with tenants for NEFT/UPI payments."
-              : "After paying, enter UTR / transaction ID and upload screenshot or NEFT PDF below."}
-          </div>
-        </div>
-      </div>
-
-      {/* License Calculator & Payment Submission Form (Shown for Tenant Admins) */}
+      {/* License Calculator & Payment Submission Form (Hidden for Super Admin) */}
       {!isSuperAdmin && (
         <div
           style={{
