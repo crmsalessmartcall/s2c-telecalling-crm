@@ -2,9 +2,7 @@ import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import {
   isOfficialEmail,
-  normalizeTelephonyType,
   validateTelephonyAndPhone,
-  validateReportingTarget,
 } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
@@ -14,26 +12,18 @@ export async function GET(req) {
     const supabase = getServiceSupabase();
     const caller = await getCallerProfile(req, supabase);
     if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status });
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
     }
 
-    const { data: prof, error } = await supabase
-      .from("profiles")
-      .select(
-        "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active"
-      )
-      .eq("id", caller.profile.id)
-      .maybeSingle();
-
-    if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-    return NextResponse.json({
-      profile: {
-        ...prof,
-        telephony_type: normalizeTelephonyType(prof?.telephony_type),
-      },
-    });
+    return NextResponse.json({ ok: true, profile: caller.profile });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to load profile." },
+      { status: 500 }
+    );
   }
 }
 
@@ -42,121 +32,117 @@ export async function PATCH(req) {
     const supabase = getServiceSupabase();
     const caller = await getCallerProfile(req, supabase);
     if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status });
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
     }
 
     const body = await req.json().catch(() => ({}));
-    const current = caller.profile;
-    const isAdmin = current.role === "tenant_admin";
+    const targetId = caller.profile.id;
 
-    const updates = {};
+    const fullName =
+      typeof body.full_name === "string"
+        ? body.full_name.trim()
+        : caller.profile.full_name;
+    const nextEmail =
+      typeof body.email === "string"
+        ? body.email.trim().toLowerCase()
+        : String(caller.profile.email || "").toLowerCase();
+    const nextRole =
+      caller.profile.role === "tenant_admin" && typeof body.role === "string"
+        ? body.role.trim()
+        : caller.profile.role;
 
-    if (typeof body.full_name === "string" && body.full_name.trim()) {
-      updates.full_name = body.full_name.trim();
+    if (!fullName || !nextEmail) {
+      return NextResponse.json(
+        { error: "Full name and email are required." },
+        { status: 400 }
+      );
     }
 
-    if (typeof body.email === "string" && body.email.trim()) {
-      const cleanEmail = body.email.trim().toLowerCase();
-      if (current.role === "tenant_admin") {
-        const officialCheck = isOfficialEmail(cleanEmail);
-        if (!officialCheck.valid) {
-          return NextResponse.json({ error: officialCheck.reason }, { status: 400 });
-        }
-      }
-      if (cleanEmail !== String(current.email || "").toLowerCase()) {
-        const { error: authErr } = await supabase.auth.admin.updateUserById(current.id, {
-          email: cleanEmail,
-          email_confirm: true,
-        });
-        if (authErr) {
-          return NextResponse.json({ error: authErr.message }, { status: 400 });
-        }
-      }
-      updates.email = cleanEmail;
-    }
-
-    if ("telephony_type" in body || "phone_number" in body) {
-      const nextTelType =
-        "telephony_type" in body ? body.telephony_type : current.telephony_type;
-      const nextPhone =
-        "phone_number" in body ? body.phone_number : current.phone_number;
-      const telCheck = validateTelephonyAndPhone(nextTelType, nextPhone);
-      if (!telCheck.valid) {
-        return NextResponse.json({ error: telCheck.error }, { status: 400 });
-      }
-      updates.telephony_type = telCheck.telephony_type;
-      updates.phone_number = telCheck.phone_number;
-    }
-
-    // Only tenant_admin can change role or reports_to
-    if (isAdmin) {
-      if (typeof body.role === "string" && body.role.trim()) {
-        if (!["tenant_admin", "supervisor", "team_leader", "agent"].includes(body.role.trim())) {
-          return NextResponse.json({ error: "Invalid role." }, { status: 400 });
-        }
-        updates.role = body.role.trim();
-      }
-      if ("reports_to" in body && current.tenant_id) {
-        const { data: tenantProfiles } = await supabase
-          .from("profiles")
-          .select("id, role")
-          .eq("tenant_id", current.tenant_id);
-        const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
-        const mgrCheck = validateReportingTarget(
-          updates.role || current.role,
-          body.reports_to || null,
-          profilesById,
-          current.id
-        );
-        if (!mgrCheck.valid) {
-          return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
-        }
-        updates.reports_to = mgrCheck.reports_to;
+    if (nextRole === "tenant_admin") {
+      const emailCheck = isOfficialEmail(nextEmail);
+      if (!emailCheck.valid) {
+        return NextResponse.json({ error: emailCheck.reason }, { status: 400 });
       }
     }
 
-    let passwordUpdated = false;
-    if (typeof body.password === "string" && body.password.length > 0) {
-      if (body.password.length < 6) {
-        return NextResponse.json(
-          { error: "Password must be at least 6 characters." },
-          { status: 400 }
-        );
+    const telCheck = validateTelephonyAndPhone(
+      body.telephony_type ?? caller.profile.telephony_type,
+      body.phone_number !== undefined
+        ? body.phone_number
+        : caller.profile.phone_number
+    );
+    if (!telCheck.valid) {
+      return NextResponse.json({ error: telCheck.error }, { status: 400 });
+    }
+
+    const newPassword =
+      typeof body.password === "string" ? body.password : "";
+    if (newPassword && newPassword.length < 6) {
+      return NextResponse.json(
+        { error: "New password must be at least 6 characters." },
+        { status: 400 }
+      );
+    }
+
+    // Use admin.updateUserById on the server (supabase.auth.updateUser fails with "Auth session missing!")
+    const authUpdates = {};
+    if (nextEmail && nextEmail !== String(caller.profile.email || "").toLowerCase()) {
+      authUpdates.email = nextEmail;
+      authUpdates.email_confirm = true;
+    }
+    if (newPassword) {
+      authUpdates.password = newPassword;
+    }
+    if (fullName !== caller.profile.full_name) {
+      authUpdates.user_metadata = { full_name: fullName };
+    }
+
+    if (Object.keys(authUpdates).length > 0) {
+      const { error: authUpdErr } = await supabase.auth.admin.updateUserById(
+        targetId,
+        authUpdates
+      );
+      if (authUpdErr) {
+        return NextResponse.json({ error: authUpdErr.message }, { status: 400 });
       }
-      const { error: pwErr } = await supabase.auth.admin.updateUserById(current.id, {
-        password: body.password,
-      });
-      if (pwErr) {
-        return NextResponse.json({ error: pwErr.message }, { status: 400 });
+    }
+
+    const profileUpdates = {
+      full_name: fullName,
+      email: nextEmail,
+      telephony_type: telCheck.telephony_type,
+      phone_number: telCheck.phone_number,
+    };
+
+    if (caller.profile.role === "tenant_admin") {
+      profileUpdates.role = nextRole;
+      if ("reports_to" in body) {
+        profileUpdates.reports_to =
+          body.reports_to && String(body.reports_to) !== String(targetId)
+            ? body.reports_to
+            : null;
       }
-      passwordUpdated = true;
     }
 
-    if (Object.keys(updates).length === 0 && !passwordUpdated) {
-      return NextResponse.json({ error: "No changes provided." }, { status: 400 });
+    const { data: updatedProfile, error: profErr } = await supabase
+      .from("profiles")
+      .update(profileUpdates)
+      .eq("id", targetId)
+      .select("*")
+      .single();
+
+    if (profErr) {
+      return NextResponse.json({ error: profErr.message }, { status: 400 });
     }
 
-    let finalProfile = current;
-    if (Object.keys(updates).length > 0) {
-      const { data: saved, error: updErr } = await supabase
-        .from("profiles")
-        .update(updates)
-        .eq("id", current.id)
-        .select()
-        .single();
-      if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
-      finalProfile = saved;
-    }
-
-    return NextResponse.json({
-      ok: true,
-      password_updated: passwordUpdated,
-      profile: {
-        ...finalProfile,
-        telephony_type: normalizeTelephonyType(finalProfile.telephony_type),
-      },
-    });
+    return NextResponse.json({ ok: true, profile: updatedProfile });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || "Failed to update profile." },
+      { status: 500 }
+    );
   }
 }
