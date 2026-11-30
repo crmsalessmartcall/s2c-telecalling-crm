@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import {
   isOfficialEmail,
@@ -54,6 +55,14 @@ export default function ProfileSection({
     return found ? `${found.full_name || found.email} (${found.role})` : reportsTo;
   }, [reportsTo, teamUsers]);
 
+  async function resolveAuthToken() {
+    if (session?.access_token) return session.access_token;
+    const { data } = await supabase.auth.getSession();
+    if (data?.session?.access_token) return data.session.access_token;
+    const { data: refreshed } = await supabase.auth.refreshSession();
+    return refreshed?.session?.access_token || "";
+  }
+
   async function handleSubmit(e) {
     e.preventDefault();
     setErrorMsg("");
@@ -84,6 +93,14 @@ export default function ProfileSection({
 
     setSaving(true);
     try {
+      const token = await resolveAuthToken();
+      if (!token) {
+        const msg = "Auth session missing! Please sign in again.";
+        setErrorMsg(msg);
+        onNotify?.(msg);
+        return;
+      }
+
       const payload = {
         full_name: fullName.trim(),
         email: email.trim().toLowerCase(),
@@ -97,9 +114,7 @@ export default function ProfileSection({
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          ...(session?.access_token
-            ? { Authorization: `Bearer ${session.access_token}` }
-            : {}),
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(payload),
       });
