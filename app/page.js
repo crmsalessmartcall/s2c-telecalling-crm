@@ -172,13 +172,18 @@ export default function HomePage() {
     [profile?.role]
   );
 
-  // Recursive downline user IDs (self + all direct/indirect reports_to subordinates)
   const hierarchyUserIds = useMemo(() => {
     if (!profile?.id) return new Set();
     return getDescendantUserIds(teamUsers || [], profile.id);
   }, [profile?.id, teamUsers]);
 
-  // Project IDs mapped to the user or anyone in their reporting downline
+  // Only agents/users in caller's own downline (or full tenant team for top admins)
+  const assignableTeamUsers = useMemo(() => {
+    if (!profile?.id) return [];
+    if (ADMIN_ROLES.has(profile.role)) return teamUsers || [];
+    return (teamUsers || []).filter((u) => hierarchyUserIds.has(String(u.id)));
+  }, [profile, teamUsers, hierarchyUserIds]);
+
   const memberCampaignIdsForUser = useMemo(() => {
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
     const ids = new Set(
@@ -264,6 +269,40 @@ export default function HomePage() {
       over_capacity: licenseInfo.overCapacity,
     }),
     [licenseInfo]
+  );
+
+  const syncProfileAndTeam = useCallback(
+    async (token) => {
+      if (!token) return;
+      const [profRes, usersRes] = await Promise.all([
+        safeJsonFetch("/api/profile", {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        safeJsonFetch("/api/tenant/users", {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+
+      if (profRes.ok && profRes.data?.profile) {
+        setProfile((prev) => ({ ...(prev || {}), ...profRes.data.profile }));
+      }
+      if (usersRes.ok) {
+        const usersList = dedupeById(usersRes.data?.users || []);
+        setTeamUsers(usersList);
+        const activeSeats =
+          usersRes.data?.active_seats ?? usersRes.data?.tenant?.max_licenses ?? 0;
+        const used = usersRes.data?.used_licenses ?? 0;
+        setLicenseInfo({
+          used,
+          max: activeSeats,
+          remaining: Math.max(0, activeSeats - used),
+          overCapacity: Math.max(0, used - activeSeats),
+        });
+      }
+    },
+    []
   );
 
   const loadCampaignMembers = useCallback(
@@ -386,7 +425,6 @@ export default function HomePage() {
 
       await loadCampaignMembers(token, currentProfile, tenantScope);
 
-      // Load tenant users for all tenant roles so hierarchy downlines & reporting names resolve
       if (currentProfile.tenant_id) {
         const uRes = await safeJsonFetch("/api/tenant/users", {
           cache: "no-store",
@@ -768,11 +806,13 @@ export default function HomePage() {
         onSelectTab={async (tab) => {
           setStatusMessage("");
           setActiveTab(tab);
-          if (
-            session?.access_token &&
-            profile?.id &&
-            ["Campaigns", "Dialer", "Follow-Ups"].includes(tab)
-          ) {
+          if (!session?.access_token || !profile?.id) return;
+
+          if (tab === "Profile" || tab === "Team & Licenses") {
+            await syncProfileAndTeam(session.access_token);
+          }
+
+          if (["Campaigns", "Dialer", "Follow-Ups"].includes(tab)) {
             await loadCampaignAndLeadsData(
               session.access_token,
               profile,
@@ -813,7 +853,7 @@ export default function HomePage() {
           <FollowUpAlertsBanner
             profile={profile}
             leads={scopedLeads}
-            teamUsers={teamUsers}
+            teamUsers={assignableTeamUsers}
             activeProjects={visibleAllProjects}
             selectedProjectId={
               activeTab === "Follow-Ups" ? "" : selectedProjectId
@@ -853,7 +893,7 @@ export default function HomePage() {
           session={session}
           profile={profile}
           tenants={tenants}
-          teamUsers={teamUsers}
+          teamUsers={assignableTeamUsers}
           campaignMembers={campaignMembers}
           canDeleteProject={canDeleteProject}
           selectedTenantScope={selectedTenantScope}
@@ -903,7 +943,7 @@ export default function HomePage() {
           profile={profile}
           selectedTenantScope={selectedTenantScope}
           activeProjects={visibleAllProjects}
-          teamUsers={teamUsers}
+          teamUsers={assignableTeamUsers}
           leads={scopedLeads}
           dispositions={dispositions}
           forms={forms}
@@ -921,7 +961,7 @@ export default function HomePage() {
           selectedTenantScope={selectedTenantScope}
           activeProjects={activeProjects}
           selectedProjectId={selectedProjectId}
-          teamUsers={teamUsers}
+          teamUsers={assignableTeamUsers}
           leads={scopedLeads}
           callFields={callFields}
           dispositions={dispositions}
@@ -941,7 +981,7 @@ export default function HomePage() {
           session={session}
           profile={profile}
           teamUsers={teamUsers}
-          onSaved={() => hydrateSession(false)}
+          onSaved={() => syncProfileAndTeam(session.access_token)}
           onNotify={setStatusMessage}
         />
       )}
