@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
+import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
 
@@ -13,15 +14,32 @@ const ARCHIVE_ROLES = new Set([
   "team_leader",
 ]);
 
-async function isMappedCampaignMember(supabase, projectId, userId) {
-  if (!projectId || !userId) return false;
-  const { data } = await supabase
-    .from("campaign_members")
-    .select("id")
-    .eq("project_id", projectId)
-    .eq("user_id", userId)
-    .limit(1);
-  return Array.isArray(data) && data.length > 0;
+async function getVisibleProjectIdsForHierarchy(supabase, tenantId, callerProfile) {
+  if (!tenantId || HIERARCHY_ADMIN_ROLES.has(callerProfile.role)) {
+    return null; // null means full tenant visibility
+  }
+
+  const [{ data: profiles }, { data: members }, { data: assignedLeads }] = await Promise.all([
+    supabase.from("profiles").select("id, reports_to").eq("tenant_id", tenantId),
+    supabase.from("campaign_members").select("project_id, user_id"),
+    supabase.from("leads").select("project_id, assigned_to").eq("tenant_id", tenantId),
+  ]);
+
+  const allowedUserIds = getDescendantUserIds(profiles || [], callerProfile.id);
+  const visibleProjectIds = new Set();
+
+  for (const m of members || []) {
+    if (m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id))) {
+      visibleProjectIds.add(String(m.project_id));
+    }
+  }
+  for (const l of assignedLeads || []) {
+    if (l?.project_id && l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
+      visibleProjectIds.add(String(l.project_id));
+    }
+  }
+
+  return visibleProjectIds;
 }
 
 export async function GET(req) {
@@ -54,7 +72,23 @@ export async function GET(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ projects: projects || [] });
+    const allProjects = projects || [];
+    const allowedProjectIds = await getVisibleProjectIdsForHierarchy(
+      supabase,
+      targetTenantId,
+      caller.profile
+    );
+
+    const filteredProjects =
+      allowedProjectIds === null
+        ? allProjects
+        : allProjects.filter(
+            (p) =>
+              allowedProjectIds.has(String(p.id)) ||
+              String(p.created_by || "") === String(caller.profile.id)
+          );
+
+    return NextResponse.json({ projects: filteredProjects });
   } catch (err) {
     return NextResponse.json({ error: err?.message || "Server error" }, { status: 500 });
   }
@@ -152,12 +186,16 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "Not authorized for this campaign" }, { status: 403 });
     }
 
-    // Non-top-admins (manager, supervisor, team_leader) must be mapped to the campaign
-    if (!FULL_ADMIN_ROLES.has(caller.profile.role) && caller.profile.role !== "admin") {
-      const isMember = await isMappedCampaignMember(supabase, projectId, caller.profile.id);
-      if (!isMember) {
+    // Non-top-admins must have the campaign in their hierarchy tree
+    if (!HIERARCHY_ADMIN_ROLES.has(caller.profile.role)) {
+      const allowedProjectIds = await getVisibleProjectIdsForHierarchy(
+        supabase,
+        existing.tenant_id,
+        caller.profile
+      );
+      if (!allowedProjectIds || !allowedProjectIds.has(String(projectId))) {
         return NextResponse.json(
-          { error: "You are not assigned as a member of this campaign" },
+          { error: "You are not assigned to this campaign or its team" },
           { status: 403 }
         );
       }
@@ -180,8 +218,7 @@ export async function PATCH(req) {
       updates.status = "active";
     }
 
-    // Only full admins can rename or change masking settings; managers can archive/unarchive
-    if (FULL_ADMIN_ROLES.has(caller.profile.role) || caller.profile.role === "admin") {
+    if (HIERARCHY_ADMIN_ROLES.has(caller.profile.role)) {
       if (typeof body.name === "string" && body.name.trim()) {
         updates.name = body.name.trim();
       }
