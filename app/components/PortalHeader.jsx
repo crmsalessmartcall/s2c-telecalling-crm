@@ -75,6 +75,7 @@ const TAB_ICONS = {
 export default function PortalHeader({
   profile,
   tabs,
+  disabledTabs = [],
   activeTab,
   onSelectTab,
   onSignedOut,
@@ -82,6 +83,7 @@ export default function PortalHeader({
   const [signingOut, setSigningOut] = useState(false);
   const roleKey = profile?.role || "agent";
   const meta = ROLE_META[roleKey] || ROLE_META.agent;
+  const disabledSet = new Set(disabledTabs || []);
 
   async function handleLogout() {
     if (signingOut) return;
@@ -142,11 +144,13 @@ export default function PortalHeader({
         <nav style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
           {(tabs || []).map((tab) => {
             const isActive = activeTab === tab;
+            const isLocked = disabledSet.has(tab);
             const icon = TAB_ICONS[tab] || "•";
             return (
               <button
                 key={tab}
                 type="button"
+                aria-disabled={isLocked}
                 onClick={() => onSelectTab?.(tab)}
                 style={{
                   display: "inline-flex",
@@ -154,15 +158,28 @@ export default function PortalHeader({
                   gap: 6,
                   padding: "8px 14px",
                   borderRadius: 8,
-                  border: isActive ? "1px solid #0f172a" : "1px solid #cbd5e1",
-                  background: isActive ? "#0f172a" : "#ffffff",
-                  color: isActive ? "#ffffff" : "#1e293b",
+                  border: isActive
+                    ? "1px solid #0f172a"
+                    : isLocked
+                    ? "1px solid #e2e8f0"
+                    : "1px solid #cbd5e1",
+                  background: isActive
+                    ? "#0f172a"
+                    : isLocked
+                    ? "#f1f5f9"
+                    : "#ffffff",
+                  color: isActive
+                    ? "#ffffff"
+                    : isLocked
+                    ? "#94a3b8"
+                    : "#1e293b",
                   fontWeight: isActive ? 700 : 500,
                   fontSize: 13,
-                  cursor: "pointer",
+                  cursor: isLocked ? "not-allowed" : "pointer",
+                  opacity: isLocked ? 0.65 : 1,
                 }}
               >
-                <span>{icon}</span>
+                <span>{isLocked ? "🔒" : icon}</span>
                 <span>{tab}</span>
               </button>
             );
