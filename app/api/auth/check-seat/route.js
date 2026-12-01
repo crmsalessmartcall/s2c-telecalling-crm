@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { computeActiveSeats } from "@/app/api/admin/tenants/route";
@@ -11,7 +12,13 @@ export async function GET(req) {
     }
 
     const role = caller.profile.role;
-    if (["super_admin", "platform_ops", "tenant_admin"].includes(role) || !caller.profile.tenant_id) {
+
+    // Allow super_admin, platform_ops, and tenant_admin (even with 0 active licenses)
+    // so tenant_admin can log in and complete payment / license setup.
+    if (
+      ["super_admin", "platform_ops", "tenant_admin"].includes(role) ||
+      !caller.profile.tenant_id
+    ) {
       return NextResponse.json({ allowed: true });
     }
 
