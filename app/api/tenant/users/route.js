@@ -9,13 +9,14 @@ import {
 } from "@/lib/hierarchy";
 
 const VALID_TEAM_ROLES = new Set(["supervisor", "team_leader", "agent"]);
-const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "provisioning"]);
+const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "knock", "provisioning"]);
 const ALL_MANAGEABLE_ROLES = new Set([
   "supervisor",
   "team_leader",
   "agent",
   "billing",
   "support",
+  "knock",
   "provisioning",
 ]);
 
@@ -58,7 +59,12 @@ async function suggestNextUserId(supabase, desiredId) {
 
 async function insertProfileWithFallback(supabase, payload) {
   const currentPayload = { ...payload };
-  const optionalCols = ["visible_tabs", "hidden_tabs", "created_by_super_admin"];
+  const optionalCols = [
+    "visible_tabs",
+    "hidden_tabs",
+    "permissions",
+    "created_by_super_admin",
+  ];
 
   for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
     const { data, error } = await supabase
@@ -85,7 +91,12 @@ async function insertProfileWithFallback(supabase, payload) {
 
 async function updateProfileWithFallback(supabase, profileRowId, updates, tenantId = null) {
   const currentUpdates = { ...updates };
-  const optionalCols = ["visible_tabs", "hidden_tabs", "created_by_super_admin"];
+  const optionalCols = [
+    "visible_tabs",
+    "hidden_tabs",
+    "permissions",
+    "created_by_super_admin",
+  ];
 
   for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
     if (Object.keys(currentUpdates).length === 0) {
@@ -123,30 +134,40 @@ export async function GET(req) {
     }
 
     const isSuperAdmin = caller.profile.role === "super_admin";
+    const isGlobalStaff =
+      GLOBAL_INTERNAL_ROLES.has(caller.profile.role) && !caller.profile.tenant_id;
     const reqTenantId = new URL(req.url).searchParams.get("tenant_id");
-    const tenantId = isSuperAdmin
+    const tenantId = isSuperAdmin || isGlobalStaff
       ? reqTenantId || caller.profile.tenant_id || null
       : caller.profile.tenant_id;
 
-    if (!tenantId && !isSuperAdmin) {
+    if (!tenantId && !isSuperAdmin && !isGlobalStaff) {
       return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
-    if (isSuperAdmin && !tenantId) {
+    if ((isSuperAdmin || isGlobalStaff) && !tenantId) {
       const [{ data: users, error: uErr }, { data: periods, error: lpErr }] =
         await Promise.all([
           supabase
             .from("profiles")
-            .select(
-              "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
-            )
-            .in("role", ["billing", "support", "provisioning", "super_admin", "agent", "team_leader", "supervisor"])
+            .select("*")
+            .in("role", [
+              "billing",
+              "support",
+              "knock",
+              "provisioning",
+              "super_admin",
+              "tenant_admin",
+              "agent",
+              "team_leader",
+              "supervisor",
+            ])
             .order("created_at", { ascending: true }),
           supabase
             .from("license_periods")
             .select("id, tenant_id, seat_count, starts_at, ends_at, reason, created_at")
             .order("starts_at", { ascending: false })
-            .limit(50),
+            .limit(100),
         ]);
 
       if (uErr) return NextResponse.json({ error: uErr.message }, { status: 400 });
@@ -184,12 +205,10 @@ export async function GET(req) {
         supabase.from("tenants").select("*").eq("id", tenantId).maybeSingle(),
         supabase
           .from("profiles")
-          .select(
-            "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
-          )
+          .select("*")
           .or(
-            isSuperAdmin
-              ? `tenant_id.eq.${tenantId},role.in.(billing,support,provisioning)`
+            isSuperAdmin || isGlobalStaff
+              ? `tenant_id.eq.${tenantId},role.in.(billing,support,knock,provisioning)`
               : `tenant_id.eq.${tenantId}`
           )
           .order("created_at", { ascending: true }),
@@ -208,7 +227,11 @@ export async function GET(req) {
       telephony_type: normalizeTelephonyType(u.telephony_type),
     }));
     const usedLicenses = list.filter(
-      (u) => u.is_active && u.tenant_id === tenantId && !GLOBAL_INTERNAL_ROLES.has(u.role)
+      (u) =>
+        u.is_active &&
+        u.tenant_id === tenantId &&
+        !GLOBAL_INTERNAL_ROLES.has(u.role) &&
+        u.role !== "super_admin"
     ).length;
     const nowMs = Date.now();
 
@@ -289,7 +312,7 @@ export async function POST(req) {
     const isGlobalInternal = GLOBAL_INTERNAL_ROLES.has(role);
     if (isGlobalInternal && !isSuperAdmin) {
       return NextResponse.json(
-        { error: "Only super_admin can create billing, support, or provisioning users" },
+        { error: "Only super_admin can create billing, support, knock, or provisioning users" },
         { status: 403 }
       );
     }
@@ -310,9 +333,11 @@ export async function POST(req) {
       return NextResponse.json({ error: telCheck.error }, { status: 400 });
     }
 
-    // Super Admin has NO license/seat restriction when creating users.
+    // Global staff created by Super Admin have no tenant_id and no seat license restriction.
     // Tenant Admin must stay within active tenant seat capacity.
-    const tenantId = isSuperAdmin
+    const tenantId = isGlobalInternal
+      ? null
+      : isSuperAdmin
       ? body.tenant_id || caller.profile.tenant_id || null
       : caller.profile.tenant_id;
 
@@ -339,7 +364,9 @@ export async function POST(req) {
 
       if (!isSuperAdmin) {
         const activeSeats = await computeActiveSeats(supabase, tenantId);
-        const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
+        const activeUsersCount = (tenantProfiles || []).filter(
+          (u) => u.is_active && !GLOBAL_INTERNAL_ROLES.has(u.role)
+        ).length;
         if (activeUsersCount >= activeSeats) {
           return NextResponse.json(
             {
@@ -393,7 +420,7 @@ export async function POST(req) {
 
     const profilePayload = {
       id: authUser.user.id,
-      tenant_id: isSuperAdmin ? null : tenantId,
+      tenant_id: tenantId,
       user_id: humanUserId,
       full_name: fullName,
       email,
@@ -405,6 +432,9 @@ export async function POST(req) {
       ...(isSuperAdmin ? { created_by_super_admin: true } : {}),
       ...(Array.isArray(body.visible_tabs) ? { visible_tabs: body.visible_tabs } : {}),
       ...(Array.isArray(body.hidden_tabs) ? { hidden_tabs: body.hidden_tabs } : {}),
+      ...(body.permissions && typeof body.permissions === "object"
+        ? { permissions: body.permissions }
+        : {}),
     };
 
     const { data: created, error: insErr } = await insertProfileWithFallback(
@@ -591,17 +621,30 @@ export async function PATCH(req) {
     if (nextRole !== target.role) {
       if (GLOBAL_INTERNAL_ROLES.has(nextRole) && !isSuperAdmin) {
         return NextResponse.json(
-          { error: "Only super_admin can assign billing, support, or provisioning roles" },
+          { error: "Only super_admin can assign billing, support, knock, or provisioning roles" },
           { status: 403 }
         );
       }
       const allowedRoles = isSuperAdmin
-        ? ["tenant_admin", "supervisor", "team_leader", "agent", "billing", "support", "provisioning"]
+        ? [
+            "tenant_admin",
+            "supervisor",
+            "team_leader",
+            "agent",
+            "billing",
+            "support",
+            "knock",
+            "provisioning",
+          ]
         : ["tenant_admin", "supervisor", "team_leader", "agent"];
       if (!allowedRoles.includes(nextRole)) {
         return NextResponse.json({ error: "Invalid role specified" }, { status: 400 });
       }
       updates.role = nextRole;
+    }
+
+    if (isSuperAdmin && "tenant_id" in body) {
+      updates.tenant_id = GLOBAL_INTERNAL_ROLES.has(nextRole) ? null : body.tenant_id || null;
     }
 
     if ("reports_to" in body) {
@@ -649,6 +692,9 @@ export async function PATCH(req) {
     }
     if (Array.isArray(body.hidden_tabs)) {
       updates.hidden_tabs = body.hidden_tabs;
+    }
+    if (body.permissions && typeof body.permissions === "object") {
+      updates.permissions = body.permissions;
     }
 
     if (Object.keys(updates).length === 0 && body.action === "reset_password") {
@@ -711,7 +757,10 @@ export async function DELETE(req) {
     }
 
     const tenantId = isSuperAdmin
-      ? body.tenant_id || new URL(req.url).searchParams.get("tenant_id") || caller.profile.tenant_id || null
+      ? body.tenant_id ||
+        new URL(req.url).searchParams.get("tenant_id") ||
+        caller.profile.tenant_id ||
+        null
       : caller.profile.tenant_id;
 
     let targetQuery = supabase
