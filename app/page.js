@@ -1142,6 +1142,3 @@ export default function HomePage() {
     </div>
   );
 }
-```[cite: 22]
-
-Make sure `AccountSetupSection.jsx` also receives `initialSubTab = ""` and switches to `"payment"` when `initialSubTab === "payment"`.
