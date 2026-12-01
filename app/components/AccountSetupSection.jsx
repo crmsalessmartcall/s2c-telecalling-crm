@@ -2,7 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { ALL_WORKSPACE_TABS, ROLE_DEFAULT_TABS, resolveVisibleTabsForProfile } from "@/app/page";
+import {
+  ALL_WORKSPACE_TABS,
+  ROLE_DEFAULT_TABS,
+  resolveVisibleTabsForProfile,
+} from "@/app/page";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import TransactionSection from "@/app/components/TransactionSection";
 import TenantsSection from "@/app/components/TenantsSection";
@@ -21,19 +25,19 @@ const INTERNAL_PROFILES = [
   {
     role: "billing",
     label: "Billing User (Payment & Receipts)",
-    description: "Handles payment verification, receipts, and billing history.",
+    description: "Global billing access to verify payments, view receipts, and inspect billing across tenants.",
     defaultTabs: ["Account Setup", "Reports", "Profile"],
   },
   {
     role: "support",
-    label: "Support User (Account & User Support)",
-    description: "Assists with internal account support, user lookups, and tickets.",
+    label: "Support / NOC User (Account & User Support)",
+    description: "Internal support/NOC access for account/user troubleshooting without external call monitoring.",
     defaultTabs: ["Account Setup", "Reports", "Profile"],
   },
   {
     role: "provisioning",
     label: "Provisioning User (Setup & Configuration)",
-    description: "Handles account configuration and seat/workspace setup.",
+    description: "Internal configuration access for workspace/seat setup on granted tabs.",
     defaultTabs: ["Account Setup", "Reports", "Profile"],
   },
 ];
@@ -77,17 +81,24 @@ export default function AccountSetupSection({
   const isSuperAdmin = profile?.role === "super_admin";
 
   const visibleSubTabs = useMemo(() => {
-    const base = [
+    if (isSuperAdmin) {
+      return [
+        { id: "tenants_licenses", label: "Tenants & Licenses" },
+        { id: "user_config", label: "User Configuration" },
+        { id: "license_history", label: "License History" },
+        { id: "payment", label: "Payment" },
+        { id: "kyc", label: "KYC" },
+        { id: "internal_access", label: "Internal Profiles & Tab Access" },
+      ];
+    }
+
+    // Tenant Admin / Admin: no "Tenants & Licenses" and no "Internal Profiles & Tab Access"
+    return [
       { id: "user_config", label: "User Configuration" },
       { id: "license_history", label: "License History" },
       { id: "payment", label: "Payment" },
       { id: "kyc", label: "KYC" },
-      { id: "internal_access", label: "Internal Profiles & Tab Access" },
     ];
-    if (isSuperAdmin) {
-      base.splice(1, 0, { id: "tenants_licenses", label: "Tenants & Licenses" });
-    }
-    return base;
   }, [isSuperAdmin]);
 
   const [activeSubTab, setActiveSubTab] = useState(
@@ -96,7 +107,7 @@ export default function AccountSetupSection({
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
 
-  // Internal profile & tab visibility state
+  // Super Admin internal profile & tab visibility state
   const [selectedStaffId, setSelectedStaffId] = useState("");
   const [staffForm, setStaffForm] = useState({
     user_id: "",
@@ -104,7 +115,9 @@ export default function AccountSetupSection({
     email: "",
     password: "",
     role: "billing",
-    visible_tabs: [...(ROLE_DEFAULT_TABS.billing || ["Account Setup", "Profile"])],
+    visible_tabs: [
+      ...(ROLE_DEFAULT_TABS.billing || ["Account Setup", "Reports", "Profile"]),
+    ],
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
@@ -122,6 +135,12 @@ export default function AccountSetupSection({
   const [kycError, setKycError] = useState("");
 
   useEffect(() => {
+    if (!visibleSubTabs.some((t) => t.id === activeSubTab)) {
+      setActiveSubTab(visibleSubTabs[0]?.id || "user_config");
+    }
+  }, [visibleSubTabs, activeSubTab]);
+
+  useEffect(() => {
     if (selectedTenantScope) {
       setKycTenantId(selectedTenantScope);
     } else if (profile?.tenant_id && !kycTenantId) {
@@ -132,9 +151,7 @@ export default function AccountSetupSection({
   const internalUsers = useMemo(
     () =>
       (teamUsers || []).filter((u) =>
-        ["billing", "support", "provisioning", "admin", "tenant_admin", "super_admin"].includes(
-          u.role
-        )
+        ["billing", "support", "provisioning"].includes(u.role)
       ),
     [teamUsers]
   );
@@ -147,16 +164,6 @@ export default function AccountSetupSection({
       role: roleKey,
       visible_tabs: [...defaults],
     }));
-  }
-
-  function handleToggleStaffTab(tabName) {
-    setStaffForm((prev) => {
-      const exists = prev.visible_tabs.includes(tabName);
-      const nextTabs = exists
-        ? prev.visible_tabs.filter((t) => t !== tabName)
-        : [...prev.visible_tabs, tabName];
-      return { ...prev, visible_tabs: nextTabs };
-    });
   }
 
   function handleLoadExistingStaff(userId) {
@@ -189,7 +196,7 @@ export default function AccountSetupSection({
 
   async function handleSaveInternalStaff(e) {
     e.preventDefault();
-    if (!session?.access_token) return;
+    if (!session?.access_token || !isSuperAdmin) return;
     setSavingStaff(true);
     try {
       const hiddenTabs = ALL_WORKSPACE_TABS.filter(
@@ -209,9 +216,7 @@ export default function AccountSetupSection({
             role: staffForm.role,
             visible_tabs: staffForm.visible_tabs,
             hidden_tabs: hiddenTabs,
-            ...(isSuperAdmin && selectedTenantScope
-              ? { tenant_id: selectedTenantScope }
-              : {}),
+            ...(selectedTenantScope ? { tenant_id: selectedTenantScope } : {}),
           }),
         });
         if (!res.ok) {
@@ -238,9 +243,7 @@ export default function AccountSetupSection({
             phone_number: "",
             visible_tabs: staffForm.visible_tabs,
             hidden_tabs: hiddenTabs,
-            ...(isSuperAdmin && selectedTenantScope
-              ? { tenant_id: selectedTenantScope }
-              : {}),
+            ...(selectedTenantScope ? { tenant_id: selectedTenantScope } : {}),
           }),
         });
         if (!res.ok) {
@@ -255,7 +258,9 @@ export default function AccountSetupSection({
           role: staffForm.role,
           visible_tabs: [...staffForm.visible_tabs],
         });
-        onNotify?.(`Created internal ${staffForm.role} user with selected tab access.`);
+        onNotify?.(
+          `Created ${staffForm.role} user with selected tab access.`
+        );
       }
       await onReload?.();
     } finally {
@@ -399,8 +404,8 @@ export default function AccountSetupSection({
             </h2>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
               {isSuperAdmin
-                ? "Super Admin — Tenants & Licenses, User Configuration, License History, Payment, KYC, and Internal Staff Tab Access."
-                : "Admin Only — User Configuration, License History, Payment, KYC, and Internal Staff Tab Access."}
+                ? "Super Admin — Tenants & Licenses, User Configuration, License History, Payment, KYC, and Internal Profiles & Tab Access."
+                : "Tenant Admin — User Configuration, License History, Payment, and KYC."}
             </p>
           </div>
 
@@ -860,8 +865,8 @@ export default function AccountSetupSection({
         </div>
       )}
 
-      {/* Internal Staff Profiles & Per-Profile Tab Visibility */}
-      {activeSubTab === "internal_access" && (
+      {/* Internal Staff Profiles & Per-Profile Tab Visibility — Super Admin only */}
+      {activeSubTab === "internal_access" && isSuperAdmin && (
         <div
           style={{
             padding: 20,
@@ -874,10 +879,10 @@ export default function AccountSetupSection({
         >
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>
-              Internal Staff Profiles &amp; Tab Visibility
+              Internal Staff Profiles &amp; Tab Visibility (Super Admin)
             </h3>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-              For internal operations only (not external call monitoring). Select a profile role to load its default tabs, then toggle which tabs should be visible or hidden for that user.
+              Global/internal operations only (not external call monitoring). Select a profile to load its default tabs, then toggle which tabs are visible or hidden for that user.
             </p>
           </div>
 
@@ -962,7 +967,7 @@ export default function AccountSetupSection({
                   }}
                 >
                   <option value="billing">billing (Billing)</option>
-                  <option value="support">support (Support)</option>
+                  <option value="support">support (Support / NOC)</option>
                   <option value="provisioning">provisioning (Provisioning)</option>
                 </select>
               </label>
@@ -1045,7 +1050,6 @@ export default function AccountSetupSection({
               )}
             </div>
 
-            {/* Per-Tab Visible / Hidden Selector */}
             <div
               style={{
                 padding: 14,
