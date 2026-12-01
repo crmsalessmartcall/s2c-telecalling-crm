@@ -6,6 +6,7 @@ const READ_ROLES = new Set([
   "platform_ops",
   "billing",
   "billing_admin",
+  "provisioning",
 ]);
 
 const WRITE_ROLES = new Set(["super_admin", "platform_ops"]);
@@ -57,6 +58,8 @@ function buildApproverInfo(lp, actor) {
         ? "Super Admin"
         : actorRole === "billing" || actorRole === "billing_admin"
         ? "Billing"
+        : actorRole === "provisioning"
+        ? "Provisioning"
         : actorRole || "";
     const idLabel = actorUserId || (actorId ? String(actorId).slice(0, 8) : "");
     display = [
@@ -171,8 +174,14 @@ export async function POST(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: 401 });
     }
-    if (caller.profile.role !== "super_admin") {
-      return NextResponse.json({ error: "Only super_admin can create tenants" }, { status: 403 });
+    const isProvisioningAllowed =
+      caller.profile.role === "provisioning" &&
+      caller.profile.permissions?.manage_tenants !== false;
+    if (caller.profile.role !== "super_admin" && !isProvisioningAllowed) {
+      return NextResponse.json(
+        { error: "Only super_admin or authorized provisioning users can create tenants" },
+        { status: 403 }
+      );
     }
 
     const body = await req.json();
