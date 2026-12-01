@@ -155,6 +155,14 @@ export default function TransactionSection({
       ? canApproveProp
       : APPROVER_ROLES.has(profile?.role);
 
+  const hasZeroLicense = !hasGlobalView && Number(licenseSummary?.total_seats ?? 0) <= 0;
+
+  useEffect(() => {
+    if (hasZeroLicense && Number(usersCount) < 1) {
+      setUsersCount("1");
+    }
+  }, [hasZeroLicense, usersCount]);
+
   const quote = useMemo(
     () => computeQuote(usersCount, durationMonths),
     [usersCount, durationMonths]
@@ -407,6 +415,46 @@ export default function TransactionSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
+      {/* Zero License Notice for Tenant Admin */}
+      {hasZeroLicense && (
+        <div
+          style={{
+            padding: "12px 16px",
+            borderRadius: 10,
+            background: "#fffbeb",
+            border: "1px solid #f59e0b",
+            color: "#92400e",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          <span>
+            You currently have <strong>0 licenses</strong> (Tenant Admin access is free). Add at least <strong>1 license</strong> below and submit payment to unlock team users and workspace tabs.
+          </span>
+          <button
+            type="button"
+            onClick={() => setUsersCount("1")}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 6,
+              border: "1px solid #1d4ed8",
+              background: "#2563eb",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Select 1 License
+          </button>
+        </div>
+      )}
+
       {/* Structured Pending Verification Panel for Super Admin & Global Billing */}
       {canApprove && pendingTransactions.length > 0 && (
         <div
@@ -741,6 +789,7 @@ export default function TransactionSection({
                 UTR / Payment Reference *
                 <input
                   type="text"
+                  autoComplete="off"
                   placeholder="Enter UTR or transaction ID"
                   value={referenceNote}
                   onChange={(e) => setReferenceNote(e.target.value)}
@@ -757,6 +806,7 @@ export default function TransactionSection({
                 PAN (Optional)
                 <input
                   type="text"
+                  autoComplete="off"
                   placeholder="e.g. ABCDE1234F"
                   value={panNumber}
                   onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
@@ -772,6 +822,7 @@ export default function TransactionSection({
                 GSTIN (Optional)
                 <input
                   type="text"
+                  autoComplete="off"
                   placeholder="e.g. 27ABCDE1234F1Z5"
                   value={gstin}
                   onChange={(e) => setGstin(e.target.value.toUpperCase())}
@@ -935,6 +986,7 @@ export default function TransactionSection({
             )}
             <input
               type="text"
+              autoComplete="off"
               placeholder="Search receipt ID, tenant, UTR..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
