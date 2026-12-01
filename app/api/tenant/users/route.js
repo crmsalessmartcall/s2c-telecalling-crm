@@ -9,14 +9,16 @@ import {
 } from "@/lib/hierarchy";
 
 const VALID_TEAM_ROLES = new Set(["supervisor", "team_leader", "agent"]);
-const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "knock", "provisioning"]);
+const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "knock", "noc", "provisioning"]);
 const ALL_MANAGEABLE_ROLES = new Set([
+  "tenant_admin",
   "supervisor",
   "team_leader",
   "agent",
   "billing",
   "support",
   "knock",
+  "noc",
   "provisioning",
 ]);
 
@@ -57,74 +59,6 @@ async function suggestNextUserId(supabase, desiredId) {
   return `${base.slice(0, 15)}${Date.now().toString().slice(-5)}`;
 }
 
-async function insertProfileWithFallback(supabase, payload) {
-  const currentPayload = { ...payload };
-  const optionalCols = [
-    "visible_tabs",
-    "hidden_tabs",
-    "permissions",
-    "created_by_super_admin",
-  ];
-
-  for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
-    const { data, error } = await supabase
-      .from("profiles")
-      .insert(currentPayload)
-      .select()
-      .single();
-
-    if (!error) return { data, error: null };
-
-    const badCol = optionalCols.find(
-      (col) =>
-        col in currentPayload &&
-        new RegExp(`\\b${col}\\b|column`, "i").test(String(error.message || ""))
-    );
-    if (!badCol) {
-      return { data: null, error };
-    }
-    delete currentPayload[badCol];
-  }
-
-  return { data: null, error: new Error("Failed to insert profile") };
-}
-
-async function updateProfileWithFallback(supabase, profileRowId, updates, tenantId = null) {
-  const currentUpdates = { ...updates };
-  const optionalCols = [
-    "visible_tabs",
-    "hidden_tabs",
-    "permissions",
-    "created_by_super_admin",
-  ];
-
-  for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
-    if (Object.keys(currentUpdates).length === 0) {
-      let fetchQ = supabase.from("profiles").select().eq("id", profileRowId);
-      if (tenantId) fetchQ = fetchQ.eq("tenant_id", tenantId);
-      return fetchQ.single();
-    }
-
-    let q = supabase.from("profiles").update(currentUpdates).eq("id", profileRowId);
-    if (tenantId) q = q.eq("tenant_id", tenantId);
-    const { data, error } = await q.select().single();
-
-    if (!error) return { data, error: null };
-
-    const badCol = optionalCols.find(
-      (col) =>
-        col in currentUpdates &&
-        new RegExp(`\\b${col}\\b|column`, "i").test(String(error.message || ""))
-    );
-    if (!badCol) {
-      return { data: null, error };
-    }
-    delete currentUpdates[badCol];
-  }
-
-  return { data: null, error: new Error("Failed to update profile") };
-}
-
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -137,9 +71,10 @@ export async function GET(req) {
     const isGlobalStaff =
       GLOBAL_INTERNAL_ROLES.has(caller.profile.role) && !caller.profile.tenant_id;
     const reqTenantId = new URL(req.url).searchParams.get("tenant_id");
-    const tenantId = isSuperAdmin || isGlobalStaff
-      ? reqTenantId || caller.profile.tenant_id || null
-      : caller.profile.tenant_id;
+    const tenantId =
+      isSuperAdmin || isGlobalStaff
+        ? reqTenantId || caller.profile.tenant_id || null
+        : caller.profile.tenant_id;
 
     if (!tenantId && !isSuperAdmin && !isGlobalStaff) {
       return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
@@ -155,6 +90,7 @@ export async function GET(req) {
               "billing",
               "support",
               "knock",
+              "noc",
               "provisioning",
               "super_admin",
               "tenant_admin",
@@ -208,7 +144,7 @@ export async function GET(req) {
           .select("*")
           .or(
             isSuperAdmin || isGlobalStaff
-              ? `tenant_id.eq.${tenantId},role.in.(billing,support,knock,provisioning)`
+              ? `tenant_id.eq.${tenantId},role.in.(billing,support,knock,noc,provisioning)`
               : `tenant_id.eq.${tenantId}`
           )
           .order("created_at", { ascending: true }),
@@ -312,7 +248,7 @@ export async function POST(req) {
     const isGlobalInternal = GLOBAL_INTERNAL_ROLES.has(role);
     if (isGlobalInternal && !isSuperAdmin) {
       return NextResponse.json(
-        { error: "Only super_admin can create billing, support, knock, or provisioning users" },
+        { error: "Only super_admin can create global staff users" },
         { status: 403 }
       );
     }
@@ -333,8 +269,6 @@ export async function POST(req) {
       return NextResponse.json({ error: telCheck.error }, { status: 400 });
     }
 
-    // Global staff created by Super Admin have no tenant_id and no seat license restriction.
-    // Tenant Admin must stay within active tenant seat capacity.
     const tenantId = isGlobalInternal
       ? null
       : isSuperAdmin
@@ -437,10 +371,11 @@ export async function POST(req) {
         : {}),
     };
 
-    const { data: created, error: insErr } = await insertProfileWithFallback(
-      supabase,
-      profilePayload
-    );
+    const { data: created, error: insErr } = await supabase
+      .from("profiles")
+      .insert(profilePayload)
+      .select()
+      .single();
 
     if (insErr) {
       await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => {});
@@ -494,9 +429,7 @@ export async function PATCH(req) {
 
     let targetQuery = supabase
       .from("profiles")
-      .select(
-        "id, tenant_id, user_id, full_name, email, is_active, role, reports_to, telephony_type, phone_number"
-      )
+      .select("*")
       .eq("id", profileRowId);
 
     if (isTenantAdmin && tenantId) {
@@ -553,12 +486,12 @@ export async function PATCH(req) {
         }
       }
 
-      const { data: updated, error: updErr } = await updateProfileWithFallback(
-        supabase,
-        profileRowId,
-        { is_active: body.is_active },
-        isTenantAdmin ? tenantId : null
-      );
+      const { data: updated, error: updErr } = await supabase
+        .from("profiles")
+        .update({ is_active: body.is_active })
+        .eq("id", profileRowId)
+        .select()
+        .single();
 
       if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
       return NextResponse.json({ user: updated });
@@ -621,21 +554,12 @@ export async function PATCH(req) {
     if (nextRole !== target.role) {
       if (GLOBAL_INTERNAL_ROLES.has(nextRole) && !isSuperAdmin) {
         return NextResponse.json(
-          { error: "Only super_admin can assign billing, support, knock, or provisioning roles" },
+          { error: "Only super_admin can assign global staff roles" },
           { status: 403 }
         );
       }
       const allowedRoles = isSuperAdmin
-        ? [
-            "tenant_admin",
-            "supervisor",
-            "team_leader",
-            "agent",
-            "billing",
-            "support",
-            "knock",
-            "provisioning",
-          ]
+        ? Array.from(ALL_MANAGEABLE_ROLES)
         : ["tenant_admin", "supervisor", "team_leader", "agent"];
       if (!allowedRoles.includes(nextRole)) {
         return NextResponse.json({ error: "Invalid role specified" }, { status: 400 });
@@ -694,7 +618,12 @@ export async function PATCH(req) {
       updates.hidden_tabs = body.hidden_tabs;
     }
     if (body.permissions && typeof body.permissions === "object") {
-      updates.permissions = body.permissions;
+      updates.permissions = {
+        ...(target.permissions && typeof target.permissions === "object"
+          ? target.permissions
+          : {}),
+        ...body.permissions,
+      };
     }
 
     if (Object.keys(updates).length === 0 && body.action === "reset_password") {
@@ -705,12 +634,12 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "No valid update fields provided" }, { status: 400 });
     }
 
-    const { data: updatedUser, error: updErr } = await updateProfileWithFallback(
-      supabase,
-      profileRowId,
-      updates,
-      isTenantAdmin ? tenantId : null
-    );
+    const { data: updatedUser, error: updErr } = await supabase
+      .from("profiles")
+      .update(updates)
+      .eq("id", profileRowId)
+      .select()
+      .single();
 
     if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
 
