@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { buildHierarchyOptions } from "@/lib/hierarchy";
+import { buildHierarchyOptions, normalizeTelephonyType } from "@/lib/hierarchy";
 
 const STATUS_BADGE = {
   active: { bg: "#dcfce7", fg: "#166534", label: "Active" },
@@ -57,7 +57,7 @@ export default function TeamLicensesSection({
 
   useEffect(() => {
     if (!isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(newUserForm.role)) {
-      setNewUserForm((prev) => ({ ...prev, role: "agent" }));
+      setNewUserForm((prev) => ({ ...prev, role: "agent", reports_to: "" }));
     }
   }, [isSuperAdmin, newUserForm.role]);
 
@@ -92,12 +92,19 @@ export default function TeamLicensesSection({
     });
   }, [userFilterTab, disabledUsers, activeUsers, searchQuery]);
 
-  const hierarchyOptions = useMemo(() => {
+  const createHierarchyOptions = useMemo(() => {
     const candidates = (teamUsers || []).filter(
       (u) => (u.status || "active") === "active"
     );
-    return buildHierarchyOptions(candidates, profile);
-  }, [teamUsers, profile]);
+    return buildHierarchyOptions(candidates, newUserForm.role, profile, null);
+  }, [teamUsers, newUserForm.role, profile]);
+
+  const editHierarchyOptions = useMemo(() => {
+    const candidates = (teamUsers || []).filter(
+      (u) => (u.status || "active") === "active"
+    );
+    return buildHierarchyOptions(candidates, editForm.role, profile, editingUserId);
+  }, [teamUsers, editForm.role, profile, editingUserId]);
 
   const totalSeats = Number(licenseSummary?.total_seats || 0);
   const usedSeats = Number(licenseSummary?.used_seats || 0);
@@ -134,6 +141,7 @@ export default function TeamLicensesSection({
           user_id: newUserForm.user_id.trim(),
           full_name: newUserForm.full_name.trim(),
           email: newUserForm.email.trim().toLowerCase(),
+          telephony_type: normalizeTelephonyType(newUserForm.telephony_type),
           phone_number: newUserForm.phone_number.trim(),
           reports_to: newUserForm.reports_to || null,
           ...(isSuperAdmin && selectedTenantScope
@@ -174,7 +182,7 @@ export default function TeamLicensesSection({
           ? "agent"
           : u.role || "agent",
       reports_to: u.reports_to || "",
-      telephony_type: u.telephony_type || "mobile",
+      telephony_type: normalizeTelephonyType(u.telephony_type),
       phone_number: u.phone_number || "",
       status: u.status || "active",
     });
@@ -199,7 +207,7 @@ export default function TeamLicensesSection({
           full_name: editForm.full_name.trim(),
           role: editForm.role,
           reports_to: editForm.reports_to || null,
-          telephony_type: editForm.telephony_type,
+          telephony_type: normalizeTelephonyType(editForm.telephony_type),
           phone_number: editForm.phone_number.trim(),
           status: editForm.status,
           ...(isSuperAdmin && selectedTenantScope
@@ -566,7 +574,11 @@ export default function TeamLicensesSection({
               <select
                 value={newUserForm.role}
                 onChange={(e) =>
-                  setNewUserForm((f) => ({ ...f, role: e.target.value }))
+                  setNewUserForm((f) => ({
+                    ...f,
+                    role: e.target.value,
+                    reports_to: "",
+                  }))
                 }
                 style={{
                   padding: "7px 9px",
@@ -602,7 +614,7 @@ export default function TeamLicensesSection({
                   background: "#fff",
                 }}
               >
-                {hierarchyOptions.map((opt) => (
+                {createHierarchyOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
                   </option>
@@ -625,13 +637,13 @@ export default function TeamLicensesSection({
                 }}
               >
                 <option value="mobile">mobile (Phone optional)</option>
-                <option value="sim">sim</option>
-                <option value="sip">sip</option>
+                <option value="simple2call">simple2call (Phone required)</option>
               </select>
             </label>
 
             <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
-              Phone Number (Optional)
+              Phone Number{" "}
+              {newUserForm.telephony_type === "simple2call" ? "*" : "(Optional)"}
               <input
                 type="text"
                 placeholder="e.g. 9822334455"
@@ -639,6 +651,7 @@ export default function TeamLicensesSection({
                 onChange={(e) =>
                   setNewUserForm((f) => ({ ...f, phone_number: e.target.value }))
                 }
+                required={newUserForm.telephony_type === "simple2call"}
                 style={{
                   padding: "7px 9px",
                   borderRadius: 6,
@@ -819,7 +832,11 @@ export default function TeamLicensesSection({
                           <select
                             value={editForm.role}
                             onChange={(e) =>
-                              setEditForm((f) => ({ ...f, role: e.target.value }))
+                              setEditForm((f) => ({
+                                ...f,
+                                role: e.target.value,
+                                reports_to: "",
+                              }))
                             }
                             style={{
                               padding: "4px 6px",
@@ -870,7 +887,7 @@ export default function TeamLicensesSection({
                               background: "#fff",
                             }}
                           >
-                            {hierarchyOptions.map((opt) => (
+                            {editHierarchyOptions.map((opt) => (
                               <option key={opt.value} value={opt.value}>
                                 {opt.label}
                               </option>
@@ -902,8 +919,7 @@ export default function TeamLicensesSection({
                               }}
                             >
                               <option value="mobile">mobile</option>
-                              <option value="sim">sim</option>
-                              <option value="sip">sip</option>
+                              <option value="simple2call">simple2call</option>
                             </select>
                             <input
                               type="text"
@@ -925,7 +941,9 @@ export default function TeamLicensesSection({
                           </div>
                         ) : (
                           <>
-                            <strong>{(u.telephony_type || "mobile").toUpperCase()}</strong>
+                            <strong>
+                              {normalizeTelephonyType(u.telephony_type).toUpperCase()}
+                            </strong>
                             {u.phone_number ? ` · ${u.phone_number}` : ""}
                           </>
                         )}
