@@ -231,13 +231,18 @@ export default function HomePage() {
 
   const isGlobalStaff = useMemo(() => isGlobalStaffProfile(profile), [profile]);
   const isSuperAdmin = profile?.role === "super_admin";
+  const isProvisioning = profile?.role === "provisioning";
+  const canInspectAllTenants =
+    isSuperAdmin ||
+    isProvisioning ||
+    profile?.role === "platform_ops" ||
+    Boolean(profile?.permissions?.manage_tenants);
 
   const baseAllowedTabs = useMemo(
     () => resolveVisibleTabsForProfile(profile),
     [profile]
   );
 
-  // Zero license applies only when tenant_admin has 0 total licenses (tenant_admin is free)
   const hasZeroLicenseForTenantAdmin = useMemo(() => {
     if (profile?.role !== "tenant_admin") return false;
     return Number(licenseInfo?.max ?? 0) <= 0;
@@ -340,6 +345,7 @@ export default function HomePage() {
   }, [profile?.id, activeProjects, visibleAllProjects]);
 
   const scopedLeads = useMemo(() => {
+    if (isProvisioning) return [];
     const uniqueLeads = dedupeById(leads || []);
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return uniqueLeads;
     const allowedIds = memberCampaignIdsForUser;
@@ -357,11 +363,11 @@ export default function HomePage() {
       }
       return false;
     });
-  }, [leads, profile, memberCampaignIdsForUser, hierarchyUserIds]);
+  }, [isProvisioning, leads, profile, memberCampaignIdsForUser, hierarchyUserIds]);
 
   const scopedCallLogs = useMemo(
-    () => dedupeById(callLogs || []),
-    [callLogs]
+    () => (isProvisioning ? [] : dedupeById(callLogs || [])),
+    [isProvisioning, callLogs]
   );
 
   const licenseSummaryForSection = useMemo(
@@ -471,6 +477,7 @@ export default function HomePage() {
         const params = new URLSearchParams();
         const targetTenant =
           currentProfile?.role === "super_admin" ||
+          currentProfile?.role === "provisioning" ||
           isGlobalStaffProfile(currentProfile)
             ? tenantScope
             : currentProfile?.tenant_id;
@@ -495,7 +502,10 @@ export default function HomePage() {
     async (token, currentProfile, projectId = "", tenantScope = "") => {
       const hasGlobalView =
         currentProfile?.role === "super_admin" ||
+        currentProfile?.role === "provisioning" ||
         isGlobalStaffProfile(currentProfile);
+      const isProv = currentProfile?.role === "provisioning";
+
       const configParams = new URLSearchParams();
       if (projectId) configParams.set("project_id", projectId);
       if (hasGlobalView && tenantScope) {
@@ -509,11 +519,23 @@ export default function HomePage() {
       }
       const leadsQs = leadsParams.toString() ? `?${leadsParams.toString()}` : "";
 
-      const [cfgRes, leadsRes, callsRes, repRes] = await Promise.all([
-        safeJsonFetch(`/api/call-config${cfgQs}`, {
-          cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
-        }),
+      const cfgRes = await safeJsonFetch(`/api/call-config${cfgQs}`, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (cfgRes.ok) {
+        setCallFields(dedupeById(cfgRes.data?.call_fields || []));
+        setDispositions(dedupeById(cfgRes.data?.dispositions || []));
+        setForms(dedupeById(cfgRes.data?.forms || []));
+      }
+
+      if (isProv) {
+        setLeads([]);
+        setCallLogs([]);
+        return;
+      }
+
+      const [leadsRes, callsRes, repRes] = await Promise.all([
         safeJsonFetch(`/api/leads${leadsQs}`, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
@@ -528,11 +550,6 @@ export default function HomePage() {
         }),
       ]);
 
-      if (cfgRes.ok) {
-        setCallFields(dedupeById(cfgRes.data?.call_fields || []));
-        setDispositions(dedupeById(cfgRes.data?.dispositions || []));
-        setForms(dedupeById(cfgRes.data?.forms || []));
-      }
       if (leadsRes.ok) setLeads(dedupeById(leadsRes.data?.leads || []));
       if (callsRes.ok) setCallLogs(dedupeById(callsRes.data?.calls || []));
       if (repRes.ok) {
@@ -558,6 +575,7 @@ export default function HomePage() {
       const token = currentSession.access_token;
       const role = currentProfile.role;
       const globalUser = isGlobalStaffProfile(currentProfile);
+      const isProv = role === "provisioning";
 
       let tenantScope =
         overrideTenantScope !== null
@@ -574,7 +592,10 @@ export default function HomePage() {
       );
 
       let loadedTenants = [];
-      if (globalUser || ["super_admin", "platform_ops"].includes(role)) {
+      if (
+        globalUser ||
+        ["super_admin", "platform_ops", "provisioning"].includes(role)
+      ) {
         const tRes = await safeJsonFetch("/api/admin/tenants", {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
@@ -582,7 +603,11 @@ export default function HomePage() {
         if (tRes.ok) {
           loadedTenants = dedupeById(tRes.data?.tenants || []);
           setTenants(loadedTenants);
-          if (role === "super_admin" && !tenantScope && loadedTenants[0]?.id) {
+          if (
+            (role === "super_admin" || role === "provisioning") &&
+            !tenantScope &&
+            loadedTenants[0]?.id
+          ) {
             tenantScope = loadedTenants[0].id;
             selectedTenantScopeRef.current = tenantScope;
             setSelectedTenantScope(tenantScope);
@@ -645,9 +670,11 @@ export default function HomePage() {
       if (role !== "platform_ops") {
         const effectiveScope =
           tenantScope ||
-          (role === "super_admin" ? loadedTenants[0]?.id || "" : "");
+          (role === "super_admin" || isProv
+            ? loadedTenants[0]?.id || ""
+            : "");
         const pUrl =
-          (role === "super_admin" || globalUser) && effectiveScope
+          (role === "super_admin" || isProv || globalUser) && effectiveScope
             ? `/api/projects?tenant_id=${encodeURIComponent(effectiveScope)}`
             : "/api/projects";
         const pRes = await safeJsonFetch(pUrl, {
@@ -675,7 +702,7 @@ export default function HomePage() {
             token,
             currentProfile,
             activeProj,
-            role === "super_admin" || globalUser ? effectiveScope : ""
+            role === "super_admin" || isProv || globalUser ? effectiveScope : ""
           );
         }
       } else {
@@ -786,7 +813,7 @@ export default function HomePage() {
 
   const handleDialLeadWithAutoAssign = useCallback(
     async (lead) => {
-      if (!lead || hasZeroLicenseForTenantAdmin) return;
+      if (!lead || hasZeroLicenseForTenantAdmin || isProvisioning) return;
       let targetLead = lead;
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
@@ -820,12 +847,12 @@ export default function HomePage() {
       setDialLeadRequest(targetLead);
       setActiveTab("Dialer");
     },
-    [profile, session?.access_token, hasZeroLicenseForTenantAdmin]
+    [profile, session?.access_token, hasZeroLicenseForTenantAdmin, isProvisioning]
   );
 
   const handleOpenFollowUpLead = useCallback(
     async (lead) => {
-      if (!lead || hasZeroLicenseForTenantAdmin) return;
+      if (!lead || hasZeroLicenseForTenantAdmin || isProvisioning) return;
       let targetLead = lead;
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
@@ -882,6 +909,7 @@ export default function HomePage() {
       session?.access_token,
       hasZeroLicenseForTenantAdmin,
       isGlobalStaff,
+      isProvisioning,
     ]
   );
 
@@ -997,7 +1025,8 @@ export default function HomePage() {
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
   const canViewProspectBrowse =
     isSuperAdmin || hasPermission(profile, "prospect_browse");
-  const canViewReports = isSuperAdmin || hasPermission(profile, "view_reports");
+  const canViewReports =
+    !isProvisioning && (isSuperAdmin || hasPermission(profile, "view_reports"));
 
   return (
     <div
@@ -1048,9 +1077,7 @@ export default function HomePage() {
               session.access_token,
               profile,
               selectedProjectIdRef.current,
-              profile.role === "super_admin" || isGlobalStaff
-                ? selectedTenantScopeRef.current
-                : ""
+              canInspectAllTenants ? selectedTenantScopeRef.current : ""
             );
           }
         }}
@@ -1236,7 +1263,7 @@ export default function HomePage() {
           />
         )}
 
-      {isCampaignTab && (!isGlobalStaff || canViewProspectBrowse) && (
+      {isCampaignTab && (!isGlobalStaff || isProvisioning || canViewProspectBrowse) && (
         <CampaignsSection
           session={session}
           profile={profile}
@@ -1260,9 +1287,7 @@ export default function HomePage() {
               session.access_token,
               profile,
               nextProj,
-              profile.role === "super_admin" || isGlobalStaff
-                ? selectedTenantScopeRef.current
-                : ""
+              canInspectAllTenants ? selectedTenantScopeRef.current : ""
             );
           }}
           projectsCountAll={
@@ -1285,7 +1310,7 @@ export default function HomePage() {
         />
       )}
 
-      {effectiveActiveTab === "Follow-Ups" && (
+      {effectiveActiveTab === "Follow-Ups" && !isProvisioning && (
         <FollowUpsSection
           session={session}
           profile={profile}
@@ -1302,7 +1327,7 @@ export default function HomePage() {
         />
       )}
 
-      {isDialerTab && (
+      {isDialerTab && !isProvisioning && (
         <DialerSection
           session={session}
           profile={profile}
@@ -1322,10 +1347,9 @@ export default function HomePage() {
         />
       )}
 
-      {effectiveActiveTab === "Reports" &&
-        (!isGlobalStaff || canViewReports) && (
-          <ReportsSection reportData={reportData} />
-        )}
+      {effectiveActiveTab === "Reports" && canViewReports && (
+        <ReportsSection reportData={reportData} />
+      )}
 
       {effectiveActiveTab === "Profile" && (
         <ProfileSection
