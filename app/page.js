@@ -199,10 +199,38 @@ export default function HomePage() {
     selectedProjectIdRef.current = selectedProjectId;
   }, [selectedProjectId]);
 
-  const allowedTabs = useMemo(
+  const baseAllowedTabs = useMemo(
     () => resolveVisibleTabsForProfile(profile),
     [profile]
   );
+
+  // When tenant_admin has 0 licenses, only Account Setup (Payment) is unlocked; other tabs are greyed out
+  const hasZeroLicenseForTenantAdmin = useMemo(() => {
+    if (profile?.role !== "tenant_admin") return false;
+    return Number(licenseInfo?.max ?? 0) <= 0;
+  }, [profile?.role, licenseInfo?.max]);
+
+  const allowedTabs = useMemo(() => {
+    if (hasZeroLicenseForTenantAdmin) {
+      return ["Account Setup"];
+    }
+    return baseAllowedTabs;
+  }, [hasZeroLicenseForTenantAdmin, baseAllowedTabs]);
+
+  const greyedOutTabs = useMemo(() => {
+    if (!hasZeroLicenseForTenantAdmin) return [];
+    return baseAllowedTabs.filter((t) => t !== "Account Setup");
+  }, [hasZeroLicenseForTenantAdmin, baseAllowedTabs]);
+
+  useEffect(() => {
+    if (!profile?.id) return;
+    if (hasZeroLicenseForTenantAdmin) {
+      setAccountSetupSubTabRequest("payment");
+      if (activeTab !== "Account Setup") {
+        setActiveTab("Account Setup");
+      }
+    }
+  }, [profile?.id, hasZeroLicenseForTenantAdmin, activeTab]);
 
   const hierarchyUserIds = useMemo(() => {
     if (!profile?.id) return new Set();
@@ -502,6 +530,7 @@ export default function HomePage() {
 
       await loadCampaignMembers(token, currentProfile, tenantScope);
 
+      let activeSeatsForTenant = 0;
       if (currentProfile.tenant_id) {
         const uRes = await safeJsonFetch("/api/tenant/users", {
           cache: "no-store",
@@ -510,21 +539,28 @@ export default function HomePage() {
         if (uRes.ok) {
           const activeSeats =
             uRes.data?.active_seats ?? uRes.data?.tenant?.max_licenses ?? 0;
+          activeSeatsForTenant = Number(activeSeats || 0);
           const used = uRes.data?.used_licenses ?? 0;
           const usersList = dedupeById(uRes.data?.users || []);
           setTeamUsers(usersList);
           setTenantLicenseHistory(dedupeById(uRes.data?.license_periods || []));
           setLicenseInfo({
             used,
-            max: activeSeats,
-            remaining: Math.max(0, activeSeats - used),
-            overCapacity: Math.max(0, used - activeSeats),
+            max: activeSeatsForTenant,
+            remaining: Math.max(0, activeSeatsForTenant - used),
+            overCapacity: Math.max(0, used - activeSeatsForTenant),
           });
           const refreshedSelf = usersList.find((u) => u.id === currentProfile.id);
           if (refreshedSelf) {
             setProfile((prev) => ({ ...(prev || {}), ...refreshedSelf }));
           }
         }
+      }
+
+      if (role === "tenant_admin" && activeSeatsForTenant <= 0) {
+        setActiveTab("Account Setup");
+        setAccountSetupSubTabRequest("payment");
+        return;
       }
 
       if (role !== "platform_ops") {
@@ -628,7 +664,7 @@ export default function HomePage() {
           setProfile(null);
           setAuthError(
             seatCheck.data?.error ||
-              "Login blocked: please verify your email or check your active seat license."
+              "Login blocked: please verify your email or check your account status."
           );
           return;
         }
@@ -671,7 +707,7 @@ export default function HomePage() {
 
   const handleDialLeadWithAutoAssign = useCallback(
     async (lead) => {
-      if (!lead) return;
+      if (!lead || hasZeroLicenseForTenantAdmin) return;
       let targetLead = lead;
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
@@ -705,12 +741,12 @@ export default function HomePage() {
       setDialLeadRequest(targetLead);
       setActiveTab("Dialer");
     },
-    [profile, session?.access_token]
+    [profile, session?.access_token, hasZeroLicenseForTenantAdmin]
   );
 
   const handleOpenFollowUpLead = useCallback(
     async (lead) => {
-      if (!lead) return;
+      if (!lead || hasZeroLicenseForTenantAdmin) return;
       let targetLead = lead;
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
@@ -758,7 +794,7 @@ export default function HomePage() {
         setActiveTab("Follow-Ups");
       }
     },
-    [allowedTabs, loadCampaignAndLeadsData, profile, session?.access_token]
+    [allowedTabs, loadCampaignAndLeadsData, profile, session?.access_token, hasZeroLicenseForTenantAdmin]
   );
 
   async function handleLogin(e) {
@@ -862,8 +898,11 @@ export default function HomePage() {
     );
   }
 
-  const isCampaignTab = activeTab === "Campaigns";
-  const isDialerTab = activeTab === "Dialer";
+  const effectiveActiveTab = hasZeroLicenseForTenantAdmin
+    ? "Account Setup"
+    : activeTab;
+  const isCampaignTab = effectiveActiveTab === "Campaigns";
+  const isDialerTab = effectiveActiveTab === "Dialer";
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
 
   return (
@@ -878,9 +917,19 @@ export default function HomePage() {
     >
       <PortalHeader
         profile={profile}
-        tabs={allowedTabs}
-        activeTab={activeTab}
+        tabs={baseAllowedTabs}
+        disabledTabs={greyedOutTabs}
+        activeTab={effectiveActiveTab}
         onSelectTab={async (tab) => {
+          if (hasZeroLicenseForTenantAdmin && tab !== "Account Setup") {
+            setAccountSetupSubTabRequest("payment");
+            setActiveTab("Account Setup");
+            setStatusMessage(
+              "You currently have 0 active licenses. Complete your license payment in Account Setup to unlock other tabs."
+            );
+            return;
+          }
+
           setStatusMessage("");
           if (tab !== "Account Setup") {
             setAccountSetupSubTabRequest("");
@@ -922,7 +971,52 @@ export default function HomePage() {
         }}
       />
 
-      {expiringLicenseAlert && (
+      {hasZeroLicenseForTenantAdmin && (
+        <div
+          style={{
+            padding: "12px 16px",
+            marginBottom: 16,
+            borderRadius: 10,
+            border: "1px solid #f59e0b",
+            background: "#fffbeb",
+            color: "#92400e",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          <span>
+            🔒 You currently have <strong>0 active licenses</strong>. Only{" "}
+            <strong>Account Setup</strong> (Payment) is available—other tabs are
+            greyed out until your license is active.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAccountSetupSubTabRequest("payment");
+              setActiveTab("Account Setup");
+            }}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 7,
+              border: "1px solid #1d4ed8",
+              background: "#2563eb",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Go to Payment
+          </button>
+        </div>
+      )}
+
+      {!hasZeroLicenseForTenantAdmin && expiringLicenseAlert && (
         <div
           style={{
             padding: "12px 16px",
@@ -1003,7 +1097,8 @@ export default function HomePage() {
         </div>
       )}
 
-      {profile.role !== "platform_ops" &&
+      {!hasZeroLicenseForTenantAdmin &&
+        profile.role !== "platform_ops" &&
         !["billing", "support", "provisioning"].includes(profile.role) && (
           <div style={{ marginBottom: 16 }}>
             <FollowUpAlertsBanner
@@ -1012,14 +1107,14 @@ export default function HomePage() {
               teamUsers={hierarchyOnlyTeamUsers}
               activeProjects={visibleAllProjects}
               selectedProjectId={
-                activeTab === "Follow-Ups" ? "" : selectedProjectId
+                effectiveActiveTab === "Follow-Ups" ? "" : selectedProjectId
               }
               onOpenFollowUpLead={handleOpenFollowUpLead}
             />
           </div>
         )}
 
-      {activeTab === "Account Setup" &&
+      {effectiveActiveTab === "Account Setup" &&
         ADMIN_ROLES.has(profile.role) &&
         allowedTabs.includes("Account Setup") && (
           <AccountSetupSection
@@ -1090,7 +1185,7 @@ export default function HomePage() {
         />
       )}
 
-      {activeTab === "Follow-Ups" && (
+      {effectiveActiveTab === "Follow-Ups" && (
         <FollowUpsSection
           session={session}
           profile={profile}
@@ -1127,9 +1222,9 @@ export default function HomePage() {
         />
       )}
 
-      {activeTab === "Reports" && <ReportsSection reportData={reportData} />}
+      {effectiveActiveTab === "Reports" && <ReportsSection reportData={reportData} />}
 
-      {activeTab === "Profile" && (
+      {effectiveActiveTab === "Profile" && (
         <ProfileSection
           key={`${profile.id}-${profile.full_name || ""}-${profile.email || ""}-${profile.phone_number || ""}-${profile.telephony_type || ""}`}
           session={session}
