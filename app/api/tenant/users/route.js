@@ -8,6 +8,17 @@ import {
   validateReportingTarget,
 } from "@/lib/hierarchy";
 
+const VALID_TEAM_ROLES = new Set(["supervisor", "team_leader", "agent"]);
+const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "provisioning"]);
+const ALL_MANAGEABLE_ROLES = new Set([
+  "supervisor",
+  "team_leader",
+  "agent",
+  "billing",
+  "support",
+  "provisioning",
+]);
+
 function normalizeUserId(raw) {
   return String(raw || "")
     .trim()
@@ -45,7 +56,75 @@ async function suggestNextUserId(supabase, desiredId) {
   return `${base.slice(0, 15)}${Date.now().toString().slice(-5)}`;
 }
 
-const VALID_TEAM_ROLES = new Set(["supervisor", "team_leader", "agent"]);
+async function insertProfileWithTabFallback(supabase, payload) {
+  const fullPayload = { ...payload };
+  const hasTabFields =
+    "visible_tabs" in fullPayload || "hidden_tabs" in fullPayload;
+
+  let { data, error } = await supabase
+    .from("profiles")
+    .insert(fullPayload)
+    .select()
+    .single();
+
+  if (
+    error &&
+    hasTabFields &&
+    /visible_tabs|hidden_tabs|column/i.test(String(error.message || ""))
+  ) {
+    const fallbackPayload = { ...fullPayload };
+    delete fallbackPayload.visible_tabs;
+    delete fallbackPayload.hidden_tabs;
+    const retry = await supabase
+      .from("profiles")
+      .insert(fallbackPayload)
+      .select()
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
+
+  return { data, error };
+}
+
+async function updateProfileWithTabFallback(supabase, profileRowId, updates, tenantId = null) {
+  const hasTabFields =
+    "visible_tabs" in updates || "hidden_tabs" in updates;
+
+  let query = supabase.from("profiles").update(updates).eq("id", profileRowId);
+  if (tenantId) {
+    query = query.eq("tenant_id", tenantId);
+  }
+  let { data, error } = await query.select().single();
+
+  if (
+    error &&
+    hasTabFields &&
+    /visible_tabs|hidden_tabs|column/i.test(String(error.message || ""))
+  ) {
+    const fallbackUpdates = { ...updates };
+    delete fallbackUpdates.visible_tabs;
+    delete fallbackUpdates.hidden_tabs;
+    if (Object.keys(fallbackUpdates).length === 0) {
+      let fetchQ = supabase.from("profiles").select().eq("id", profileRowId);
+      if (tenantId) fetchQ = fetchQ.eq("tenant_id", tenantId);
+      const currentRes = await fetchQ.single();
+      return { data: currentRes.data, error: currentRes.error };
+    }
+    let retryQ = supabase
+      .from("profiles")
+      .update(fallbackUpdates)
+      .eq("id", profileRowId);
+    if (tenantId) {
+      retryQ = retryQ.eq("tenant_id", tenantId);
+    }
+    const retry = await retryQ.select().single();
+    data = retry.data;
+    error = retry.error;
+  }
+
+  return { data, error };
+}
 
 export async function GET(req) {
   try {
@@ -54,20 +133,73 @@ export async function GET(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (!caller.profile.tenant_id) {
+
+    const isSuperAdmin = caller.profile.role === "super_admin";
+    const reqTenantId = new URL(req.url).searchParams.get("tenant_id");
+    const tenantId = isSuperAdmin
+      ? reqTenantId || caller.profile.tenant_id || null
+      : caller.profile.tenant_id;
+
+    if (!tenantId && !isSuperAdmin) {
       return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
-    const tenantId = caller.profile.tenant_id;
+    if (!tenantId && isSuperAdmin) {
+      const [{ data: users, error: uErr }, { data: periods, error: lpErr }] =
+        await Promise.all([
+          supabase
+            .from("profiles")
+            .select(
+              "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
+            )
+            .in("role", ["billing", "support", "provisioning", "super_admin"])
+            .order("created_at", { ascending: true }),
+          supabase
+            .from("license_periods")
+            .select("id, tenant_id, seat_count, starts_at, ends_at, reason, created_at")
+            .order("starts_at", { ascending: false })
+            .limit(50),
+        ]);
+
+      if (uErr) return NextResponse.json({ error: uErr.message }, { status: 400 });
+
+      const list = (users || []).map((u) => ({
+        ...u,
+        telephony_type: normalizeTelephonyType(u.telephony_type),
+      }));
+      const nowMs = Date.now();
+      const licenseHistory = lpErr
+        ? []
+        : (periods || []).map((p) => {
+            const statusInfo = getLicensePeriodState(p, nowMs);
+            return {
+              ...p,
+              period_state: statusInfo.state,
+              period_label: statusInfo.label,
+              is_active_now: statusInfo.isActiveNow,
+            };
+          });
+
+      return NextResponse.json({
+        tenant: null,
+        active_seats: 0,
+        used_licenses: 0,
+        remaining_licenses: 0,
+        over_capacity: 0,
+        license_periods: licenseHistory,
+        users: list,
+      });
+    }
+
     const [{ data: tenant }, { data: users, error: uErr }, { data: periods, error: lpErr }] =
       await Promise.all([
-        supabase.from("tenants").select("*").eq("id", tenantId).single(),
+        supabase.from("tenants").select("*").eq("id", tenantId).maybeSingle(),
         supabase
           .from("profiles")
           .select(
             "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
           )
-          .eq("tenant_id", tenantId)
+          .or(`tenant_id.eq.${tenantId},role.in.(billing,support,provisioning)`)
           .order("created_at", { ascending: true }),
         supabase
           .from("license_periods")
@@ -83,7 +215,9 @@ export async function GET(req) {
       ...u,
       telephony_type: normalizeTelephonyType(u.telephony_type),
     }));
-    const usedLicenses = list.filter((u) => u.is_active).length;
+    const usedLicenses = list.filter(
+      (u) => u.is_active && u.tenant_id === tenantId && !GLOBAL_INTERNAL_ROLES.has(u.role)
+    ).length;
     const nowMs = Date.now();
 
     const licenseHistory = lpErr
@@ -99,7 +233,7 @@ export async function GET(req) {
         });
 
     return NextResponse.json({
-      tenant: { ...tenant, max_licenses: activeSeats },
+      tenant: tenant ? { ...tenant, max_licenses: activeSeats } : null,
       active_seats: activeSeats,
       used_licenses: usedLicenses,
       remaining_licenses: Math.max(0, activeSeats - usedLicenses),
@@ -119,8 +253,19 @@ export async function POST(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (caller.profile.role !== "tenant_admin" || !caller.profile.tenant_id) {
-      return NextResponse.json({ error: "Only tenant_admin can add users" }, { status: 403 });
+
+    const isSuperAdmin = caller.profile.role === "super_admin";
+    const isTenantAdmin = caller.profile.role === "tenant_admin";
+
+    if (!isSuperAdmin && !isTenantAdmin) {
+      return NextResponse.json(
+        { error: "Only tenant_admin or super_admin can add users" },
+        { status: 403 }
+      );
+    }
+
+    if (isTenantAdmin && !caller.profile.tenant_id) {
+      return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
     const body = await req.json();
@@ -148,11 +293,24 @@ export async function POST(req) {
         { status: 400 }
       );
     }
-    if (!VALID_TEAM_ROLES.has(role)) {
+
+    const isGlobalInternal = GLOBAL_INTERNAL_ROLES.has(role);
+    if (isGlobalInternal && !isSuperAdmin) {
+      return NextResponse.json(
+        { error: "Only super_admin can create billing, support, or provisioning users" },
+        { status: 403 }
+      );
+    }
+
+    if (!isSuperAdmin && !VALID_TEAM_ROLES.has(role)) {
       return NextResponse.json(
         { error: "Invalid user role. Allowed roles: supervisor, team_leader, agent" },
         { status: 400 }
       );
+    }
+
+    if (isSuperAdmin && !ALL_MANAGEABLE_ROLES.has(role)) {
+      return NextResponse.json({ error: "Invalid user role specified" }, { status: 400 });
     }
 
     const telCheck = validateTelephonyAndPhone(body.telephony_type, body.phone_number);
@@ -160,23 +318,41 @@ export async function POST(req) {
       return NextResponse.json({ error: telCheck.error }, { status: 400 });
     }
 
-    const tenantId = caller.profile.tenant_id;
+    const tenantId = isSuperAdmin
+      ? body.tenant_id || caller.profile.tenant_id || null
+      : caller.profile.tenant_id;
 
-    // Fetch existing tenant profiles to validate reporting hierarchy
-    const { data: tenantProfiles } = await supabase
-      .from("profiles")
-      .select("id, role, is_active")
-      .eq("tenant_id", tenantId);
+    let mgrReportsTo = null;
+    if (!isGlobalInternal && tenantId) {
+      const { data: tenantProfiles } = await supabase
+        .from("profiles")
+        .select("id, role, is_active")
+        .eq("tenant_id", tenantId);
 
-    const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
-    const defaultReportsTo =
-      body.reports_to !== undefined && body.reports_to !== ""
-        ? body.reports_to
-        : caller.profile.id;
+      const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
+      const defaultReportsTo =
+        body.reports_to !== undefined && body.reports_to !== ""
+          ? body.reports_to
+          : isTenantAdmin
+          ? caller.profile.id
+          : null;
 
-    const mgrCheck = validateReportingTarget(role, defaultReportsTo, profilesById, null);
-    if (!mgrCheck.valid) {
-      return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
+      const mgrCheck = validateReportingTarget(role, defaultReportsTo, profilesById, null);
+      if (!mgrCheck.valid) {
+        return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
+      }
+      mgrReportsTo = mgrCheck.reports_to;
+
+      const activeSeats = await computeActiveSeats(supabase, tenantId);
+      const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
+      if (activeUsersCount >= activeSeats) {
+        return NextResponse.json(
+          {
+            error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or add a license block.`,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     const { data: dupUserId } = await supabase
@@ -191,17 +367,6 @@ export async function POST(req) {
         {
           error: `User ID "${humanUserId}" is already in use. Suggested available User ID: "${suggestion}".`,
           suggestion,
-        },
-        { status: 409 }
-      );
-    }
-
-    const activeSeats = await computeActiveSeats(supabase, tenantId);
-    const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
-    if (activeUsersCount >= activeSeats) {
-      return NextResponse.json(
-        {
-          error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or add a license block.`,
         },
         { status: 409 }
       );
@@ -230,22 +395,25 @@ export async function POST(req) {
       return NextResponse.json({ error: authErr.message }, { status: 400 });
     }
 
-    const { data: created, error: insErr } = await supabase
-      .from("profiles")
-      .insert({
-        id: authUser.user.id,
-        tenant_id: tenantId,
-        user_id: humanUserId,
-        full_name: fullName,
-        email,
-        role,
-        reports_to: mgrCheck.reports_to,
-        telephony_type: telCheck.telephony_type,
-        phone_number: telCheck.phone_number,
-        is_active: true,
-      })
-      .select()
-      .single();
+    const profilePayload = {
+      id: authUser.user.id,
+      tenant_id: isGlobalInternal ? null : tenantId,
+      user_id: humanUserId,
+      full_name: fullName,
+      email,
+      role,
+      reports_to: mgrReportsTo,
+      telephony_type: telCheck.telephony_type,
+      phone_number: telCheck.phone_number,
+      is_active: true,
+      ...(Array.isArray(body.visible_tabs) ? { visible_tabs: body.visible_tabs } : {}),
+      ...(Array.isArray(body.hidden_tabs) ? { hidden_tabs: body.hidden_tabs } : {}),
+    };
+
+    const { data: created, error: insErr } = await insertProfileWithTabFallback(
+      supabase,
+      profilePayload
+    );
 
     if (insErr) {
       await supabase.auth.admin.deleteUser(authUser.user.id).catch(() => {});
@@ -265,8 +433,19 @@ export async function PATCH(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (caller.profile.role !== "tenant_admin" || !caller.profile.tenant_id) {
-      return NextResponse.json({ error: "Only tenant_admin can update users" }, { status: 403 });
+
+    const isSuperAdmin = caller.profile.role === "super_admin";
+    const isTenantAdmin = caller.profile.role === "tenant_admin";
+
+    if (!isSuperAdmin && !isTenantAdmin) {
+      return NextResponse.json(
+        { error: "Only tenant_admin or super_admin can update users" },
+        { status: 403 }
+      );
+    }
+
+    if (isTenantAdmin && !caller.profile.tenant_id) {
+      return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
     const body = await req.json();
@@ -282,18 +461,25 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "Profile id is required" }, { status: 400 });
     }
 
-    const tenantId = caller.profile.tenant_id;
-    const { data: target } = await supabase
+    const tenantId = isSuperAdmin
+      ? body.tenant_id || caller.profile.tenant_id || null
+      : caller.profile.tenant_id;
+
+    let targetQuery = supabase
       .from("profiles")
       .select(
         "id, tenant_id, user_id, full_name, email, is_active, role, reports_to, telephony_type, phone_number"
       )
-      .eq("id", profileRowId)
-      .eq("tenant_id", tenantId)
-      .maybeSingle();
+      .eq("id", profileRowId);
+
+    if (isTenantAdmin && tenantId) {
+      targetQuery = targetQuery.eq("tenant_id", tenantId);
+    }
+
+    const { data: target } = await targetQuery.maybeSingle();
 
     if (!target) {
-      return NextResponse.json({ error: "User not found in your tenant" }, { status: 404 });
+      return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
     if (body.action === "reset_password" || (typeof body.password === "string" && body.password)) {
@@ -314,13 +500,20 @@ export async function PATCH(req) {
     }
 
     if (typeof body.is_active === "boolean" && Object.keys(body).length <= 3) {
-      if (body.is_active && !target.is_active) {
-        const activeSeats = await computeActiveSeats(supabase, tenantId);
+      if (
+        body.is_active &&
+        !target.is_active &&
+        target.tenant_id &&
+        !GLOBAL_INTERNAL_ROLES.has(target.role)
+      ) {
+        const activeSeats = await computeActiveSeats(supabase, target.tenant_id);
         const { data: members } = await supabase
           .from("profiles")
-          .select("id, is_active")
-          .eq("tenant_id", tenantId);
-        const activeUsersCount = (members || []).filter((m) => m.is_active).length;
+          .select("id, is_active, role")
+          .eq("tenant_id", target.tenant_id);
+        const activeUsersCount = (members || []).filter(
+          (m) => m.is_active && !GLOBAL_INTERNAL_ROLES.has(m.role)
+        ).length;
 
         if (activeUsersCount >= activeSeats) {
           return NextResponse.json(
@@ -332,13 +525,12 @@ export async function PATCH(req) {
         }
       }
 
-      const { data: updated, error: updErr } = await supabase
-        .from("profiles")
-        .update({ is_active: body.is_active })
-        .eq("id", profileRowId)
-        .eq("tenant_id", tenantId)
-        .select()
-        .single();
+      const { data: updated, error: updErr } = await updateProfileWithTabFallback(
+        supabase,
+        profileRowId,
+        { is_active: body.is_active },
+        isTenantAdmin ? tenantId : null
+      );
 
       if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
       return NextResponse.json({ user: updated });
@@ -399,28 +591,42 @@ export async function PATCH(req) {
     const nextRole =
       typeof body.role === "string" && body.role.trim() ? body.role.trim() : target.role;
     if (nextRole !== target.role) {
-      if (!["tenant_admin", "supervisor", "team_leader", "agent"].includes(nextRole)) {
+      if (GLOBAL_INTERNAL_ROLES.has(nextRole) && !isSuperAdmin) {
+        return NextResponse.json(
+          { error: "Only super_admin can assign billing, support, or provisioning roles" },
+          { status: 403 }
+        );
+      }
+      const allowedRoles = isSuperAdmin
+        ? ["tenant_admin", "supervisor", "team_leader", "agent", "billing", "support", "provisioning"]
+        : ["tenant_admin", "supervisor", "team_leader", "agent"];
+      if (!allowedRoles.includes(nextRole)) {
         return NextResponse.json({ error: "Invalid role specified" }, { status: 400 });
       }
       updates.role = nextRole;
     }
 
     if ("reports_to" in body) {
-      const { data: tenantProfiles } = await supabase
-        .from("profiles")
-        .select("id, role")
-        .eq("tenant_id", tenantId);
-      const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
-      const mgrCheck = validateReportingTarget(
-        nextRole,
-        body.reports_to || null,
-        profilesById,
-        profileRowId
-      );
-      if (!mgrCheck.valid) {
-        return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
+      const scopeTenant = target.tenant_id || tenantId;
+      if (scopeTenant && !GLOBAL_INTERNAL_ROLES.has(nextRole)) {
+        const { data: tenantProfiles } = await supabase
+          .from("profiles")
+          .select("id, role")
+          .eq("tenant_id", scopeTenant);
+        const profilesById = new Map((tenantProfiles || []).map((p) => [String(p.id), p]));
+        const mgrCheck = validateReportingTarget(
+          nextRole,
+          body.reports_to || null,
+          profilesById,
+          profileRowId
+        );
+        if (!mgrCheck.valid) {
+          return NextResponse.json({ error: mgrCheck.error }, { status: 400 });
+        }
+        updates.reports_to = mgrCheck.reports_to;
+      } else {
+        updates.reports_to = null;
       }
-      updates.reports_to = mgrCheck.reports_to;
     }
 
     if ("telephony_type" in body || "phone_number" in body) {
@@ -440,6 +646,13 @@ export async function PATCH(req) {
       updates.is_active = body.is_active;
     }
 
+    if (Array.isArray(body.visible_tabs)) {
+      updates.visible_tabs = body.visible_tabs;
+    }
+    if (Array.isArray(body.hidden_tabs)) {
+      updates.hidden_tabs = body.hidden_tabs;
+    }
+
     if (Object.keys(updates).length === 0 && body.action === "reset_password") {
       return NextResponse.json({ ok: true, password_reset: true, id: profileRowId });
     }
@@ -448,13 +661,12 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "No valid update fields provided" }, { status: 400 });
     }
 
-    const { data: updatedUser, error: updErr } = await supabase
-      .from("profiles")
-      .update(updates)
-      .eq("id", profileRowId)
-      .eq("tenant_id", tenantId)
-      .select()
-      .single();
+    const { data: updatedUser, error: updErr } = await updateProfileWithTabFallback(
+      supabase,
+      profileRowId,
+      updates,
+      isTenantAdmin ? tenantId : null
+    );
 
     if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
 
@@ -471,8 +683,19 @@ export async function DELETE(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (caller.profile.role !== "tenant_admin" || !caller.profile.tenant_id) {
-      return NextResponse.json({ error: "Only tenant_admin can delete users" }, { status: 403 });
+
+    const isSuperAdmin = caller.profile.role === "super_admin";
+    const isTenantAdmin = caller.profile.role === "tenant_admin";
+
+    if (!isSuperAdmin && !isTenantAdmin) {
+      return NextResponse.json(
+        { error: "Only tenant_admin or super_admin can delete users" },
+        { status: 403 }
+      );
+    }
+
+    if (isTenantAdmin && !caller.profile.tenant_id) {
+      return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
     const body = await req.json().catch(() => ({}));
@@ -489,19 +712,30 @@ export async function DELETE(req) {
       return NextResponse.json({ error: "You cannot delete your own admin account" }, { status: 400 });
     }
 
-    const tenantId = caller.profile.tenant_id;
-    const { data: target } = await supabase
+    const tenantId = isSuperAdmin
+      ? body.tenant_id || new URL(req.url).searchParams.get("tenant_id") || caller.profile.tenant_id || null
+      : caller.profile.tenant_id;
+
+    let targetQuery = supabase
       .from("profiles")
       .select("id, tenant_id")
-      .eq("id", profileRowId)
-      .eq("tenant_id", tenantId)
-      .maybeSingle();
+      .eq("id", profileRowId);
 
-    if (!target) {
-      return NextResponse.json({ error: "User not found in your tenant" }, { status: 404 });
+    if (isTenantAdmin && tenantId) {
+      targetQuery = targetQuery.eq("tenant_id", tenantId);
     }
 
-    await supabase.from("profiles").delete().eq("id", profileRowId).eq("tenant_id", tenantId);
+    const { data: target } = await targetQuery.maybeSingle();
+
+    if (!target) {
+      return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+
+    let delQuery = supabase.from("profiles").delete().eq("id", profileRowId);
+    if (isTenantAdmin && tenantId) {
+      delQuery = delQuery.eq("tenant_id", tenantId);
+    }
+    await delQuery;
     await supabase.auth.admin.deleteUser(profileRowId).catch(() => {});
 
     return NextResponse.json({ ok: true, deleted_id: profileRowId });
@@ -509,3 +743,4 @@ export async function DELETE(req) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
+```[cite: 17, 19, 20]
