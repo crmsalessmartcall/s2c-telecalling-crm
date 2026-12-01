@@ -1,6 +1,15 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 
+const READ_ROLES = new Set([
+  "super_admin",
+  "platform_ops",
+  "billing",
+  "billing_admin",
+]);
+
+const WRITE_ROLES = new Set(["super_admin", "platform_ops"]);
+
 export function getLicensePeriodState(period, nowMs = Date.now()) {
   const startMs = period.starts_at ? new Date(period.starts_at).getTime() : -Infinity;
   const endMs = period.ends_at ? new Date(period.ends_at).getTime() : Infinity;
@@ -35,6 +44,43 @@ export async function computeActiveSeats(supabase, tenantId) {
     .reduce((sum, p) => sum + Math.max(0, Number(p.seat_count || 0)), 0);
 }
 
+function buildApproverInfo(lp, actor) {
+  const actorId = lp.approved_by || lp.changed_by || actor?.id || null;
+  const actorUserId = actor?.user_id || null;
+  const actorName = actor?.full_name || actor?.email || null;
+  const actorRole = actor?.role || null;
+
+  let display = lp.approved_by_display || null;
+  if (!display && (actorId || actorName || actorRole)) {
+    const roleLabel =
+      actorRole === "super_admin"
+        ? "Super Admin"
+        : actorRole === "billing" || actorRole === "billing_admin"
+        ? "Billing"
+        : actorRole || "";
+    const idLabel = actorUserId || (actorId ? String(actorId).slice(0, 8) : "");
+    display = [
+      roleLabel,
+      actorName ? `— ${actorName}` : "",
+      idLabel ? `(ID: ${idLabel})` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+
+  return {
+    approved_by_id: actorId,
+    approved_by_user_id: actorUserId,
+    approved_by_name: actorName,
+    approved_by_email: actor?.email || null,
+    approved_by_role: actorRole,
+    approved_by_display: display,
+    changed_by_name: actor?.full_name || null,
+    changed_by_email: actor?.email || null,
+    changed_by_role: actorRole,
+  };
+}
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -42,17 +88,17 @@ export async function GET(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (!["super_admin", "platform_ops"].includes(caller.profile.role)) {
+    if (!READ_ROLES.has(caller.profile.role)) {
       return NextResponse.json({ error: "Not authorized to view tenants" }, { status: 403 });
     }
 
     const [{ data: tenants, error: tErr }, { data: profiles, error: pErr }, { data: periods, error: lpErr }] =
       await Promise.all([
         supabase.from("tenants").select("*").order("created_at", { ascending: true }),
-        supabase.from("profiles").select("id, tenant_id, full_name, email, role, is_active"),
+        supabase.from("profiles").select("id, user_id, tenant_id, full_name, email, role, is_active"),
         supabase
           .from("license_periods")
-          .select("id, tenant_id, seat_count, starts_at, ends_at, reason, changed_by, created_at")
+          .select("*")
           .order("starts_at", { ascending: false }),
       ]);
 
@@ -60,7 +106,7 @@ export async function GET(req) {
     if (pErr) return NextResponse.json({ error: pErr.message }, { status: 400 });
 
     const nowMs = Date.now();
-    const profileMap = new Map((profiles || []).map((pr) => [pr.id, pr]));
+    const profileMap = new Map((profiles || []).map((pr) => [String(pr.id), pr]));
 
     const enriched = (tenants || []).map((t, index) => {
       const numericId = t.tenant_no ?? t.numeric_id ?? index + 1;
@@ -72,15 +118,17 @@ export async function GET(req) {
         : (periods || [])
             .filter((lp) => lp.tenant_id === t.id)
             .map((lp) => {
-              const actor = profileMap.get(lp.changed_by);
+              const actorKey = String(lp.approved_by || lp.changed_by || "");
+              const actor = actorKey ? profileMap.get(actorKey) : null;
               const statusInfo = getLicensePeriodState(lp, nowMs);
+              const approverInfo = buildApproverInfo(lp, actor);
               return {
                 ...lp,
+                tenant_name: t.name || null,
                 period_state: statusInfo.state,
                 period_label: statusInfo.label,
                 is_active_now: statusInfo.isActiveNow,
-                changed_by_name: actor?.full_name || null,
-                changed_by_email: actor?.email || null,
+                ...approverInfo,
               };
             });
 
@@ -121,7 +169,7 @@ export async function POST(req) {
     const supabase = getServiceSupabase();
     const caller = await getCallerProfile(req, supabase);
     if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status });
+      return NextResponse.json({ error: caller.error }, { status: 401 });
     }
     if (caller.profile.role !== "super_admin") {
       return NextResponse.json({ error: "Only super_admin can create tenants" }, { status: 403 });
@@ -190,6 +238,7 @@ export async function POST(req) {
       ends_at: endsAtIso,
       reason: String(reason || "Initial seat block").trim(),
       changed_by: caller.profile.id,
+      approved_by: caller.profile.id,
     });
 
     const { data: authUser, error: authErr } = await supabase.auth.admin.createUser({
@@ -237,7 +286,7 @@ export async function PATCH(req) {
     if (caller.error) {
       return NextResponse.json({ error: caller.error }, { status: caller.status });
     }
-    if (!["super_admin", "platform_ops"].includes(caller.profile.role)) {
+    if (!WRITE_ROLES.has(caller.profile.role)) {
       return NextResponse.json({ error: "Not authorized to update tenant licenses" }, { status: 403 });
     }
 
@@ -320,6 +369,7 @@ export async function PATCH(req) {
         ends_at: endsAt,
         reason,
         changed_by: caller.profile.id,
+        approved_by: caller.profile.id,
       })
       .select()
       .single();
@@ -357,7 +407,7 @@ export async function DELETE(req) {
     const supabase = getServiceSupabase();
     const caller = await getCallerProfile(req, supabase);
     if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status });
+      return NextResponse.json({ error: caller.error }, { status: 401 });
     }
     if (caller.profile.role !== "super_admin") {
       return NextResponse.json({ error: "Only super_admin can delete tenants" }, { status: 403 });
