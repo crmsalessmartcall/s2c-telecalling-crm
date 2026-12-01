@@ -7,6 +7,13 @@ import {
   ROLE_DEFAULT_TABS,
   resolveVisibleTabsForProfile,
 } from "@/app/page";
+import {
+  GLOBAL_STAFF_ROLES,
+  GRANULAR_PERMISSIONS,
+  hasPermission,
+  isGlobalStaffProfile,
+  resolveGranularPermissions,
+} from "@/lib/accessControl";
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import TransactionSection from "@/app/components/TransactionSection";
 import TenantsSection from "@/app/components/TenantsSection";
@@ -17,6 +24,7 @@ const ADMIN_ROLES = new Set([
   "admin",
   "billing",
   "support",
+  "knock",
   "provisioning",
   "platform_ops",
 ]);
@@ -24,21 +32,24 @@ const ADMIN_ROLES = new Set([
 const INTERNAL_PROFILES = [
   {
     role: "billing",
-    label: "Billing User (Payment & Receipts)",
-    description: "Global billing access to verify payments, view receipts, and inspect billing across tenants.",
+    label: "Billing User (Global All-Tenant Billing)",
+    description:
+      "Global access across all tenants. Configure payment validation/approval, reports, or other pages/options.",
     defaultTabs: ["Account Setup", "Reports", "Profile"],
   },
   {
-    role: "support",
-    label: "Support / NOC User (Account & User Support)",
-    description: "Internal support/NOC access for account/user troubleshooting without external call monitoring.",
-    defaultTabs: ["Account Setup", "Reports", "Profile"],
+    role: "knock",
+    label: "Knock / Support User (Global All-Tenant Support & Reports)",
+    description:
+      "Global access across all tenants. Grant or restrict reports, prospect browse, or specific pages/settings.",
+    defaultTabs: ["Reports", "Campaigns", "Profile"],
   },
   {
     role: "provisioning",
-    label: "Provisioning User (Setup & Configuration)",
-    description: "Internal configuration access for workspace/seat setup on granted tabs.",
-    defaultTabs: ["Account Setup", "Reports", "Profile"],
+    label: "Provisioning User (Global All-Tenant Setup)",
+    description:
+      "Global access across all tenants. Grant or restrict setup, prospect/campaign settings, or tabs.",
+    defaultTabs: ["Account Setup", "Campaigns", "Profile"],
   },
 ];
 
@@ -73,6 +84,7 @@ export default function AccountSetupSection({
   selectedTenantScope = "",
   onChangeTenantScope,
   teamUsers = [],
+  globalStaffUsers = [],
   licenseSummary = { total_seats: 0, used_seats: 0, available_seats: 0 },
   licenseHistory = [],
   onReload,
@@ -80,39 +92,65 @@ export default function AccountSetupSection({
 }) {
   const isAdmin = ADMIN_ROLES.has(profile?.role);
   const isSuperAdmin = profile?.role === "super_admin";
+  const isGlobalStaff = isGlobalStaffProfile(profile);
+
+  const canViewTenants = isSuperAdmin || hasPermission(profile, "manage_tenants");
+  const canViewLicenses = isSuperAdmin || hasPermission(profile, "manage_licenses");
+  const canApprovePayments =
+    isSuperAdmin || hasPermission(profile, "approve_payments");
 
   const visibleSubTabs = useMemo(() => {
     if (isSuperAdmin) {
       return [
         { id: "tenants_licenses", label: "Tenants & Licenses" },
-        { id: "user_config", label: "User Configuration" },
+        { id: "internal_access", label: "Global Staff & Access Control" },
+        { id: "user_config", label: "Tenant User Configuration" },
         { id: "license_history", label: "License History" },
         { id: "payment", label: "Payment" },
         { id: "kyc", label: "KYC" },
-        { id: "internal_access", label: "Internal Profiles & Tab Access" },
       ];
     }
 
-    // Tenant Admin / Admin: no "Tenants & Licenses" and no "Internal Profiles & Tab Access"
+    if (isGlobalStaff) {
+      const tabs = [];
+      if (canViewTenants) {
+        tabs.push({ id: "tenants_licenses", label: "Tenants & Licenses" });
+      }
+      if (canViewLicenses) {
+        tabs.push({ id: "license_history", label: "License History" });
+      }
+      if (canApprovePayments || profile?.role === "billing") {
+        tabs.push({ id: "payment", label: "Payment (All Tenants)" });
+      }
+      tabs.push({ id: "kyc", label: "KYC" });
+      return tabs;
+    }
+
+    // Tenant Admin / Admin: strictly tenant-level tabs (no billing/knock/provisioning creation)
     return [
       { id: "user_config", label: "User Configuration" },
       { id: "license_history", label: "License History" },
       { id: "payment", label: "Payment" },
       { id: "kyc", label: "KYC" },
     ];
-  }, [isSuperAdmin]);
+  }, [
+    isSuperAdmin,
+    isGlobalStaff,
+    canViewTenants,
+    canViewLicenses,
+    canApprovePayments,
+    profile?.role,
+  ]);
 
   const [activeSubTab, setActiveSubTab] = useState(
     initialSubTab && visibleSubTabs.some((t) => t.id === initialSubTab)
       ? initialSubTab
-      : isSuperAdmin
-      ? "tenants_licenses"
-      : "user_config"
+      : visibleSubTabs[0]?.id || "user_config"
   );
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
 
-  // Super Admin internal profile & tab visibility state
+  // Super Admin global staff & granular access state
   const [selectedStaffId, setSelectedStaffId] = useState("");
   const [staffForm, setStaffForm] = useState({
     user_id: "",
@@ -123,6 +161,7 @@ export default function AccountSetupSection({
     visible_tabs: [
       ...(ROLE_DEFAULT_TABS.billing || ["Account Setup", "Reports", "Profile"]),
     ],
+    capabilities: resolveGranularPermissions({ role: "billing" }),
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
@@ -140,10 +179,7 @@ export default function AccountSetupSection({
   const [kycError, setKycError] = useState("");
 
   useEffect(() => {
-    if (
-      initialSubTab &&
-      visibleSubTabs.some((t) => t.id === initialSubTab)
-    ) {
+    if (initialSubTab && visibleSubTabs.some((t) => t.id === initialSubTab)) {
       setActiveSubTab(initialSubTab);
     }
   }, [initialSubTab, visibleSubTabs]);
@@ -162,21 +198,26 @@ export default function AccountSetupSection({
     }
   }, [selectedTenantScope, profile?.tenant_id, kycTenantId]);
 
-  const internalUsers = useMemo(
-    () =>
-      (teamUsers || []).filter((u) =>
-        ["billing", "support", "provisioning"].includes(u.role)
-      ),
-    [teamUsers]
-  );
+  // Global staff list only (excludes normal tenant users: agent, supervisor, team_leader, tenant_admin)
+  const globalStaffList = useMemo(() => {
+    const source =
+      Array.isArray(globalStaffUsers) && globalStaffUsers.length > 0
+        ? globalStaffUsers
+        : teamUsers || [];
+    return source.filter((u) => GLOBAL_STAFF_ROLES.has(u.role));
+  }, [globalStaffUsers, teamUsers]);
 
   function handleSelectProfileTemplate(roleKey) {
     const defaults =
-      ROLE_DEFAULT_TABS[roleKey] || ["Account Setup", "Reports", "Profile"];
+      ROLE_DEFAULT_TABS[roleKey] ||
+      (roleKey === "knock"
+        ? ["Reports", "Campaigns", "Profile"]
+        : ["Account Setup", "Reports", "Profile"]);
     setStaffForm((prev) => ({
       ...prev,
       role: roleKey,
       visible_tabs: [...defaults],
+      capabilities: resolveGranularPermissions({ role: roleKey }),
     }));
   }
 
@@ -193,22 +234,21 @@ export default function AccountSetupSection({
       }));
       return;
     }
-    const found = (teamUsers || []).find((u) => String(u.id) === String(userId));
+    const found = globalStaffList.find((u) => String(u.id) === String(userId));
     if (!found) return;
-    const resolved = resolveVisibleTabsForProfile(found);
+    const resolvedTabs = resolveVisibleTabsForProfile(found);
     setStaffForm({
       user_id: found.user_id || "",
       full_name: found.full_name || "",
       email: found.email || "",
       password: "",
-      role: ["billing", "support", "provisioning"].includes(found.role)
-        ? found.role
-        : "billing",
-      visible_tabs: resolved,
+      role: GLOBAL_STAFF_ROLES.has(found.role) ? found.role : "billing",
+      visible_tabs: resolvedTabs,
+      capabilities: resolveGranularPermissions(found),
     });
   }
 
-  async function handleSaveInternalStaff(e) {
+  async function handleSaveGlobalStaff(e) {
     e.preventDefault();
     if (!session?.access_token || !isSuperAdmin) return;
     setSavingStaff(true);
@@ -216,6 +256,12 @@ export default function AccountSetupSection({
       const hiddenTabs = ALL_WORKSPACE_TABS.filter(
         (t) => !staffForm.visible_tabs.includes(t)
       );
+      const permissionsPayload = {
+        visible_tabs: staffForm.visible_tabs,
+        hidden_tabs: hiddenTabs,
+        global_scope: true,
+        capabilities: { ...staffForm.capabilities },
+      };
 
       if (selectedStaffId) {
         const res = await safeJsonFetch("/api/tenant/users", {
@@ -228,17 +274,20 @@ export default function AccountSetupSection({
             id: selectedStaffId,
             full_name: staffForm.full_name.trim(),
             role: staffForm.role,
+            tenant_id: null,
             visible_tabs: staffForm.visible_tabs,
             hidden_tabs: hiddenTabs,
-            ...(selectedTenantScope ? { tenant_id: selectedTenantScope } : {}),
+            permissions: permissionsPayload,
           }),
         });
         if (!res.ok) {
-          onNotify?.(res.data?.error || "Failed to update internal user access.");
+          onNotify?.(res.data?.error || "Failed to update global staff access.");
           return;
         }
         onNotify?.(
-          `Updated ${staffForm.full_name || staffForm.email} (${staffForm.role}) tab visibility.`
+          `Updated global ${staffForm.role} access for ${
+            staffForm.full_name || staffForm.email
+          }.`
         );
       } else {
         const res = await safeJsonFetch("/api/tenant/users", {
@@ -253,15 +302,16 @@ export default function AccountSetupSection({
             email: staffForm.email.trim().toLowerCase(),
             password: staffForm.password,
             role: staffForm.role,
+            tenant_id: null,
             telephony_type: "mobile",
             phone_number: "",
             visible_tabs: staffForm.visible_tabs,
             hidden_tabs: hiddenTabs,
-            ...(selectedTenantScope ? { tenant_id: selectedTenantScope } : {}),
+            permissions: permissionsPayload,
           }),
         });
         if (!res.ok) {
-          onNotify?.(res.data?.error || "Failed to create internal user.");
+          onNotify?.(res.data?.error || "Failed to create global staff user.");
           return;
         }
         setStaffForm({
@@ -271,9 +321,10 @@ export default function AccountSetupSection({
           password: "",
           role: staffForm.role,
           visible_tabs: [...staffForm.visible_tabs],
+          capabilities: { ...staffForm.capabilities },
         });
         onNotify?.(
-          `Created ${staffForm.role} user with selected tab access.`
+          `Created global ${staffForm.role} user with all-tenant scope and selected access.`
         );
       }
       await onReload?.();
@@ -316,18 +367,20 @@ export default function AccountSetupSection({
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
-    return (Array.isArray(licenseHistory) ? licenseHistory : []).filter((item) => {
-      const status = getLicenseValidityStatus(item);
-      if (historyFilter !== "all" && status.tone !== historyFilter) {
-        return false;
+    return (Array.isArray(licenseHistory) ? licenseHistory : []).filter(
+      (item) => {
+        const status = getLicenseValidityStatus(item);
+        if (historyFilter !== "all" && status.tone !== historyFilter) {
+          return false;
+        }
+        if (!q) return true;
+        const hay = [item.reason, item.id, item.tenant_id, item.seat_count]
+          .filter((v) => v !== undefined && v !== null)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(q);
       }
-      if (!q) return true;
-      const hay = [item.reason, item.id, item.tenant_id, item.seat_count]
-        .filter((v) => v !== undefined && v !== null)
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
-    });
+    );
   }, [licenseHistory, historySearch, historyFilter]);
 
   async function handleSaveKyc(e) {
@@ -418,48 +471,54 @@ export default function AccountSetupSection({
             </h2>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
               {isSuperAdmin
-                ? "Super Admin — Tenants & Licenses, User Configuration, License History, Payment, KYC, and Internal Profiles & Tab Access."
+                ? "Super Admin — Tenants & Licenses, Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
+                : isGlobalStaff
+                ? `Global ${profile?.role?.toUpperCase()} — All-tenant global scope with configured page & capability access.`
                 : "Tenant Admin — User Configuration, License History, Payment, and KYC."}
             </p>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#f1f5f9",
-                border: "1px solid #cbd5e1",
-                fontWeight: 700,
-              }}
+          {!isGlobalStaff && (
+            <div
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}
             >
-              Total Seats: {licenseSummary.total_seats ?? 0}
-            </span>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#eff6ff",
-                border: "1px solid #bfdbfe",
-                color: "#1d4ed8",
-                fontWeight: 700,
-              }}
-            >
-              Used: {licenseSummary.used_seats ?? 0}
-            </span>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: 999,
-                background: "#f0fdf4",
-                border: "1px solid #bbf7d0",
-                color: "#15803d",
-                fontWeight: 700,
-              }}
-            >
-              Available: {licenseSummary.available_seats ?? 0}
-            </span>
-          </div>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#f1f5f9",
+                  border: "1px solid #cbd5e1",
+                  fontWeight: 700,
+                }}
+              >
+                Total Seats: {licenseSummary.total_seats ?? 0}
+              </span>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#eff6ff",
+                  border: "1px solid #bfdbfe",
+                  color: "#1d4ed8",
+                  fontWeight: 700,
+                }}
+              >
+                Used: {licenseSummary.used_seats ?? 0}
+              </span>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#f0fdf4",
+                  border: "1px solid #bbf7d0",
+                  color: "#15803d",
+                  fontWeight: 700,
+                }}
+              >
+                Available: {licenseSummary.available_seats ?? 0}
+              </span>
+            </div>
+          )}
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -488,8 +547,8 @@ export default function AccountSetupSection({
         </div>
       </div>
 
-      {/* Tenants & Licenses inside Account Setup — strictly Super Admin only */}
-      {activeSubTab === "tenants_licenses" && isSuperAdmin && (
+      {/* Tenants & Licenses — Super Admin or Global Staff granted manage_tenants */}
+      {activeSubTab === "tenants_licenses" && canViewTenants && (
         <TenantsSection
           session={session}
           profile={profile}
@@ -501,13 +560,30 @@ export default function AccountSetupSection({
         />
       )}
 
-      {/* User Configuration */}
-      {activeSubTab === "user_config" && (
+      {/* Tenant User Configuration (Tenant users only: tenant_admin, supervisor, team_leader, agent) */}
+      {activeSubTab === "user_config" && isSuperAdmin && (
         <TeamLicensesSection
           session={session}
           profile={profile}
           selectedTenantScope={selectedTenantScope}
-          teamUsers={teamUsers}
+          teamUsers={teamUsers.filter(
+            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+          )}
+          licenseSummary={licenseSummary}
+          licenseHistory={licenseHistory}
+          onReload={onReload}
+          onNotify={onNotify}
+        />
+      )}
+
+      {activeSubTab === "user_config" && !isSuperAdmin && !isGlobalStaff && (
+        <TeamLicensesSection
+          session={session}
+          profile={profile}
+          selectedTenantScope={selectedTenantScope}
+          teamUsers={teamUsers.filter(
+            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+          )}
           licenseSummary={licenseSummary}
           licenseHistory={licenseHistory}
           onReload={onReload}
@@ -541,7 +617,8 @@ export default function AccountSetupSection({
                 License History &amp; Validity ({filteredHistory.length})
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Inspect seat allocations, validity dates, remaining days, and receipt/tracking IDs.
+                Inspect seat allocations, validity dates, remaining days, and
+                receipt/tracking IDs.
               </p>
             </div>
 
@@ -610,7 +687,9 @@ export default function AccountSetupSection({
                 ) : (
                   filteredHistory.map((item, idx) => {
                     const status = getLicenseValidityStatus(item);
-                    const seats = Number(item.seat_count ?? item.seats_added ?? 0);
+                    const seats = Number(
+                      item.seat_count ?? item.seats_added ?? 0
+                    );
                     return (
                       <tr
                         key={item.id || idx}
@@ -649,12 +728,24 @@ export default function AccountSetupSection({
                         <td style={{ padding: "8px 10px", fontSize: 12 }}>
                           {formatDateTime(item.ends_at)}
                         </td>
-                        <td style={{ padding: "8px 10px", fontSize: 12, fontWeight: 600 }}>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            fontSize: 12,
+                            fontWeight: 600,
+                          }}
+                        >
                           {status.tone === "expired"
                             ? "Expired"
                             : getRemainingDays(item.ends_at)}
                         </td>
-                        <td style={{ padding: "8px 10px", fontSize: 12, color: "#334155" }}>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            fontSize: 12,
+                            color: "#334155",
+                          }}
+                        >
                           {item.reason || "License allocation"}
                         </td>
                       </tr>
@@ -672,6 +763,9 @@ export default function AccountSetupSection({
         <TransactionSection
           session={session}
           profile={profile}
+          tenants={tenants}
+          isGlobalApprovalScope={isSuperAdmin || isGlobalStaff}
+          canApprovePayments={canApprovePayments}
           selectedTenantScope={selectedTenantScope}
           licenseSummary={licenseSummary}
           licenseHistory={licenseHistory}
@@ -702,11 +796,10 @@ export default function AccountSetupSection({
             }}
           >
             <div>
-              <h3 style={{ margin: 0, fontSize: 16 }}>
-                KYC &amp; PAN Verification
-              </h3>
+              <h3 style={{ margin: 0, fontSize: 16 }}>KYC &amp; PAN Verification</h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Upload PAN card and billing KYC details for account compliance and receipts.
+                Upload PAN card and billing KYC details for account compliance and
+                receipts.
               </p>
             </div>
 
@@ -736,24 +829,34 @@ export default function AccountSetupSection({
                 gap: 12,
               }}
             >
-              {isSuperAdmin && (
+              {(isSuperAdmin || isGlobalStaff) && (
                 <label
-                  style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
+                  style={{
+                    display: "grid",
+                    gap: 4,
+                    fontSize: 13,
+                    fontWeight: 600,
+                  }}
                 >
-                  Tenant ID (Super Admin Scope)
-                  <input
-                    type="text"
-                    placeholder="Enter tenant UUID"
+                  Tenant (Global Scope)
+                  <select
                     value={kycTenantId}
                     onChange={(e) => setKycTenantId(e.target.value)}
                     style={{
                       padding: "8px 10px",
                       borderRadius: 6,
                       border: "1px solid #cbd5e1",
-                      fontFamily: "monospace",
                       fontSize: 12,
+                      background: "#ffffff",
                     }}
-                  />
+                  >
+                    <option value="">Select Tenant</option>
+                    {(tenants || []).map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name || t.id}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               )}
 
@@ -879,7 +982,7 @@ export default function AccountSetupSection({
         </div>
       )}
 
-      {/* Internal Staff Profiles & Per-Profile Tab Visibility — Super Admin only */}
+      {/* Global Staff Profiles & Granular Access Control — Super Admin only */}
       {activeSubTab === "internal_access" && isSuperAdmin && (
         <div
           style={{
@@ -893,10 +996,12 @@ export default function AccountSetupSection({
         >
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>
-              Internal Staff Profiles &amp; Tab Visibility (Super Admin)
+              Global Staff &amp; Granular Access Control (All Tenants, No License Limit)
             </h3>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-              Global/internal operations only (not external call monitoring). Select a profile to load its default tabs, then toggle which tabs are visible or hidden for that user.
+              Users created here are global staff (Billing, Knock, Provisioning) with
+              access across all tenants and no seat license restrictions. Decide
+              page visibility and individual capability access (Given / Not Given).
             </p>
           </div>
 
@@ -908,7 +1013,7 @@ export default function AccountSetupSection({
             }}
           >
             {INTERNAL_PROFILES.map((item) => {
-              const active = staffForm.role === item.role;
+              const active = !selectedStaffId && staffForm.role === item.role;
               return (
                 <button
                   key={item.role}
@@ -939,7 +1044,7 @@ export default function AccountSetupSection({
             })}
           </div>
 
-          <form onSubmit={handleSaveInternalStaff} style={{ display: "grid", gap: 14 }}>
+          <form onSubmit={handleSaveGlobalStaff} style={{ display: "grid", gap: 14 }}>
             <div
               style={{
                 display: "grid",
@@ -947,8 +1052,10 @@ export default function AccountSetupSection({
                 gap: 12,
               }}
             >
-              <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
-                Edit Existing Internal User (Optional)
+              <label
+                style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+              >
+                Edit Global Staff User (Optional)
                 <select
                   value={selectedStaffId}
                   onChange={(e) => handleLoadExistingStaff(e.target.value)}
@@ -959,8 +1066,8 @@ export default function AccountSetupSection({
                     background: "#fff",
                   }}
                 >
-                  <option value="">+ Create New Internal User</option>
-                  {internalUsers.map((u) => (
+                  <option value="">+ Create New Global Staff User</option>
+                  {globalStaffList.map((u) => (
                     <option key={u.id} value={u.id}>
                       {u.full_name || u.email} ({u.role})
                     </option>
@@ -968,8 +1075,10 @@ export default function AccountSetupSection({
                 </select>
               </label>
 
-              <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
-                Profile / Role *
+              <label
+                style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+              >
+                Global Role *
                 <select
                   value={staffForm.role}
                   onChange={(e) => handleSelectProfileTemplate(e.target.value)}
@@ -980,19 +1089,28 @@ export default function AccountSetupSection({
                     background: "#fff",
                   }}
                 >
-                  <option value="billing">billing (Billing)</option>
-                  <option value="support">support (Support / NOC)</option>
-                  <option value="provisioning">provisioning (Provisioning)</option>
+                  <option value="billing">billing (Global Billing)</option>
+                  <option value="knock">knock (Global Knock / Support)</option>
+                  <option value="provisioning">
+                    provisioning (Global Provisioning)
+                  </option>
                 </select>
               </label>
 
               {!selectedStaffId && (
                 <>
-                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                  <label
+                    style={{
+                      display: "grid",
+                      gap: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
                     User ID *
                     <input
                       type="text"
-                      placeholder="e.g. billing_riya"
+                      placeholder="e.g. billing_global_1"
                       value={staffForm.user_id}
                       onChange={(e) =>
                         setStaffForm((f) => ({ ...f, user_id: e.target.value }))
@@ -1006,14 +1124,24 @@ export default function AccountSetupSection({
                     />
                   </label>
 
-                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                  <label
+                    style={{
+                      display: "grid",
+                      gap: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
                     Full Name *
                     <input
                       type="text"
                       placeholder="Full name"
                       value={staffForm.full_name}
                       onChange={(e) =>
-                        setStaffForm((f) => ({ ...f, full_name: e.target.value }))
+                        setStaffForm((f) => ({
+                          ...f,
+                          full_name: e.target.value,
+                        }))
                       }
                       required
                       style={{
@@ -1024,7 +1152,14 @@ export default function AccountSetupSection({
                     />
                   </label>
 
-                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                  <label
+                    style={{
+                      display: "grid",
+                      gap: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
                     Email *
                     <input
                       type="email"
@@ -1042,14 +1177,24 @@ export default function AccountSetupSection({
                     />
                   </label>
 
-                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                  <label
+                    style={{
+                      display: "grid",
+                      gap: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
                     Password *
                     <input
                       type="password"
                       placeholder="Min 6 chars"
                       value={staffForm.password}
                       onChange={(e) =>
-                        setStaffForm((f) => ({ ...f, password: e.target.value }))
+                        setStaffForm((f) => ({
+                          ...f,
+                          password: e.target.value,
+                        }))
                       }
                       minLength={6}
                       required
@@ -1064,6 +1209,7 @@ export default function AccountSetupSection({
               )}
             </div>
 
+            {/* Page / Tab Access (Access Given / Not Given) */}
             <div
               style={{
                 padding: 14,
@@ -1075,17 +1221,17 @@ export default function AccountSetupSection({
               }}
             >
               <strong style={{ fontSize: 13 }}>
-                Select Which Tabs Are Visible / Hidden for "{staffForm.role}" Profile:
+                Page Access (Access Given / Not Given):
               </strong>
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
                   gap: 8,
                 }}
               >
                 {ALL_WORKSPACE_TABS.map((tabName) => {
-                  const isVisible = staffForm.visible_tabs.includes(tabName);
+                  const isGiven = staffForm.visible_tabs.includes(tabName);
                   return (
                     <label
                       key={tabName}
@@ -1104,11 +1250,11 @@ export default function AccountSetupSection({
                     >
                       <span>{tabName}</span>
                       <select
-                        value={isVisible ? "visible" : "hidden"}
+                        value={isGiven ? "given" : "not_given"}
                         onChange={(e) => {
-                          const wantVisible = e.target.value === "visible";
+                          const wantGiven = e.target.value === "given";
                           setStaffForm((prev) => {
-                            const next = wantVisible
+                            const next = wantGiven
                               ? Array.from(new Set([...prev.visible_tabs, tabName]))
                               : prev.visible_tabs.filter((t) => t !== tabName);
                             return { ...prev, visible_tabs: next };
@@ -1120,14 +1266,86 @@ export default function AccountSetupSection({
                           border: "1px solid #cbd5e1",
                           fontSize: 11,
                           fontWeight: 700,
-                          color: isVisible ? "#166534" : "#991b1b",
-                          background: isVisible ? "#dcfce7" : "#fee2e2",
+                          color: isGiven ? "#166534" : "#991b1b",
+                          background: isGiven ? "#dcfce7" : "#fee2e2",
                         }}
                       >
-                        <option value="visible">Visible</option>
-                        <option value="hidden">Hidden</option>
+                        <option value="given">Access Given</option>
+                        <option value="not_given">Not Given</option>
                       </select>
                     </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Granular Capabilities & Settings (Access Given / Not Given across all tenants) */}
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 8,
+                background: "#f8fafc",
+                border: "1px solid #cbd5e1",
+                display: "grid",
+                gap: 10,
+              }}
+            >
+              <strong style={{ fontSize: 13 }}>
+                Global Capabilities &amp; Options (All Tenants):
+              </strong>
+              <div style={{ display: "grid", gap: 8 }}>
+                {GRANULAR_PERMISSIONS.map((perm) => {
+                  const isGiven = Boolean(staffForm.capabilities?.[perm.key]);
+                  return (
+                    <div
+                      key={perm.key}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 12,
+                        flexWrap: "wrap",
+                        padding: "10px 12px",
+                        borderRadius: 6,
+                        background: "#ffffff",
+                        border: "1px solid #e2e8f0",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 2 }}>
+                        <span style={{ fontSize: 12, fontWeight: 700 }}>
+                          {perm.label}
+                        </span>
+                        <span style={{ fontSize: 11, color: "#64748b" }}>
+                          {perm.description}
+                        </span>
+                      </div>
+
+                      <select
+                        value={isGiven ? "given" : "not_given"}
+                        onChange={(e) => {
+                          const wantGiven = e.target.value === "given";
+                          setStaffForm((prev) => ({
+                            ...prev,
+                            capabilities: {
+                              ...prev.capabilities,
+                              [perm.key]: wantGiven,
+                            },
+                          }));
+                        }}
+                        style={{
+                          padding: "4px 8px",
+                          borderRadius: 5,
+                          border: "1px solid #cbd5e1",
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: isGiven ? "#166534" : "#991b1b",
+                          background: isGiven ? "#dcfce7" : "#fee2e2",
+                        }}
+                      >
+                        <option value="given">Access Given</option>
+                        <option value="not_given">Not Given</option>
+                      </select>
+                    </div>
                   );
                 })}
               </div>
@@ -1151,14 +1369,93 @@ export default function AccountSetupSection({
                 {savingStaff
                   ? "Saving..."
                   : selectedStaffId
-                  ? "Save Profile Tab Access"
-                  : `Create ${staffForm.role.toUpperCase()} User`}
+                  ? "Save Global Staff Access"
+                  : `Create Global ${staffForm.role.toUpperCase()} User`}
               </button>
             </div>
           </form>
+
+          {/* Existing Global Staff Directory */}
+          <div style={{ display: "grid", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>
+              Global Staff Users ({globalStaffList.length})
+            </strong>
+            <div style={{ overflowX: "auto" }}>
+              <table
+                style={{
+                  width: "100%",
+                  borderCollapse: "collapse",
+                  fontSize: 12,
+                }}
+              >
+                <thead>
+                  <tr
+                    style={{
+                      borderBottom: "1px solid #e2e8f0",
+                      textAlign: "left",
+                    }}
+                  >
+                    <th style={{ padding: "8px 10px" }}>Name</th>
+                    <th style={{ padding: "8px 10px" }}>Email</th>
+                    <th style={{ padding: "8px 10px" }}>Role</th>
+                    <th style={{ padding: "8px 10px" }}>Scope</th>
+                    <th style={{ padding: "8px 10px" }}>Pages Given</th>
+                    <th style={{ padding: "8px 10px" }}>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {globalStaffList.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ padding: 12, color: "#64748b" }}>
+                        No global staff users created yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    globalStaffList.map((staff) => (
+                      <tr
+                        key={staff.id}
+                        style={{ borderBottom: "1px solid #f1f5f9" }}
+                      >
+                        <td style={{ padding: "8px 10px", fontWeight: 700 }}>
+                          {staff.full_name || staff.user_id || "—"}
+                        </td>
+                        <td style={{ padding: "8px 10px" }}>{staff.email}</td>
+                        <td style={{ padding: "8px 10px", fontWeight: 700 }}>
+                          {staff.role}
+                        </td>
+                        <td style={{ padding: "8px 10px", color: "#15803d", fontWeight: 600 }}>
+                          Global (All Tenants, Unlimited)
+                        </td>
+                        <td style={{ padding: "8px 10px" }}>
+                          {resolveVisibleTabsForProfile(staff).join(", ") ||
+                            "None"}
+                        </td>
+                        <td style={{ padding: "8px 10px" }}>
+                          <button
+                            type="button"
+                            onClick={() => handleLoadExistingStaff(staff.id)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              background: "#f8fafc",
+                              fontWeight: 700,
+                              fontSize: 11,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Edit Access
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
     </section>
   );
 }
-
