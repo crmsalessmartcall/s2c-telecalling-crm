@@ -67,7 +67,19 @@ function formatTenantNotification(status, tenantName, reason = "") {
   return `Your KYC for ${tenantName || "your account"} is under review.`;
 }
 
-async function enrichKycRows(supabase, rows = [], tenantsById = new Map()) {
+function formatDepartmentRole(roleRaw) {
+  const role = String(roleRaw || "").toLowerCase();
+  if (role === "super_admin") return "Super Admin";
+  if (role === "billing" || role === "billing_admin") return "Billing";
+  return roleRaw || "";
+}
+
+async function enrichKycRows(
+  supabase,
+  rows = [],
+  tenantsById = new Map(),
+  profilesById = new Map()
+) {
   const enriched = [];
   for (const kycRecord of rows || []) {
     if (!kycRecord) continue;
@@ -81,6 +93,7 @@ async function enrichKycRows(supabase, rows = [], tenantsById = new Map()) {
         documentUrl = signed.signedUrl;
       }
     }
+
     const tenantRow = tenantsById.get(String(kycRecord.tenant_id));
     const tenantName =
       tenantRow?.name || kycRecord.legal_name || "Tenant Account";
@@ -90,14 +103,58 @@ async function enrichKycRows(supabase, rows = [], tenantsById = new Map()) {
       kycRecord.rejection_reason || ""
     );
 
+    const isApproved = ["approved", "verified"].includes(
+      String(kycRecord.status || "").toLowerCase()
+    );
+    const approverId =
+      kycRecord.approved_by || (isApproved ? kycRecord.updated_by : null) || "";
+    const approverProfile = approverId
+      ? profilesById.get(String(approverId))
+      : null;
+
+    const approvedByRole =
+      kycRecord.approved_by_role ||
+      approverProfile?.role ||
+      (isApproved ? "billing" : null);
+    const approvedByName =
+      kycRecord.approved_by_name ||
+      approverProfile?.full_name ||
+      approverProfile?.email ||
+      null;
+    const approvedByUserId =
+      kycRecord.approved_by_user_id ||
+      approverProfile?.user_id ||
+      (approverId ? String(approverId).slice(0, 8) : null);
+    const approvedByDepartment = formatDepartmentRole(approvedByRole);
+
     enriched.push({
       ...kycRecord,
       tenant_name: tenantName,
       document_url: documentUrl,
       tenant_notification: notificationText,
+      approved_by: approverId || null,
+      approved_by_name: isApproved ? approvedByName : null,
+      approved_by_user_id: isApproved ? approvedByUserId : null,
+      approved_by_role: isApproved ? approvedByRole : null,
+      approved_by_department: isApproved ? approvedByDepartment : null,
     });
   }
   return enriched;
+}
+
+async function fetchKycContextMaps(supabase) {
+  const [{ data: allTenants }, { data: allProfiles }] = await Promise.all([
+    supabase.from("tenants").select("id, name, pan_number, gstin"),
+    supabase.from("profiles").select("id, user_id, full_name, email, role"),
+  ]);
+
+  const tenantsById = new Map(
+    (allTenants || []).map((t) => [String(t.id), t])
+  );
+  const profilesById = new Map(
+    (allProfiles || []).map((p) => [String(p.id), p])
+  );
+  return { tenantsById, profilesById };
 }
 
 export async function GET(req) {
@@ -125,12 +182,7 @@ export async function GET(req) {
       isGlobalApprover(caller) &&
       (scope === "global" || !requestedTenantId);
 
-    const { data: allTenants } = await supabase
-      .from("tenants")
-      .select("id, name, pan_number, gstin");
-    const tenantsById = new Map(
-      (allTenants || []).map((t) => [String(t.id), t])
-    );
+    const { tenantsById, profilesById } = await fetchKycContextMaps(supabase);
 
     if (globalMode) {
       const { data: allKyc, error } = await supabase
@@ -146,7 +198,12 @@ export async function GET(req) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
 
-      const list = await enrichKycRows(supabase, allKyc || [], tenantsById);
+      const list = await enrichKycRows(
+        supabase,
+        allKyc || [],
+        tenantsById,
+        profilesById
+      );
       const selected = requestedTenantId
         ? list.find((r) => String(r.tenant_id) === String(requestedTenantId)) ||
           null
@@ -184,7 +241,7 @@ export async function GET(req) {
     }
 
     const [enriched] = kycRow
-      ? await enrichKycRows(supabase, [kycRow], tenantsById)
+      ? await enrichKycRows(supabase, [kycRow], tenantsById, profilesById)
       : [null];
 
     const fallbackKyc = enriched || {
@@ -311,6 +368,7 @@ export async function POST(req) {
     }
 
     const nowIso = new Date().toISOString();
+    const isSuperAdminSave = caller.profile.role === "super_admin";
     const kycPayload = {
       tenant_id: tenantId,
       legal_name: legalName || null,
@@ -319,9 +377,16 @@ export async function POST(req) {
       document_path: documentPath || null,
       document_name: documentName || null,
       document_type: documentType || null,
-      status: caller.profile.role === "super_admin" ? "approved" : "submitted",
+      status: isSuperAdminSave ? "approved" : "submitted",
       updated_by: caller.profile.id,
       updated_at: nowIso,
+      ...(isSuperAdminSave
+        ? {
+            approved_by: caller.profile.id,
+            approved_by_role: caller.profile.role,
+            reviewed_at: nowIso,
+          }
+        : {}),
     };
 
     const { data: savedKyc, error: saveErr } = await supabase
@@ -342,15 +407,13 @@ export async function POST(req) {
       })
       .eq("id", tenantId);
 
-    const { data: tenantRow } = await supabase
-      .from("tenants")
-      .select("id, name, pan_number, gstin")
-      .eq("id", tenantId)
-      .maybeSingle();
-    const tenantsById = new Map(
-      tenantRow ? [[String(tenantRow.id), tenantRow]] : []
+    const { tenantsById, profilesById } = await fetchKycContextMaps(supabase);
+    const [enriched] = await enrichKycRows(
+      supabase,
+      [savedKyc],
+      tenantsById,
+      profilesById
     );
-    const [enriched] = await enrichKycRows(supabase, [savedKyc], tenantsById);
 
     return NextResponse.json({
       ok: true,
@@ -377,7 +440,10 @@ export async function PATCH(req) {
 
     if (!APPROVER_ROLES.has(caller.profile.role)) {
       return NextResponse.json(
-        { error: "Only Super Admin or authorized Billing can approve or reject KYC." },
+        {
+          error:
+            "Only Super Admin or authorized Billing can approve or reject KYC.",
+        },
         { status: 403 }
       );
     }
@@ -385,7 +451,9 @@ export async function PATCH(req) {
     const body = await req.json().catch(() => ({}));
     const rawAction = String(body.action || body.status || "").toLowerCase();
     const nextStatus =
-      rawAction === "approve" || rawAction === "approved" || rawAction === "verified"
+      rawAction === "approve" ||
+      rawAction === "approved" ||
+      rawAction === "verified"
         ? "approved"
         : rawAction === "reject" || rawAction === "rejected"
         ? "rejected"
@@ -458,15 +526,13 @@ export async function PATCH(req) {
       return NextResponse.json({ error: updErr.message }, { status: 400 });
     }
 
-    const { data: tenantRow } = await supabase
-      .from("tenants")
-      .select("id, name, pan_number, gstin")
-      .eq("id", existing.tenant_id)
-      .maybeSingle();
-    const tenantsById = new Map(
-      tenantRow ? [[String(tenantRow.id), tenantRow]] : []
+    const { tenantsById, profilesById } = await fetchKycContextMaps(supabase);
+    const [enriched] = await enrichKycRows(
+      supabase,
+      [updated],
+      tenantsById,
+      profilesById
     );
-    const [enriched] = await enrichKycRows(supabase, [updated], tenantsById);
 
     return NextResponse.json({
       ok: true,
