@@ -56,74 +56,62 @@ async function suggestNextUserId(supabase, desiredId) {
   return `${base.slice(0, 15)}${Date.now().toString().slice(-5)}`;
 }
 
-async function insertProfileWithTabFallback(supabase, payload) {
-  const fullPayload = { ...payload };
-  const hasTabFields =
-    "visible_tabs" in fullPayload || "hidden_tabs" in fullPayload;
+async function insertProfileWithFallback(supabase, payload) {
+  const currentPayload = { ...payload };
+  const optionalCols = ["visible_tabs", "hidden_tabs", "created_by_super_admin"];
 
-  let { data, error } = await supabase
-    .from("profiles")
-    .insert(fullPayload)
-    .select()
-    .single();
-
-  if (
-    error &&
-    hasTabFields &&
-    /visible_tabs|hidden_tabs|column/i.test(String(error.message || ""))
-  ) {
-    const fallbackPayload = { ...fullPayload };
-    delete fallbackPayload.visible_tabs;
-    delete fallbackPayload.hidden_tabs;
-    const retry = await supabase
+  for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
+    const { data, error } = await supabase
       .from("profiles")
-      .insert(fallbackPayload)
+      .insert(currentPayload)
       .select()
       .single();
-    data = retry.data;
-    error = retry.error;
+
+    if (!error) return { data, error: null };
+
+    const badCol = optionalCols.find(
+      (col) =>
+        col in currentPayload &&
+        new RegExp(`\\b${col}\\b|column`, "i").test(String(error.message || ""))
+    );
+    if (!badCol) {
+      return { data: null, error };
+    }
+    delete currentPayload[badCol];
   }
 
-  return { data, error };
+  return { data: null, error: new Error("Failed to insert profile") };
 }
 
-async function updateProfileWithTabFallback(supabase, profileRowId, updates, tenantId = null) {
-  const hasTabFields =
-    "visible_tabs" in updates || "hidden_tabs" in updates;
+async function updateProfileWithFallback(supabase, profileRowId, updates, tenantId = null) {
+  const currentUpdates = { ...updates };
+  const optionalCols = ["visible_tabs", "hidden_tabs", "created_by_super_admin"];
 
-  let query = supabase.from("profiles").update(updates).eq("id", profileRowId);
-  if (tenantId) {
-    query = query.eq("tenant_id", tenantId);
-  }
-  let { data, error } = await query.select().single();
-
-  if (
-    error &&
-    hasTabFields &&
-    /visible_tabs|hidden_tabs|column/i.test(String(error.message || ""))
-  ) {
-    const fallbackUpdates = { ...updates };
-    delete fallbackUpdates.visible_tabs;
-    delete fallbackUpdates.hidden_tabs;
-    if (Object.keys(fallbackUpdates).length === 0) {
+  for (let attempt = 0; attempt <= optionalCols.length; attempt += 1) {
+    if (Object.keys(currentUpdates).length === 0) {
       let fetchQ = supabase.from("profiles").select().eq("id", profileRowId);
       if (tenantId) fetchQ = fetchQ.eq("tenant_id", tenantId);
-      const currentRes = await fetchQ.single();
-      return { data: currentRes.data, error: currentRes.error };
+      return fetchQ.single();
     }
-    let retryQ = supabase
-      .from("profiles")
-      .update(fallbackUpdates)
-      .eq("id", profileRowId);
-    if (tenantId) {
-      retryQ = retryQ.eq("tenant_id", tenantId);
+
+    let q = supabase.from("profiles").update(currentUpdates).eq("id", profileRowId);
+    if (tenantId) q = q.eq("tenant_id", tenantId);
+    const { data, error } = await q.select().single();
+
+    if (!error) return { data, error: null };
+
+    const badCol = optionalCols.find(
+      (col) =>
+        col in currentUpdates &&
+        new RegExp(`\\b${col}\\b|column`, "i").test(String(error.message || ""))
+    );
+    if (!badCol) {
+      return { data: null, error };
     }
-    const retry = await retryQ.select().single();
-    data = retry.data;
-    error = retry.error;
+    delete currentUpdates[badCol];
   }
 
-  return { data, error };
+  return { data: null, error: new Error("Failed to update profile") };
 }
 
 export async function GET(req) {
@@ -144,7 +132,7 @@ export async function GET(req) {
       return NextResponse.json({ error: "No tenant assigned to caller" }, { status: 400 });
     }
 
-    if (!tenantId && isSuperAdmin) {
+    if (isSuperAdmin && !tenantId) {
       const [{ data: users, error: uErr }, { data: periods, error: lpErr }] =
         await Promise.all([
           supabase
@@ -152,7 +140,7 @@ export async function GET(req) {
             .select(
               "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
             )
-            .in("role", ["billing", "support", "provisioning", "super_admin"])
+            .in("role", ["billing", "support", "provisioning", "super_admin", "agent", "team_leader", "supervisor"])
             .order("created_at", { ascending: true }),
           supabase
             .from("license_periods")
@@ -199,7 +187,11 @@ export async function GET(req) {
           .select(
             "id, tenant_id, user_id, full_name, email, role, reports_to, telephony_type, phone_number, is_active, created_at"
           )
-          .or(`tenant_id.eq.${tenantId},role.in.(billing,support,provisioning)`)
+          .or(
+            isSuperAdmin
+              ? `tenant_id.eq.${tenantId},role.in.(billing,support,provisioning)`
+              : `tenant_id.eq.${tenantId}`
+          )
           .order("created_at", { ascending: true }),
         supabase
           .from("license_periods")
@@ -318,6 +310,8 @@ export async function POST(req) {
       return NextResponse.json({ error: telCheck.error }, { status: 400 });
     }
 
+    // Super Admin has NO license/seat restriction when creating users.
+    // Tenant Admin must stay within active tenant seat capacity.
     const tenantId = isSuperAdmin
       ? body.tenant_id || caller.profile.tenant_id || null
       : caller.profile.tenant_id;
@@ -343,15 +337,17 @@ export async function POST(req) {
       }
       mgrReportsTo = mgrCheck.reports_to;
 
-      const activeSeats = await computeActiveSeats(supabase, tenantId);
-      const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
-      if (activeUsersCount >= activeSeats) {
-        return NextResponse.json(
-          {
-            error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or add a license block.`,
-          },
-          { status: 409 }
-        );
+      if (!isSuperAdmin) {
+        const activeSeats = await computeActiveSeats(supabase, tenantId);
+        const activeUsersCount = (tenantProfiles || []).filter((u) => u.is_active).length;
+        if (activeUsersCount >= activeSeats) {
+          return NextResponse.json(
+            {
+              error: `Seat limit reached (${activeUsersCount}/${activeSeats} active seats). Disable or remove an active user, or add a license block.`,
+            },
+            { status: 409 }
+          );
+        }
       }
     }
 
@@ -397,7 +393,7 @@ export async function POST(req) {
 
     const profilePayload = {
       id: authUser.user.id,
-      tenant_id: isGlobalInternal ? null : tenantId,
+      tenant_id: isSuperAdmin ? null : tenantId,
       user_id: humanUserId,
       full_name: fullName,
       email,
@@ -406,11 +402,12 @@ export async function POST(req) {
       telephony_type: telCheck.telephony_type,
       phone_number: telCheck.phone_number,
       is_active: true,
+      ...(isSuperAdmin ? { created_by_super_admin: true } : {}),
       ...(Array.isArray(body.visible_tabs) ? { visible_tabs: body.visible_tabs } : {}),
       ...(Array.isArray(body.hidden_tabs) ? { hidden_tabs: body.hidden_tabs } : {}),
     };
 
-    const { data: created, error: insErr } = await insertProfileWithTabFallback(
+    const { data: created, error: insErr } = await insertProfileWithFallback(
       supabase,
       profilePayload
     );
@@ -501,6 +498,7 @@ export async function PATCH(req) {
 
     if (typeof body.is_active === "boolean" && Object.keys(body).length <= 3) {
       if (
+        !isSuperAdmin &&
         body.is_active &&
         !target.is_active &&
         target.tenant_id &&
@@ -525,7 +523,7 @@ export async function PATCH(req) {
         }
       }
 
-      const { data: updated, error: updErr } = await updateProfileWithTabFallback(
+      const { data: updated, error: updErr } = await updateProfileWithFallback(
         supabase,
         profileRowId,
         { is_active: body.is_active },
@@ -661,7 +659,7 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "No valid update fields provided" }, { status: 400 });
     }
 
-    const { data: updatedUser, error: updErr } = await updateProfileWithTabFallback(
+    const { data: updatedUser, error: updErr } = await updateProfileWithFallback(
       supabase,
       profileRowId,
       updates,
@@ -743,4 +741,3 @@ export async function DELETE(req) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
-
