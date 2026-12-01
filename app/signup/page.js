@@ -18,9 +18,9 @@ export default function SignupPage() {
 
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
-  const [pendingEmail, setPendingEmail] = useState("");
+  const [pendingSignup, setPendingSignup] = useState(null);
 
-  async function handleCreateTenant(e) {
+  async function handleSendVerification(e) {
     e.preventDefault();
     setErrorMsg("");
     setInfoMsg("");
@@ -31,38 +31,42 @@ export default function SignupPage() {
       return;
     }
 
+    const cleanCompany = companyName.trim();
+    const cleanName = adminName.trim();
+    const cleanEmail = adminEmail.trim().toLowerCase();
+
     setSubmitting(true);
     try {
+      const redirectTo =
+        typeof window !== "undefined"
+          ? `${window.location.origin}/signup`
+          : undefined;
+
       const res = await safeJsonFetch("/api/signup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          company_name: companyName.trim(),
-          admin_name: adminName.trim(),
-          admin_email: adminEmail.trim().toLowerCase(),
+          company_name: cleanCompany,
+          admin_name: cleanName,
+          admin_email: cleanEmail,
           admin_password: adminPassword,
+          email_redirect_to: redirectTo,
         }),
       });
 
       if (!res.ok) {
-        setErrorMsg(res.data?.error || "Could not create tenant.");
+        setErrorMsg(res.data?.error || "Could not send verification email.");
         return;
       }
 
-      const cleanEmail = adminEmail.trim().toLowerCase();
-      setPendingEmail(cleanEmail);
-
-      // Trigger Supabase's free signup verification email
-      const redirectTo =
-        typeof window !== "undefined" ? `${window.location.origin}/signup` : undefined;
-      await supabase.auth.resend({
-        type: "signup",
-        email: cleanEmail,
-        options: redirectTo ? { emailRedirectTo: redirectTo } : undefined,
+      setPendingSignup({
+        company_name: cleanCompany,
+        admin_name: cleanName,
+        admin_email: cleanEmail,
       });
 
       setInfoMsg(
-        `Trial workspace created (5 seats • 15 days • Trial). A free verification link was sent to ${cleanEmail}. Please verify your inbox to activate your account.`
+        `Verification email sent to ${cleanEmail}. Your tenant workspace (${cleanCompany}) will only be created after you verify this email address.`
       );
     } finally {
       setSubmitting(false);
@@ -70,30 +74,42 @@ export default function SignupPage() {
   }
 
   async function handleResendVerification() {
-    if (!pendingEmail) return;
+    if (!pendingSignup?.admin_email) return;
     setErrorMsg("");
     setInfoMsg("");
     setResending(true);
     try {
       const redirectTo =
-        typeof window !== "undefined" ? `${window.location.origin}/signup` : undefined;
+        typeof window !== "undefined"
+          ? `${window.location.origin}/signup`
+          : undefined;
       const { error } = await supabase.auth.resend({
         type: "signup",
-        email: pendingEmail,
-        options: redirectTo ? { emailRedirectTo: redirectTo } : undefined,
+        email: pendingSignup.admin_email,
+        options: {
+          ...(redirectTo ? { emailRedirectTo: redirectTo } : {}),
+          data: {
+            company_name: pendingSignup.company_name,
+            full_name: pendingSignup.admin_name,
+            role: "tenant_admin",
+            pending_tenant_provisioning: true,
+          },
+        },
       });
       if (error) {
         setErrorMsg(error.message);
         return;
       }
-      setInfoMsg(`Verification email resent to ${pendingEmail}. Check Spam/Junk if needed.`);
+      setInfoMsg(
+        `Verification email resent to ${pendingSignup.admin_email}. Check Spam/Junk if needed.`
+      );
     } finally {
       setResending(false);
     }
   }
 
   async function handleConfirmVerified() {
-    if (!pendingEmail) return;
+    if (!pendingSignup?.admin_email) return;
     setErrorMsg("");
     setInfoMsg("");
     setCheckingVerify(true);
@@ -101,20 +117,34 @@ export default function SignupPage() {
       const res = await safeJsonFetch("/api/auth/verify-admin", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: pendingEmail }),
+        body: JSON.stringify({
+          email: pendingSignup.admin_email,
+          company_name: pendingSignup.company_name,
+          admin_name: pendingSignup.admin_name,
+        }),
       });
 
       if (!res.ok || !res.data?.verified) {
         setErrorMsg(
-          res.data?.error || "Email is not verified yet. Please click the link in your email."
+          res.data?.error ||
+            "Email is not verified yet. Tenant was not created. Please click the verification link in your email first."
         );
         return;
       }
 
-      setInfoMsg(res.data.message || "Email verified! You can now sign in.");
+      setInfoMsg(
+        res.data.message ||
+          "Email verified and tenant workspace created! You can now sign in."
+      );
     } finally {
       setCheckingVerify(false);
     }
+  }
+
+  function handleChangeEmailBeforeVerify() {
+    setPendingSignup(null);
+    setInfoMsg("");
+    setErrorMsg("");
   }
 
   return (
@@ -130,7 +160,14 @@ export default function SignupPage() {
         color: "#0f172a",
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
         <h2 style={{ margin: 0, fontSize: 20 }}>Start 15-Day Free Trial</h2>
         <span
           style={{
@@ -148,13 +185,13 @@ export default function SignupPage() {
       </div>
 
       <p style={{ margin: "8px 0 18px", fontSize: 13, color: "#475569" }}>
-        Create your tenant workspace with a <strong>15-day free trial</strong> and{" "}
-        <strong>5 user licenses</strong>. Tenant Admin must use an{" "}
-        <strong>official work email</strong> (Gmail/free domains are not allowed).
+        Verify your <strong>official work email</strong> first. Your tenant
+        workspace, trial license block, and admin profile are created only after
+        email validation succeeds.
       </p>
 
-      {!pendingEmail ? (
-        <form onSubmit={handleCreateTenant} style={{ display: "grid", gap: 12 }}>
+      {!pendingSignup ? (
+        <form onSubmit={handleSendVerification} style={{ display: "grid", gap: 12 }}>
           <label style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}>
             Company / Tenant Name
             <input
@@ -163,7 +200,11 @@ export default function SignupPage() {
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
               required
-              style={{ padding: "9px 11px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+              style={{
+                padding: "9px 11px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+              }}
             />
           </label>
 
@@ -175,7 +216,11 @@ export default function SignupPage() {
               value={adminName}
               onChange={(e) => setAdminName(e.target.value)}
               required
-              style={{ padding: "9px 11px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+              style={{
+                padding: "9px 11px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+              }}
             />
           </label>
 
@@ -187,7 +232,11 @@ export default function SignupPage() {
               value={adminEmail}
               onChange={(e) => setAdminEmail(e.target.value)}
               required
-              style={{ padding: "9px 11px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+              style={{
+                padding: "9px 11px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+              }}
             />
           </label>
 
@@ -200,7 +249,11 @@ export default function SignupPage() {
               onChange={(e) => setAdminPassword(e.target.value)}
               minLength={6}
               required
-              style={{ padding: "9px 11px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+              style={{
+                padding: "9px 11px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+              }}
             />
           </label>
 
@@ -218,7 +271,9 @@ export default function SignupPage() {
               cursor: "pointer",
             }}
           >
-            {submitting ? "Creating Trial Workspace..." : "Create Tenant & Send Verification"}
+            {submitting
+              ? "Sending Verification Email..."
+              : "Send Verification Email"}
           </button>
         </form>
       ) : (
@@ -230,12 +285,15 @@ export default function SignupPage() {
               background: "#f8fafc",
               border: "1px solid #cbd5e1",
               fontSize: 13,
+              lineHeight: 1.5,
             }}
           >
-            Pending official email: <strong>{pendingEmail}</strong>
+            Company: <strong>{pendingSignup.company_name}</strong>
             <br />
-            License Type: <strong>trial</strong> • Seats: <strong>5</strong> • Duration:{" "}
-            <strong>15 days</strong>
+            Pending Email: <strong>{pendingSignup.admin_email}</strong>
+            <br />
+            Status: <strong>Awaiting Email Verification</strong> (Tenant not
+            created yet)
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -253,7 +311,9 @@ export default function SignupPage() {
                 cursor: "pointer",
               }}
             >
-              {checkingVerify ? "Checking..." : "I Have Verified My Email"}
+              {checkingVerify
+                ? "Verifying & Creating Tenant..."
+                : "I Have Verified My Email"}
             </button>
 
             <button
@@ -270,6 +330,22 @@ export default function SignupPage() {
               }}
             >
               {resending ? "Resending..." : "Resend Verification Email"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleChangeEmailBeforeVerify}
+              style={{
+                padding: "9px 14px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#334155",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              Change Email
             </button>
           </div>
         </div>
