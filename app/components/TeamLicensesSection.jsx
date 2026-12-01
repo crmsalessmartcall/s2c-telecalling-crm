@@ -10,7 +10,16 @@ const STATUS_BADGE = {
   suspended: { bg: "#fef9c3", fg: "#854d0e", label: "Suspended" },
 };
 
-const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "noc", "provisioning"]);
+const GLOBAL_INTERNAL_ROLES = new Set([
+  "billing",
+  "support",
+  "noc",
+  "provisioning",
+]);
+
+function isTenantAdminUser(u) {
+  return String(u?.role || "").toLowerCase() === "tenant_admin";
+}
 
 export default function TeamLicensesSection({
   session,
@@ -28,6 +37,8 @@ export default function TeamLicensesSection({
   const [showLicenseHistory, setShowLicenseHistory] = useState(false);
   const [userFilterTab, setUserFilterTab] = useState("active");
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchUnlocked, setSearchUnlocked] = useState(false);
+  const [unlockedPwUserIds, setUnlockedPwUserIds] = useState({});
   const [creatingUser, setCreatingUser] = useState(false);
   const [editingUserId, setEditingUserId] = useState(null);
   const [editForm, setEditForm] = useState({
@@ -54,6 +65,13 @@ export default function TeamLicensesSection({
     telephony_type: "mobile",
     phone_number: "",
   });
+
+  // Reset search & password inputs whenever switching tabs/views so autofill doesn't linger
+  useEffect(() => {
+    setSearchQuery("");
+    setNewPasswordByUser({});
+    setUnlockedPwUserIds({});
+  }, [userFilterTab, profile?.id]);
 
   useEffect(() => {
     if (!isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(newUserForm.role)) {
@@ -117,27 +135,54 @@ export default function TeamLicensesSection({
     const candidates = (teamUsers || []).filter(
       (u) => (u.status || "active") === "active"
     );
-    return buildHierarchyOptions(candidates, editForm.role, profile, editingUserId);
+    return buildHierarchyOptions(
+      candidates,
+      editForm.role,
+      profile,
+      editingUserId
+    );
   }, [teamUsers, editForm.role, profile, editingUserId]);
 
+  // Tenant Admin is not charged/counted as a paid seat; only active non-admin team users use seats
   const totalSeats = Number(licenseSummary?.total_seats || 0);
-  const usedSeats = Number(licenseSummary?.used_seats || 0);
-  const availableSeats = Math.max(0, totalSeats - usedSeats);
+  const billableUsedSeats = useMemo(() => {
+    const nonAdminActive = (teamUsers || []).filter(
+      (u) => (u.status || "active") === "active" && !isTenantAdminUser(u)
+    );
+    if (nonAdminActive.length > 0 || (teamUsers || []).length > 0) {
+      return nonAdminActive.length;
+    }
+    return Math.max(0, Number(licenseSummary?.used_seats || 0));
+  }, [teamUsers, licenseSummary?.used_seats]);
+
+  const availableSeats = Math.max(0, totalSeats - billableUsedSeats);
+  const hasZeroLicense = !isSuperAdmin && totalSeats <= 0;
   const usagePct =
-    totalSeats > 0 ? Math.min(100, Math.round((usedSeats / totalSeats) * 100)) : 0;
+    totalSeats > 0
+      ? Math.min(100, Math.round((billableUsedSeats / totalSeats) * 100))
+      : 0;
 
   async function handleCreateUser(e) {
     e.preventDefault();
     if (!session?.access_token) return;
 
     if (!isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(newUserForm.role)) {
-      onNotify?.("Only Super Admin can create billing, support, or provisioning users.");
+      onNotify?.(
+        "Only Super Admin can create billing, support, or provisioning users."
+      );
+      return;
+    }
+
+    if (hasZeroLicense) {
+      onNotify?.(
+        "You currently have 0 licenses. Please add/purchase a license in Payment first."
+      );
       return;
     }
 
     if (!isSuperAdmin && availableSeats <= 0) {
       onNotify?.(
-        "No license seats available. Increase seat capacity in Tenants & Licenses or Payment first."
+        "No license seats available. Increase seat capacity in Payment first."
       );
       return;
     }
@@ -180,7 +225,9 @@ export default function TeamLicensesSection({
         phone_number: "",
       });
       setShowCreateForm(false);
-      onNotify?.(`User "${res.data?.user?.full_name || res.data?.user?.email}" created.`);
+      onNotify?.(
+        `User "${res.data?.user?.full_name || res.data?.user?.email}" created.`
+      );
       await onReload?.();
     } finally {
       setCreatingUser(false);
@@ -191,23 +238,31 @@ export default function TeamLicensesSection({
     setEditingUserId(u.id);
     setEditForm({
       full_name: u.full_name || "",
-      role:
-        !isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(u.role)
-          ? "agent"
-          : u.role || "agent",
+      role: isTenantAdminUser(u)
+        ? "tenant_admin"
+        : !isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(u.role)
+        ? "agent"
+        : u.role || "agent",
       reports_to: u.reports_to || "",
       telephony_type: normalizeTelephonyType(u.telephony_type),
       phone_number: u.phone_number || "",
-      status: u.status || "active",
+      status: "active",
     });
   }
 
   async function handleSaveEditUser(userId) {
     if (!session?.access_token) return;
+    const target = userById.get(String(userId));
+    const lockedTenantAdmin =
+      isTenantAdminUser(target) || String(userId) === String(profile?.id);
+
     if (!isSuperAdmin && GLOBAL_INTERNAL_ROLES.has(editForm.role)) {
-      onNotify?.("Only Super Admin can assign billing, support, or provisioning roles.");
+      onNotify?.(
+        "Only Super Admin can assign billing, support, or provisioning roles."
+      );
       return;
     }
+
     setSavingEdit(true);
     try {
       const res = await safeJsonFetch("/api/tenant/users", {
@@ -219,11 +274,11 @@ export default function TeamLicensesSection({
         body: JSON.stringify({
           id: userId,
           full_name: editForm.full_name.trim(),
-          role: editForm.role,
+          role: lockedTenantAdmin ? "tenant_admin" : editForm.role,
           reports_to: editForm.reports_to || null,
           telephony_type: normalizeTelephonyType(editForm.telephony_type),
           phone_number: editForm.phone_number.trim(),
-          status: editForm.status,
+          status: lockedTenantAdmin ? "active" : editForm.status,
           ...(isSuperAdmin && selectedTenantScope
             ? { tenant_id: selectedTenantScope }
             : {}),
@@ -245,11 +300,20 @@ export default function TeamLicensesSection({
 
   async function handleToggleUserStatus(u) {
     if (!session?.access_token) return;
-    const nextStatus = (u.status || "active") === "active" ? "disabled" : "active";
+
+    // Prevent Tenant Admin from disabling themselves or another tenant_admin
+    if (isTenantAdminUser(u) || String(u.id) === String(profile?.id)) {
+      onNotify?.("Tenant Admin account cannot be disabled.");
+      return;
+    }
+
+    const nextStatus =
+      (u.status || "active") === "active" ? "disabled" : "active";
     if (!isSuperAdmin && nextStatus === "active" && availableSeats <= 0) {
       onNotify?.("No available license seats to re-enable this user.");
       return;
     }
+
     setTogglingUserId(u.id);
     try {
       const res = await safeJsonFetch("/api/tenant/users", {
@@ -285,7 +349,9 @@ export default function TeamLicensesSection({
     if (!session?.access_token) return;
     const nextPassword = String(newPasswordByUser[u.id] || "");
     if (nextPassword.length < 6) {
-      onNotify?.("Enter a new password (at least 6 characters) before resetting.");
+      onNotify?.(
+        "Type a new password (at least 6 characters) first before clicking Reset PW."
+      );
       return;
     }
     setResettingUserId(u.id);
@@ -309,6 +375,7 @@ export default function TeamLicensesSection({
         return;
       }
       setNewPasswordByUser((prev) => ({ ...prev, [u.id]: "" }));
+      setUnlockedPwUserIds((prev) => ({ ...prev, [u.id]: false }));
       onNotify?.(`Password reset for ${u.full_name || u.email}.`);
     } finally {
       setResettingUserId(null);
@@ -317,6 +384,10 @@ export default function TeamLicensesSection({
 
   async function handleDeleteUser(u) {
     if (!session?.access_token) return;
+    if (isTenantAdminUser(u) || String(u.id) === String(profile?.id)) {
+      onNotify?.("Tenant Admin account cannot be deleted here.");
+      return;
+    }
     if (
       typeof window !== "undefined" &&
       !window.confirm(
@@ -370,7 +441,14 @@ export default function TeamLicensesSection({
             gap: 12,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
             <h3 style={{ margin: 0, fontSize: 17 }}>Team &amp; Licenses</h3>
             <span
               style={{
@@ -392,23 +470,28 @@ export default function TeamLicensesSection({
             >
               {isSuperAdmin
                 ? "Unlimited (No License Restriction)"
-                : `${availableSeats} available of ${totalSeats} licenses`}
+                : `${availableSeats} available of ${totalSeats} team licenses (Tenant Admin free)`}
             </span>
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
+              disabled={hasZeroLicense}
               onClick={() => setShowCreateForm((v) => !v)}
               style={{
                 padding: "8px 14px",
                 borderRadius: 8,
                 border: "1px solid #1d4ed8",
-                background: showCreateForm ? "#1e40af" : "#2563eb",
+                background: hasZeroLicense
+                  ? "#94a3b8"
+                  : showCreateForm
+                  ? "#1e40af"
+                  : "#2563eb",
                 color: "#ffffff",
                 fontWeight: 700,
                 fontSize: 13,
-                cursor: "pointer",
+                cursor: hasZeroLicense ? "not-allowed" : "pointer",
               }}
             >
               {showCreateForm ? "Close User Form" : "+ Add User"}
@@ -432,6 +515,23 @@ export default function TeamLicensesSection({
             </button>
           </div>
         </div>
+
+        {hasZeroLicense && (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              color: "#991b1b",
+              fontSize: 12,
+              fontWeight: 600,
+            }}
+          >
+            0 licenses active: only Tenant Admin is available. Please go to the{" "}
+            <strong>Payment</strong> tab to add a license.
+          </div>
+        )}
 
         {!isSuperAdmin && (
           <div
@@ -468,7 +568,9 @@ export default function TeamLicensesSection({
           >
             <strong>Recent License Periods ({licenseHistory.length})</strong>
             {licenseHistory.length === 0 ? (
-              <span style={{ color: "#64748b" }}>No license periods recorded yet.</span>
+              <span style={{ color: "#64748b" }}>
+                No license periods recorded yet.
+              </span>
             ) : (
               licenseHistory.map((lp, i) => (
                 <div
@@ -483,12 +585,17 @@ export default function TeamLicensesSection({
                   }}
                 >
                   <span>
-                    <strong>+{lp.seat_count ?? lp.seats_added ?? 0} seats</strong> —{" "}
-                    {lp.reason || "License allocation"}
+                    <strong>+{lp.seat_count ?? lp.seats_added ?? 0} seats</strong>{" "}
+                    — {lp.reason || "License allocation"}
                   </span>
                   <span style={{ color: "#475569" }}>
-                    {lp.starts_at ? new Date(lp.starts_at).toLocaleDateString() : "—"} →{" "}
-                    {lp.ends_at ? new Date(lp.ends_at).toLocaleDateString() : "—"}
+                    {lp.starts_at
+                      ? new Date(lp.starts_at).toLocaleDateString()
+                      : "—"}{" "}
+                    →{" "}
+                    {lp.ends_at
+                      ? new Date(lp.ends_at).toLocaleDateString()
+                      : "—"}
                   </span>
                 </div>
               ))
@@ -498,7 +605,7 @@ export default function TeamLicensesSection({
       </div>
 
       {/* Create Team Member Form */}
-      {showCreateForm && (
+      {showCreateForm && !hasZeroLicense && (
         <form
           onSubmit={handleCreateUser}
           style={{
@@ -521,7 +628,9 @@ export default function TeamLicensesSection({
               gap: 12,
             }}
           >
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               User ID *
               <input
                 type="text"
@@ -539,7 +648,9 @@ export default function TeamLicensesSection({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Full Name *
               <input
                 type="text"
@@ -557,7 +668,9 @@ export default function TeamLicensesSection({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Email (Gmail / Official allowed) *
               <input
                 type="email"
@@ -575,10 +688,13 @@ export default function TeamLicensesSection({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Password *
               <input
                 type="password"
+                autoComplete="new-password"
                 placeholder="Min 6 chars"
                 value={newUserForm.password}
                 onChange={(e) =>
@@ -594,7 +710,9 @@ export default function TeamLicensesSection({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Role *
               <select
                 value={newUserForm.role}
@@ -618,14 +736,16 @@ export default function TeamLicensesSection({
                 {isSuperAdmin && (
                   <>
                     <option value="billing">billing</option>
-                    <option value="support">support (NOC)</option>
+                    <option value="noc">noc (NOC (Support Team))</option>
                     <option value="provisioning">provisioning</option>
                   </>
                 )}
               </select>
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Reports To
               <select
                 value={newUserForm.reports_to}
@@ -647,12 +767,17 @@ export default function TeamLicensesSection({
               </select>
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Telephony Option *
               <select
                 value={newUserForm.telephony_type}
                 onChange={(e) =>
-                  setNewUserForm((f) => ({ ...f, telephony_type: e.target.value }))
+                  setNewUserForm((f) => ({
+                    ...f,
+                    telephony_type: e.target.value,
+                  }))
                 }
                 style={{
                   padding: "7px 9px",
@@ -666,15 +791,22 @@ export default function TeamLicensesSection({
               </select>
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Phone Number{" "}
-              {newUserForm.telephony_type === "simple2call" ? "*" : "(Optional)"}
+              {newUserForm.telephony_type === "simple2call"
+                ? "*"
+                : "(Optional)"}
               <input
                 type="text"
                 placeholder="e.g. 9822334455"
                 value={newUserForm.phone_number}
                 onChange={(e) =>
-                  setNewUserForm((f) => ({ ...f, phone_number: e.target.value }))
+                  setNewUserForm((f) => ({
+                    ...f,
+                    phone_number: e.target.value,
+                  }))
                 }
                 required={newUserForm.telephony_type === "simple2call"}
                 style={{
@@ -756,7 +888,8 @@ export default function TeamLicensesSection({
                   userFilterTab === "disabled"
                     ? "1px solid #0f172a"
                     : "1px solid #cbd5e1",
-                background: userFilterTab === "disabled" ? "#0f172a" : "#f8fafc",
+                background:
+                  userFilterTab === "disabled" ? "#0f172a" : "#f8fafc",
                 color: userFilterTab === "disabled" ? "#ffffff" : "#334155",
                 fontWeight: 700,
                 fontSize: 12,
@@ -769,8 +902,10 @@ export default function TeamLicensesSection({
 
           <input
             type="search"
-            name="team_user_search"
+            name="directory_filter_input"
             autoComplete="off"
+            readOnly={!searchUnlocked}
+            onFocus={() => setSearchUnlocked(true)}
             placeholder="Search by name, user ID, email, role..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -819,16 +954,29 @@ export default function TeamLicensesSection({
               ) : (
                 filteredUsers.map((u) => {
                   const isEditing = editingUserId === u.id;
-                  const manager = u.reports_to ? userById.get(String(u.reports_to)) : null;
+                  const protectedAdmin =
+                    isTenantAdminUser(u) || String(u.id) === String(profile?.id);
+                  const manager = u.reports_to
+                    ? userById.get(String(u.reports_to))
+                    : null;
                   const badge =
                     STATUS_BADGE[u.status || "active"] || STATUS_BADGE.active;
 
                   return (
                     <tr
                       key={u.id}
-                      style={{ borderBottom: "1px solid #f1f5f9", verticalAlign: "top" }}
+                      style={{
+                        borderBottom: "1px solid #f1f5f9",
+                        verticalAlign: "top",
+                      }}
                     >
-                      <td style={{ padding: "8px 10px", fontFamily: "monospace", fontSize: 12 }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          fontFamily: "monospace",
+                          fontSize: 12,
+                        }}
+                      >
                         {u.user_id || "—"}
                       </td>
 
@@ -838,7 +986,10 @@ export default function TeamLicensesSection({
                             type="text"
                             value={editForm.full_name}
                             onChange={(e) =>
-                              setEditForm((f) => ({ ...f, full_name: e.target.value }))
+                              setEditForm((f) => ({
+                                ...f,
+                                full_name: e.target.value,
+                              }))
                             }
                             style={{
                               padding: "4px 6px",
@@ -852,10 +1003,12 @@ export default function TeamLicensesSection({
                         )}
                       </td>
 
-                      <td style={{ padding: "8px 10px", fontSize: 12 }}>{u.email}</td>
+                      <td style={{ padding: "8px 10px", fontSize: 12 }}>
+                        {u.email}
+                      </td>
 
                       <td style={{ padding: "8px 10px" }}>
-                        {isEditing ? (
+                        {isEditing && !protectedAdmin ? (
                           <select
                             value={editForm.role}
                             onChange={(e) =>
@@ -879,8 +1032,12 @@ export default function TeamLicensesSection({
                             {isSuperAdmin && (
                               <>
                                 <option value="billing">billing</option>
-                                <option value="support">support (NOC)</option>
-                                <option value="provisioning">provisioning</option>
+                                <option value="noc">
+                                  noc (NOC (Support Team))
+                                </option>
+                                <option value="provisioning">
+                                  provisioning
+                                </option>
                               </>
                             )}
                           </select>
@@ -894,7 +1051,7 @@ export default function TeamLicensesSection({
                               fontWeight: 700,
                             }}
                           >
-                            {u.role}
+                            {u.role === "noc" ? "NOC (Support Team)" : u.role}
                           </span>
                         )}
                       </td>
@@ -904,7 +1061,10 @@ export default function TeamLicensesSection({
                           <select
                             value={editForm.reports_to}
                             onChange={(e) =>
-                              setEditForm((f) => ({ ...f, reports_to: e.target.value }))
+                              setEditForm((f) => ({
+                                ...f,
+                                reports_to: e.target.value,
+                              }))
                             }
                             style={{
                               padding: "4px 6px",
@@ -969,7 +1129,9 @@ export default function TeamLicensesSection({
                         ) : (
                           <>
                             <strong>
-                              {normalizeTelephonyType(u.telephony_type).toUpperCase()}
+                              {normalizeTelephonyType(
+                                u.telephony_type
+                              ).toUpperCase()}
                             </strong>
                             {u.phone_number ? ` · ${u.phone_number}` : ""}
                           </>
@@ -993,7 +1155,9 @@ export default function TeamLicensesSection({
 
                       <td style={{ padding: "8px 10px" }}>
                         <div style={{ display: "grid", gap: 6 }}>
-                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <div
+                            style={{ display: "flex", gap: 4, flexWrap: "wrap" }}
+                          >
                             {isEditing ? (
                               <>
                                 <button
@@ -1046,51 +1210,72 @@ export default function TeamLicensesSection({
                                   Edit
                                 </button>
 
-                                <button
-                                  type="button"
-                                  disabled={togglingUserId === u.id}
-                                  onClick={() => handleToggleUserStatus(u)}
-                                  style={{
-                                    padding: "4px 8px",
-                                    borderRadius: 5,
-                                    border: "1px solid #cbd5e1",
-                                    background: "#fff",
-                                    fontSize: 11,
-                                    fontWeight: 600,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  {togglingUserId === u.id
-                                    ? "..."
-                                    : (u.status || "active") === "active"
-                                    ? "Disable"
-                                    : "Enable"}
-                                </button>
+                                {!protectedAdmin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={togglingUserId === u.id}
+                                      onClick={() => handleToggleUserStatus(u)}
+                                      style={{
+                                        padding: "4px 8px",
+                                        borderRadius: 5,
+                                        border: "1px solid #cbd5e1",
+                                        background: "#fff",
+                                        fontSize: 11,
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {togglingUserId === u.id
+                                        ? "..."
+                                        : (u.status || "active") === "active"
+                                        ? "Disable"
+                                        : "Enable"}
+                                    </button>
 
-                                <button
-                                  type="button"
-                                  disabled={deletingUserId === u.id}
-                                  onClick={() => handleDeleteUser(u)}
-                                  style={{
-                                    padding: "4px 8px",
-                                    borderRadius: 5,
-                                    border: "1px solid #fecaca",
-                                    background: "#fef2f2",
-                                    color: "#b91c1c",
-                                    fontSize: 11,
-                                    fontWeight: 600,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  {deletingUserId === u.id ? "..." : "Delete"}
-                                </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingUserId === u.id}
+                                      onClick={() => handleDeleteUser(u)}
+                                      style={{
+                                        padding: "4px 8px",
+                                        borderRadius: 5,
+                                        border: "1px solid #fecaca",
+                                        background: "#fef2f2",
+                                        color: "#b91c1c",
+                                        fontSize: 11,
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {deletingUserId === u.id
+                                        ? "..."
+                                        : "Delete"}
+                                    </button>
+                                  </>
+                                )}
                               </>
                             )}
                           </div>
 
-                          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 4,
+                              alignItems: "center",
+                            }}
+                          >
                             <input
                               type="password"
+                              name={`pw_reset_${u.id}`}
+                              autoComplete="new-password"
+                              readOnly={!unlockedPwUserIds[u.id]}
+                              onFocus={() =>
+                                setUnlockedPwUserIds((prev) => ({
+                                  ...prev,
+                                  [u.id]: true,
+                                }))
+                              }
                               placeholder="New password"
                               value={newPasswordByUser[u.id] || ""}
                               onChange={(e) =>
