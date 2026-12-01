@@ -149,6 +149,9 @@ export default function HomePage() {
   const [dialLeadRequest, setDialLeadRequest] = useState(null);
   const [followUpSingleLeadRequest, setFollowUpSingleLeadRequest] = useState(null);
 
+  const [dismissedExpiryAlert, setDismissedExpiryAlert] = useState(false);
+  const [accountSetupSubTabRequest, setAccountSetupSubTabRequest] = useState("");
+
   const [tenants, setTenants] = useState([]);
   const [selectedTenantScope, setSelectedTenantScope] = useState("");
 
@@ -298,6 +301,39 @@ export default function HomePage() {
     }),
     [licenseInfo]
   );
+
+  // Show expiry notification for tenant_admin when 1 to 5 days remain on active license periods
+  const expiringLicenseAlert = useMemo(() => {
+    if (profile?.role !== "tenant_admin" || dismissedExpiryAlert) return null;
+    const now = Date.now();
+    const dayMs = 1000 * 60 * 60 * 24;
+
+    const activePeriods = (tenantLicenseHistory || []).filter((lp) => {
+      if (!lp?.ends_at) return false;
+      const endMs = new Date(lp.ends_at).getTime();
+      const startMs = lp?.starts_at ? new Date(lp.starts_at).getTime() : 0;
+      return endMs > now && (!startMs || startMs <= now);
+    });
+
+    if (activePeriods.length === 0) return null;
+
+    let minDaysLeft = Infinity;
+    for (const lp of activePeriods) {
+      const daysLeft = Math.ceil((new Date(lp.ends_at).getTime() - now) / dayMs);
+      if (daysLeft < minDaysLeft) {
+        minDaysLeft = daysLeft;
+      }
+    }
+
+    if (minDaysLeft >= 1 && minDaysLeft <= 5) {
+      return {
+        daysLeft: minDaysLeft,
+        label: `${minDaysLeft} ${minDaysLeft === 1 ? "day" : "days"} left`,
+      };
+    }
+
+    return null;
+  }, [profile?.role, tenantLicenseHistory, dismissedExpiryAlert]);
 
   const syncProfileAndTeam = useCallback(
     async (token) => {
@@ -559,6 +595,7 @@ export default function HomePage() {
     async (forceLandingTab = false) => {
       setLoading(true);
       setStatusMessage("");
+      setDismissedExpiryAlert(false);
       try {
         const { data } = await supabase.auth.getSession();
         const currentSession = data?.session || null;
@@ -620,6 +657,8 @@ export default function HomePage() {
           setSession(nextSession);
         } else {
           hydratedOnceRef.current = false;
+          setDismissedExpiryAlert(false);
+          setAccountSetupSubTabRequest("");
           setSession(null);
           setProfile(null);
           setActiveTab("");
@@ -726,6 +765,7 @@ export default function HomePage() {
     e.preventDefault();
     setAuthError("");
     setStatusMessage("");
+    setDismissedExpiryAlert(false);
     setSubmittingLogin(true);
     try {
       const { error } = await supabase.auth.signInWithPassword({
@@ -842,6 +882,9 @@ export default function HomePage() {
         activeTab={activeTab}
         onSelectTab={async (tab) => {
           setStatusMessage("");
+          if (tab !== "Account Setup") {
+            setAccountSetupSubTabRequest("");
+          }
           setActiveTab(tab);
 
           if (tab === "Profile" || tab === "Account Setup") {
@@ -870,12 +913,79 @@ export default function HomePage() {
           hydratedOnceRef.current = false;
           selectedProjectIdRef.current = "";
           setSelectedProjectId("");
+          setDismissedExpiryAlert(false);
+          setAccountSetupSubTabRequest("");
           setForms([]);
           setSession(null);
           setProfile(null);
           setActiveTab("");
         }}
       />
+
+      {expiringLicenseAlert && (
+        <div
+          style={{
+            padding: "12px 16px",
+            marginBottom: 16,
+            borderRadius: 10,
+            border: "1px solid #f59e0b",
+            background: "#fffbeb",
+            color: "#92400e",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          <span>
+            ⚠️ License Expiring Soon: <strong>{expiringLicenseAlert.label}</strong>{" "}
+            remaining on your license. Renew now to avoid interruption.
+          </span>
+
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              onClick={async () => {
+                setAccountSetupSubTabRequest("payment");
+                setActiveTab("Account Setup");
+                await syncProfileAndTeam(session?.access_token);
+              }}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #1d4ed8",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Renew
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDismissedExpiryAlert(true)}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#334155",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Ignore
+            </button>
+          </div>
+        </div>
+      )}
 
       {statusMessage && (
         <div
@@ -915,6 +1025,7 @@ export default function HomePage() {
           <AccountSetupSection
             session={session}
             profile={profile}
+            initialSubTab={accountSetupSubTabRequest}
             tenants={tenants}
             selectedTenantScope={selectedTenantScope}
             onChangeTenantScope={async (nextTenant) => {
@@ -1031,3 +1142,6 @@ export default function HomePage() {
     </div>
   );
 }
+```[cite: 22]
+
+Make sure `AccountSetupSection.jsx` also receives `initialSubTab = ""` and switches to `"payment"` when `initialSubTab === "payment"`.
