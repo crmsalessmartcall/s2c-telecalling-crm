@@ -2,15 +2,41 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { ALL_WORKSPACE_TABS, ROLE_DEFAULT_TABS, resolveVisibleTabsForProfile } from "@/app/page";
+import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import TransactionSection from "@/app/components/TransactionSection";
+import TenantsSection from "@/app/components/TenantsSection";
 
 const ADMIN_ROLES = new Set([
   "super_admin",
   "tenant_admin",
   "admin",
   "billing",
-  "billing_admin",
+  "support",
+  "provisioning",
+  "platform_ops",
 ]);
+
+const INTERNAL_PROFILES = [
+  {
+    role: "billing",
+    label: "Billing User (Payment & Receipts)",
+    description: "Handles payment verification, receipts, and billing history.",
+    defaultTabs: ["Account Setup", "Reports", "Profile"],
+  },
+  {
+    role: "support",
+    label: "Support User (Account & User Support)",
+    description: "Assists with internal account support, user lookups, and tickets.",
+    defaultTabs: ["Account Setup", "Reports", "Profile"],
+  },
+  {
+    role: "provisioning",
+    label: "Provisioning User (Setup & Configuration)",
+    description: "Handles account configuration and seat/workspace setup.",
+    defaultTabs: ["Account Setup", "Reports", "Profile"],
+  },
+];
 
 function formatDateTime(value) {
   if (!value) return "—";
@@ -38,24 +64,49 @@ function getRemainingDays(endsAt) {
 export default function AccountSetupSection({
   session,
   profile,
-  initialSubTab = "user_config",
+  tenants = [],
   selectedTenantScope = "",
+  onChangeTenantScope,
+  teamUsers = [],
   licenseSummary = { total_seats: 0, used_seats: 0, available_seats: 0 },
   licenseHistory = [],
-  activeUsers = [],
-  disabledUsers = [],
-  onOpenAddMember,
-  onEditUser,
-  onToggleUserStatus,
-  onDeleteUser,
-  onReloadWorkspace,
+  onReload,
   onNotify,
-  children,
 }) {
-  const [activeSubTab, setActiveSubTab] = useState(initialSubTab);
-  const [userViewMode, setUserViewMode] = useState("active");
+  const isAdmin = ADMIN_ROLES.has(profile?.role);
+  const isSuperAdmin = profile?.role === "super_admin";
+
+  const visibleSubTabs = useMemo(() => {
+    const base = [
+      { id: "user_config", label: "User Configuration" },
+      { id: "license_history", label: "License History" },
+      { id: "payment", label: "Payment" },
+      { id: "kyc", label: "KYC" },
+      { id: "internal_access", label: "Internal Profiles & Tab Access" },
+    ];
+    if (isSuperAdmin) {
+      base.splice(1, 0, { id: "tenants_licenses", label: "Tenants & Licenses" });
+    }
+    return base;
+  }, [isSuperAdmin]);
+
+  const [activeSubTab, setActiveSubTab] = useState(
+    isSuperAdmin ? "tenants_licenses" : "user_config"
+  );
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
+
+  // Internal profile & tab visibility state
+  const [selectedStaffId, setSelectedStaffId] = useState("");
+  const [staffForm, setStaffForm] = useState({
+    user_id: "",
+    full_name: "",
+    email: "",
+    password: "",
+    role: "billing",
+    visible_tabs: [...(ROLE_DEFAULT_TABS.billing || ["Account Setup", "Profile"])],
+  });
+  const [savingStaff, setSavingStaff] = useState(false);
 
   // KYC state
   const [kycTenantId, setKycTenantId] = useState(
@@ -70,15 +121,6 @@ export default function AccountSetupSection({
   const [kycSaving, setKycSaving] = useState(false);
   const [kycError, setKycError] = useState("");
 
-  const isAdmin = ADMIN_ROLES.has(profile?.role);
-  const isSuperAdmin = profile?.role === "super_admin";
-
-  useEffect(() => {
-    if (initialSubTab) {
-      setActiveSubTab(initialSubTab);
-    }
-  }, [initialSubTab]);
-
   useEffect(() => {
     if (selectedTenantScope) {
       setKycTenantId(selectedTenantScope);
@@ -86,6 +128,140 @@ export default function AccountSetupSection({
       setKycTenantId(profile.tenant_id);
     }
   }, [selectedTenantScope, profile?.tenant_id, kycTenantId]);
+
+  const internalUsers = useMemo(
+    () =>
+      (teamUsers || []).filter((u) =>
+        ["billing", "support", "provisioning", "admin", "tenant_admin", "super_admin"].includes(
+          u.role
+        )
+      ),
+    [teamUsers]
+  );
+
+  function handleSelectProfileTemplate(roleKey) {
+    const defaults =
+      ROLE_DEFAULT_TABS[roleKey] || ["Account Setup", "Reports", "Profile"];
+    setStaffForm((prev) => ({
+      ...prev,
+      role: roleKey,
+      visible_tabs: [...defaults],
+    }));
+  }
+
+  function handleToggleStaffTab(tabName) {
+    setStaffForm((prev) => {
+      const exists = prev.visible_tabs.includes(tabName);
+      const nextTabs = exists
+        ? prev.visible_tabs.filter((t) => t !== tabName)
+        : [...prev.visible_tabs, tabName];
+      return { ...prev, visible_tabs: nextTabs };
+    });
+  }
+
+  function handleLoadExistingStaff(userId) {
+    setSelectedStaffId(userId);
+    if (!userId) {
+      handleSelectProfileTemplate("billing");
+      setStaffForm((prev) => ({
+        ...prev,
+        user_id: "",
+        full_name: "",
+        email: "",
+        password: "",
+      }));
+      return;
+    }
+    const found = (teamUsers || []).find((u) => String(u.id) === String(userId));
+    if (!found) return;
+    const resolved = resolveVisibleTabsForProfile(found);
+    setStaffForm({
+      user_id: found.user_id || "",
+      full_name: found.full_name || "",
+      email: found.email || "",
+      password: "",
+      role: ["billing", "support", "provisioning"].includes(found.role)
+        ? found.role
+        : "billing",
+      visible_tabs: resolved,
+    });
+  }
+
+  async function handleSaveInternalStaff(e) {
+    e.preventDefault();
+    if (!session?.access_token) return;
+    setSavingStaff(true);
+    try {
+      const hiddenTabs = ALL_WORKSPACE_TABS.filter(
+        (t) => !staffForm.visible_tabs.includes(t)
+      );
+
+      if (selectedStaffId) {
+        const res = await safeJsonFetch("/api/tenant/users", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            id: selectedStaffId,
+            full_name: staffForm.full_name.trim(),
+            role: staffForm.role,
+            visible_tabs: staffForm.visible_tabs,
+            hidden_tabs: hiddenTabs,
+            ...(isSuperAdmin && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
+          }),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to update internal user access.");
+          return;
+        }
+        onNotify?.(
+          `Updated ${staffForm.full_name || staffForm.email} (${staffForm.role}) tab visibility.`
+        );
+      } else {
+        const res = await safeJsonFetch("/api/tenant/users", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            user_id: staffForm.user_id.trim(),
+            full_name: staffForm.full_name.trim(),
+            email: staffForm.email.trim().toLowerCase(),
+            password: staffForm.password,
+            role: staffForm.role,
+            telephony_type: "mobile",
+            phone_number: "",
+            visible_tabs: staffForm.visible_tabs,
+            hidden_tabs: hiddenTabs,
+            ...(isSuperAdmin && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
+          }),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to create internal user.");
+          return;
+        }
+        setStaffForm({
+          user_id: "",
+          full_name: "",
+          email: "",
+          password: "",
+          role: staffForm.role,
+          visible_tabs: [...staffForm.visible_tabs],
+        });
+        onNotify?.(`Created internal ${staffForm.role} user with selected tab access.`);
+      }
+      await onReload?.();
+    } finally {
+      setSavingStaff(false);
+    }
+  }
 
   const loadKyc = useCallback(async () => {
     if (!session?.access_token || !isAdmin) return;
@@ -127,12 +303,7 @@ export default function AccountSetupSection({
         return false;
       }
       if (!q) return true;
-      const hay = [
-        item.reason,
-        item.id,
-        item.tenant_id,
-        item.seat_count,
-      ]
+      const hay = [item.reason, item.id, item.tenant_id, item.seat_count]
         .filter((v) => v !== undefined && v !== null)
         .join(" ")
         .toLowerCase();
@@ -173,7 +344,7 @@ export default function AccountSetupSection({
       setKycFile(null);
       setKycRecord(data.kyc || null);
       onNotify?.("KYC details and PAN document saved.");
-      await onReloadWorkspace?.();
+      await onReload?.();
     } catch (err) {
       const msg = err?.message || "Failed to save KYC details.";
       setKycError(msg);
@@ -196,24 +367,13 @@ export default function AccountSetupSection({
           fontWeight: 600,
         }}
       >
-        Account Setup, license configuration, payments, and KYC are restricted to administrators only.
+        Account Setup is available to administrators only.
       </div>
     );
   }
 
-  const displayedUsers =
-    userViewMode === "disabled" ? disabledUsers || [] : activeUsers || [];
-
-  const subTabs = [
-    { id: "user_config", label: "User Configuration" },
-    { id: "license_history", label: "License History" },
-    { id: "payment", label: "Payment" },
-    { id: "kyc", label: "KYC" },
-  ];
-
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* Account Setup Header & Sub-Navigation */}
       <div
         style={{
           padding: "16px 20px",
@@ -239,8 +399,8 @@ export default function AccountSetupSection({
             </h2>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
               {isSuperAdmin
-                ? "Platform Super Admin — manage users, license validity & history, payment approvals, and KYC."
-                : "Admin Only — manage team users, license validity & history, payments, and PAN/KYC details."}
+                ? "Super Admin — Tenants & Licenses, User Configuration, License History, Payment, KYC, and Internal Staff Tab Access."
+                : "Admin Only — User Configuration, License History, Payment, KYC, and Internal Staff Tab Access."}
             </p>
           </div>
 
@@ -284,7 +444,7 @@ export default function AccountSetupSection({
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {subTabs.map((tab) => {
+          {visibleSubTabs.map((tab) => {
             const active = activeSubTab === tab.id;
             return (
               <button
@@ -309,238 +469,34 @@ export default function AccountSetupSection({
         </div>
       </div>
 
-      {/* 1. User Configuration Tab */}
-      {activeSubTab === "user_config" && (
-        <div
-          style={{
-            padding: 20,
-            borderRadius: 12,
-            border: "1px solid #cbd5e1",
-            background: "#ffffff",
-            display: "grid",
-            gap: 14,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 10,
-            }}
-          >
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <button
-                type="button"
-                onClick={() => setUserViewMode("active")}
-                style={{
-                  padding: "6px 12px",
-                  borderRadius: 7,
-                  border:
-                    userViewMode === "active"
-                      ? "1px solid #0f172a"
-                      : "1px solid #cbd5e1",
-                  background: userViewMode === "active" ? "#0f172a" : "#ffffff",
-                  color: userViewMode === "active" ? "#ffffff" : "#334155",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                Active Users ({(activeUsers || []).length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setUserViewMode("disabled")}
-                style={{
-                  padding: "6px 12px",
-                  borderRadius: 7,
-                  border:
-                    userViewMode === "disabled"
-                      ? "1px solid #0f172a"
-                      : "1px solid #cbd5e1",
-                  background: userViewMode === "disabled" ? "#0f172a" : "#ffffff",
-                  color: userViewMode === "disabled" ? "#ffffff" : "#334155",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                Disabled Users ({(disabledUsers || []).length})
-              </button>
-            </div>
-
-            {typeof onOpenAddMember === "function" && (
-              <button
-                type="button"
-                onClick={onOpenAddMember}
-                style={{
-                  padding: "8px 14px",
-                  borderRadius: 7,
-                  border: "1px solid #1d4ed8",
-                  background: "#2563eb",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: "pointer",
-                }}
-              >
-                + Add Team Member
-              </button>
-            )}
-          </div>
-
-          {children ? (
-            children
-          ) : (
-            <div style={{ overflowX: "auto" }}>
-              <table
-                style={{
-                  width: "100%",
-                  borderCollapse: "collapse",
-                  fontSize: 13,
-                }}
-              >
-                <thead>
-                  <tr
-                    style={{
-                      borderBottom: "1px solid #e2e8f0",
-                      textAlign: "left",
-                    }}
-                  >
-                    <th style={{ padding: "8px 10px" }}>User ID</th>
-                    <th style={{ padding: "8px 10px" }}>Name</th>
-                    <th style={{ padding: "8px 10px" }}>Email</th>
-                    <th style={{ padding: "8px 10px" }}>Role</th>
-                    <th style={{ padding: "8px 10px" }}>Status</th>
-                    <th style={{ padding: "8px 10px" }}>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {displayedUsers.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} style={{ padding: 14, color: "#64748b" }}>
-                        No {userViewMode} users found.
-                      </td>
-                    </tr>
-                  ) : (
-                    displayedUsers.map((u) => {
-                      const isDisabled =
-                        u.is_active === false || u.status === "disabled";
-                      return (
-                        <tr
-                          key={u.id}
-                          style={{ borderBottom: "1px solid #f1f5f9" }}
-                        >
-                          <td
-                            style={{
-                              padding: "8px 10px",
-                              fontFamily: "monospace",
-                              fontSize: 12,
-                            }}
-                          >
-                            {u.user_code || u.username || u.id}
-                          </td>
-                          <td style={{ padding: "8px 10px", fontWeight: 600 }}>
-                            {u.full_name || u.name || "—"}
-                          </td>
-                          <td style={{ padding: "8px 10px" }}>
-                            {u.email || "—"}
-                          </td>
-                          <td style={{ padding: "8px 10px" }}>
-                            <code>{u.role || "agent"}</code>
-                          </td>
-                          <td style={{ padding: "8px 10px" }}>
-                            <span
-                              style={{
-                                padding: "2px 8px",
-                                borderRadius: 999,
-                                fontSize: 11,
-                                fontWeight: 700,
-                                background: isDisabled ? "#fee2e2" : "#dcfce7",
-                                color: isDisabled ? "#991b1b" : "#166534",
-                              }}
-                            >
-                              {isDisabled ? "Disabled" : "Active"}
-                            </span>
-                          </td>
-                          <td style={{ padding: "8px 10px" }}>
-                            <div
-                              style={{
-                                display: "flex",
-                                gap: 6,
-                                flexWrap: "wrap",
-                              }}
-                            >
-                              {typeof onEditUser === "function" && (
-                                <button
-                                  type="button"
-                                  onClick={() => onEditUser(u)}
-                                  style={{
-                                    padding: "4px 10px",
-                                    borderRadius: 5,
-                                    border: "1px solid #2563eb",
-                                    background: "#2563eb",
-                                    color: "#ffffff",
-                                    fontWeight: 700,
-                                    fontSize: 12,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  Edit
-                                </button>
-                              )}
-                              {typeof onToggleUserStatus === "function" && (
-                                <button
-                                  type="button"
-                                  onClick={() => onToggleUserStatus(u)}
-                                  style={{
-                                    padding: "4px 10px",
-                                    borderRadius: 5,
-                                    border: "1px solid #cbd5e1",
-                                    background: "#f8fafc",
-                                    color: "#334155",
-                                    fontWeight: 600,
-                                    fontSize: 12,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  {isDisabled ? "Enable" : "Disable"}
-                                </button>
-                              )}
-                              {typeof onDeleteUser === "function" && (
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteUser(u)}
-                                  style={{
-                                    padding: "4px 10px",
-                                    borderRadius: 5,
-                                    border: "1px solid #dc2626",
-                                    background: "#ffffff",
-                                    color: "#dc2626",
-                                    fontWeight: 700,
-                                    fontSize: 12,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  Delete
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+      {/* Tenants & Licenses inside Account Setup — strictly Super Admin only */}
+      {activeSubTab === "tenants_licenses" && isSuperAdmin && (
+        <TenantsSection
+          session={session}
+          profile={profile}
+          tenants={tenants}
+          selectedTenantScope={selectedTenantScope}
+          onChangeTenantScope={onChangeTenantScope}
+          onReload={onReload}
+          onNotify={onNotify}
+        />
       )}
 
-      {/* 2. License History Tab */}
+      {/* User Configuration */}
+      {activeSubTab === "user_config" && (
+        <TeamLicensesSection
+          session={session}
+          profile={profile}
+          selectedTenantScope={selectedTenantScope}
+          teamUsers={teamUsers}
+          licenseSummary={licenseSummary}
+          licenseHistory={licenseHistory}
+          onReload={onReload}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* License History & Validity */}
       {activeSubTab === "license_history" && (
         <div
           style={{
@@ -566,7 +522,7 @@ export default function AccountSetupSection({
                 License History &amp; Validity ({filteredHistory.length})
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Inspect each license allocation, seat count, validity window, remaining days, and receipt/tracking ID.
+                Inspect seat allocations, validity dates, remaining days, and receipt/tracking IDs.
               </p>
             </div>
 
@@ -692,7 +648,7 @@ export default function AccountSetupSection({
         </div>
       )}
 
-      {/* 3. Payment Tab */}
+      {/* Payment Tab */}
       {activeSubTab === "payment" && (
         <TransactionSection
           session={session}
@@ -700,12 +656,12 @@ export default function AccountSetupSection({
           selectedTenantScope={selectedTenantScope}
           licenseSummary={licenseSummary}
           licenseHistory={licenseHistory}
-          onReloadWorkspace={onReloadWorkspace}
+          onReloadWorkspace={onReload}
           onNotify={onNotify}
         />
       )}
 
-      {/* 4. KYC Tab */}
+      {/* KYC Tab */}
       {activeSubTab === "kyc" && (
         <div
           style={{
@@ -763,12 +719,7 @@ export default function AccountSetupSection({
             >
               {isSuperAdmin && (
                 <label
-                  style={{
-                    display: "grid",
-                    gap: 4,
-                    fontSize: 13,
-                    fontWeight: 600,
-                  }}
+                  style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
                 >
                   Tenant ID (Super Admin Scope)
                   <input
@@ -906,6 +857,287 @@ export default function AccountSetupSection({
               {kycError}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Internal Staff Profiles & Per-Profile Tab Visibility */}
+      {activeSubTab === "internal_access" && (
+        <div
+          style={{
+            padding: 20,
+            borderRadius: 12,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            display: "grid",
+            gap: 16,
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16 }}>
+              Internal Staff Profiles &amp; Tab Visibility
+            </h3>
+            <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
+              For internal operations only (not external call monitoring). Select a profile role to load its default tabs, then toggle which tabs should be visible or hidden for that user.
+            </p>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+              gap: 10,
+            }}
+          >
+            {INTERNAL_PROFILES.map((item) => {
+              const active = staffForm.role === item.role;
+              return (
+                <button
+                  key={item.role}
+                  type="button"
+                  onClick={() => {
+                    setSelectedStaffId("");
+                    handleSelectProfileTemplate(item.role);
+                  }}
+                  style={{
+                    textAlign: "left",
+                    padding: 12,
+                    borderRadius: 8,
+                    border: active ? "2px solid #1d4ed8" : "1px solid #cbd5e1",
+                    background: active ? "#eff6ff" : "#f8fafc",
+                    cursor: "pointer",
+                    display: "grid",
+                    gap: 4,
+                  }}
+                >
+                  <strong style={{ fontSize: 13, color: "#0f172a" }}>
+                    {item.label}
+                  </strong>
+                  <span style={{ fontSize: 11, color: "#475569" }}>
+                    {item.description}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <form onSubmit={handleSaveInternalStaff} style={{ display: "grid", gap: 14 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                gap: 12,
+              }}
+            >
+              <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                Edit Existing Internal User (Optional)
+                <select
+                  value={selectedStaffId}
+                  onChange={(e) => handleLoadExistingStaff(e.target.value)}
+                  style={{
+                    padding: "7px 9px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#fff",
+                  }}
+                >
+                  <option value="">+ Create New Internal User</option>
+                  {internalUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.full_name || u.email} ({u.role})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                Profile / Role *
+                <select
+                  value={staffForm.role}
+                  onChange={(e) => handleSelectProfileTemplate(e.target.value)}
+                  style={{
+                    padding: "7px 9px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#fff",
+                  }}
+                >
+                  <option value="billing">billing (Billing)</option>
+                  <option value="support">support (Support)</option>
+                  <option value="provisioning">provisioning (Provisioning)</option>
+                </select>
+              </label>
+
+              {!selectedStaffId && (
+                <>
+                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                    User ID *
+                    <input
+                      type="text"
+                      placeholder="e.g. billing_riya"
+                      value={staffForm.user_id}
+                      onChange={(e) =>
+                        setStaffForm((f) => ({ ...f, user_id: e.target.value }))
+                      }
+                      required
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                      }}
+                    />
+                  </label>
+
+                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                    Full Name *
+                    <input
+                      type="text"
+                      placeholder="Full name"
+                      value={staffForm.full_name}
+                      onChange={(e) =>
+                        setStaffForm((f) => ({ ...f, full_name: e.target.value }))
+                      }
+                      required
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                      }}
+                    />
+                  </label>
+
+                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                    Email *
+                    <input
+                      type="email"
+                      placeholder="staff@company.com"
+                      value={staffForm.email}
+                      onChange={(e) =>
+                        setStaffForm((f) => ({ ...f, email: e.target.value }))
+                      }
+                      required
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                      }}
+                    />
+                  </label>
+
+                  <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                    Password *
+                    <input
+                      type="password"
+                      placeholder="Min 6 chars"
+                      value={staffForm.password}
+                      onChange={(e) =>
+                        setStaffForm((f) => ({ ...f, password: e.target.value }))
+                      }
+                      minLength={6}
+                      required
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+
+            {/* Per-Tab Visible / Hidden Selector */}
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 8,
+                background: "#f8fafc",
+                border: "1px solid #cbd5e1",
+                display: "grid",
+                gap: 10,
+              }}
+            >
+              <strong style={{ fontSize: 13 }}>
+                Select Which Tabs Are Visible / Hidden for "{staffForm.role}" Profile:
+              </strong>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                  gap: 8,
+                }}
+              >
+                {ALL_WORKSPACE_TABS.map((tabName) => {
+                  const isVisible = staffForm.visible_tabs.includes(tabName);
+                  return (
+                    <label
+                      key={tabName}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        background: "#ffffff",
+                        border: "1px solid #e2e8f0",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span>{tabName}</span>
+                      <select
+                        value={isVisible ? "visible" : "hidden"}
+                        onChange={(e) => {
+                          const wantVisible = e.target.value === "visible";
+                          setStaffForm((prev) => {
+                            const next = wantVisible
+                              ? Array.from(new Set([...prev.visible_tabs, tabName]))
+                              : prev.visible_tabs.filter((t) => t !== tabName);
+                            return { ...prev, visible_tabs: next };
+                          });
+                        }}
+                        style={{
+                          padding: "3px 6px",
+                          borderRadius: 5,
+                          border: "1px solid #cbd5e1",
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: isVisible ? "#166534" : "#991b1b",
+                          background: isVisible ? "#dcfce7" : "#fee2e2",
+                        }}
+                      >
+                        <option value="visible">Visible</option>
+                        <option value="hidden">Hidden</option>
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <button
+                type="submit"
+                disabled={savingStaff}
+                style={{
+                  padding: "9px 16px",
+                  borderRadius: 7,
+                  border: "1px solid #15803d",
+                  background: "#16a34a",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                {savingStaff
+                  ? "Saving..."
+                  : selectedStaffId
+                  ? "Save Profile Tab Access"
+                  : `Create ${staffForm.role.toUpperCase()} User`}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </section>
