@@ -9,80 +9,115 @@ import {
 } from "@/lib/leadSampleHelpers";
 import PortalHeader from "@/app/components/PortalHeader";
 import FollowUpAlertsBanner from "@/app/components/FollowUpAlertsBanner";
-import TenantsSection from "@/app/components/TenantsSection";
+import AccountSetupSection from "@/app/components/AccountSetupSection";
 import CampaignsSection from "@/app/components/CampaignsSection";
 import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
-import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import ProfileSection from "@/app/components/ProfileSection";
-import TransactionSection from "@/app/components/TransactionSection";
 
-const ROLE_ACCESS = {
+export const ALL_WORKSPACE_TABS = [
+  "Account Setup",
+  "Reports",
+  "Campaigns",
+  "Follow-Ups",
+  "Dialer",
+  "Profile",
+];
+
+export const ROLE_DEFAULT_TABS = {
   super_admin: [
-    "Tenants & Licenses",
+    "Account Setup",
     "Reports",
     "Campaigns",
     "Follow-Ups",
-    "Transaction",
     "Dialer",
     "Profile",
   ],
   admin: [
-    "Reports",
-    "Campaigns",
-    "Follow-Ups",
-    "Transaction",
-    "Team & Licenses",
-    "Profile",
-  ],
-  manager: [
+    "Account Setup",
     "Reports",
     "Campaigns",
     "Follow-Ups",
     "Profile",
   ],
-  platform_ops: ["Tenants & Licenses", "Reports", "Profile"],
   tenant_admin: [
-    "Team & Licenses",
-    "Reports",
-    "Campaigns",
-    "Follow-Ups",
-    "Transaction",
-    "Dialer",
-    "Profile",
-  ],
-  supervisor: [
+    "Account Setup",
     "Reports",
     "Campaigns",
     "Follow-Ups",
     "Dialer",
     "Profile",
   ],
-  team_leader: [
-    "Reports",
-    "Campaigns",
-    "Follow-Ups",
-    "Dialer",
-    "Profile",
-  ],
+  billing: ["Account Setup", "Reports", "Profile"],
+  support: ["Account Setup", "Reports", "Profile"],
+  provisioning: ["Account Setup", "Reports", "Profile"],
+  manager: ["Reports", "Campaigns", "Follow-Ups", "Profile"],
+  platform_ops: ["Account Setup", "Reports", "Profile"],
+  supervisor: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
+  team_leader: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
   agent: ["Campaigns", "Dialer", "Follow-Ups", "Profile"],
 };
 
 const DEFAULT_LANDING_TAB = {
-  super_admin: "Tenants & Licenses",
-  admin: "Reports",
+  super_admin: "Account Setup",
+  admin: "Account Setup",
+  tenant_admin: "Account Setup",
+  billing: "Account Setup",
+  support: "Account Setup",
+  provisioning: "Account Setup",
   manager: "Reports",
-  platform_ops: "Tenants & Licenses",
-  tenant_admin: "Team & Licenses",
+  platform_ops: "Account Setup",
   supervisor: "Reports",
   team_leader: "Reports",
   agent: "Campaigns",
 };
 
-const ADMIN_ROLES = new Set(["super_admin", "admin", "tenant_admin"]);
+const ADMIN_ROLES = new Set([
+  "super_admin",
+  "admin",
+  "tenant_admin",
+  "billing",
+  "support",
+  "provisioning",
+  "platform_ops",
+]);
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
+
+export function resolveVisibleTabsForProfile(prof) {
+  if (!prof?.role) return ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
+  const baseTabs =
+    ROLE_DEFAULT_TABS[prof.role] || ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
+
+  const customVisible = Array.isArray(prof?.visible_tabs)
+    ? prof.visible_tabs
+    : Array.isArray(prof?.permissions?.visible_tabs)
+    ? prof.permissions.visible_tabs
+    : null;
+
+  const customHidden = Array.isArray(prof?.hidden_tabs)
+    ? new Set(prof.hidden_tabs)
+    : Array.isArray(prof?.permissions?.hidden_tabs)
+    ? new Set(prof.permissions.hidden_tabs)
+    : new Set();
+
+  let resolved = customVisible
+    ? ALL_WORKSPACE_TABS.filter((t) => customVisible.includes(t))
+    : [...baseTabs];
+
+  if (customHidden.size > 0) {
+    resolved = resolved.filter((t) => !customHidden.has(t));
+  }
+
+  // Only super_admin is ever permitted to access Account Setup's Tenants & Licenses sub-tab;
+  // other internal roles only get Account Setup if explicitly included in their resolved tabs.
+  if (prof.role === "super_admin" && !resolved.includes("Account Setup")) {
+    resolved.unshift("Account Setup");
+  }
+
+  return resolved.length > 0 ? resolved : ["Profile"];
+}
 
 function isArchivedStatus(status) {
   return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
@@ -162,27 +197,21 @@ export default function HomePage() {
   }, [selectedProjectId]);
 
   const allowedTabs = useMemo(
-    () =>
-      profile?.role
-        ? ROLE_ACCESS[profile.role] || ["Campaigns", "Dialer", "Follow-Ups", "Profile"]
-        : [],
-    [profile?.role]
+    () => resolveVisibleTabsForProfile(profile),
+    [profile]
   );
 
-  // Recursive downline IDs (self + direct/indirect reports_to)
   const hierarchyUserIds = useMemo(() => {
     if (!profile?.id) return new Set();
     return getDescendantUserIds(teamUsers || [], profile.id);
   }, [profile?.id, teamUsers]);
 
-  // Self + direct/indirect subordinates only (excludes uplines like Admin/SV and other teams' agents)
   const hierarchyOnlyTeamUsers = useMemo(() => {
     if (!profile?.id) return [];
     if (ADMIN_ROLES.has(profile.role)) return teamUsers || [];
     return (teamUsers || []).filter((u) => hierarchyUserIds.has(String(u.id)));
   }, [profile, teamUsers, hierarchyUserIds]);
 
-  // Campaigns where caller or anyone in their reporting downline is mapped in campaign_members
   const memberCampaignIdsForUser = useMemo(() => {
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
     const ids = new Set(
@@ -239,7 +268,6 @@ export default function HomePage() {
     }
   }, [profile?.id, activeProjects, visibleAllProjects]);
 
-  // Includes leads assigned to downline + unassigned leads in campaigns where caller/downline is a campaign member
   const scopedLeads = useMemo(() => {
     const uniqueLeads = dedupeById(leads || []);
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return uniqueLeads;
@@ -410,8 +438,11 @@ export default function HomePage() {
           ? overrideTenantScope
           : selectedTenantScopeRef.current;
 
-      const tabs = ROLE_ACCESS[role] || ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
-      const landingTab = DEFAULT_LANDING_TAB[role] || tabs[0];
+      const tabs = resolveVisibleTabsForProfile(currentProfile);
+      const landingTab =
+        DEFAULT_LANDING_TAB[role] && tabs.includes(DEFAULT_LANDING_TAB[role])
+          ? DEFAULT_LANDING_TAB[role]
+          : tabs[0];
       setActiveTab((prev) =>
         !forceLandingTab && prev && tabs.includes(prev) ? prev : landingTab
       );
@@ -813,7 +844,7 @@ export default function HomePage() {
           setStatusMessage("");
           setActiveTab(tab);
 
-          if (tab === "Profile" || tab === "Team & Licenses" || tab === "Transaction") {
+          if (tab === "Profile" || tab === "Account Setup") {
             await syncProfileAndTeam(session?.access_token);
           }
 
@@ -862,38 +893,35 @@ export default function HomePage() {
         </div>
       )}
 
-      {profile.role !== "platform_ops" && (
-        <div style={{ marginBottom: 16 }}>
-          <FollowUpAlertsBanner
-            profile={profile}
-            leads={scopedLeads}
-            teamUsers={hierarchyOnlyTeamUsers}
-            activeProjects={visibleAllProjects}
-            selectedProjectId={
-              activeTab === "Follow-Ups" ? "" : selectedProjectId
-            }
-            onOpenFollowUpLead={handleOpenFollowUpLead}
-          />
-        </div>
-      )}
+      {profile.role !== "platform_ops" &&
+        !["billing", "support", "provisioning"].includes(profile.role) && (
+          <div style={{ marginBottom: 16 }}>
+            <FollowUpAlertsBanner
+              profile={profile}
+              leads={scopedLeads}
+              teamUsers={hierarchyOnlyTeamUsers}
+              activeProjects={visibleAllProjects}
+              selectedProjectId={
+                activeTab === "Follow-Ups" ? "" : selectedProjectId
+              }
+              onOpenFollowUpLead={handleOpenFollowUpLead}
+            />
+          </div>
+        )}
 
-      {activeTab === "Tenants & Licenses" &&
-        ["super_admin", "platform_ops"].includes(profile.role) && (
-          <TenantsSection
+      {activeTab === "Account Setup" &&
+        ADMIN_ROLES.has(profile.role) &&
+        allowedTabs.includes("Account Setup") && (
+          <AccountSetupSection
             session={session}
             profile={profile}
             tenants={tenants}
-            onReload={() => loadRoleData(session, profile)}
-            onNotify={setStatusMessage}
-          />
-        )}
-
-      {activeTab === "Team & Licenses" &&
-        ["admin", "tenant_admin"].includes(profile.role) && (
-          <TeamLicensesSection
-            session={session}
-            profile={profile}
             selectedTenantScope={selectedTenantScope}
+            onChangeTenantScope={async (nextTenant) => {
+              selectedTenantScopeRef.current = nextTenant;
+              setSelectedTenantScope(nextTenant);
+              await loadRoleData(session, profile, nextTenant);
+            }}
             teamUsers={teamUsers}
             licenseSummary={licenseSummaryForSection}
             licenseHistory={tenantLicenseHistory}
@@ -989,18 +1017,6 @@ export default function HomePage() {
       )}
 
       {activeTab === "Reports" && <ReportsSection reportData={reportData} />}
-
-      {activeTab === "Transaction" && ADMIN_ROLES.has(profile.role) && (
-        <TransactionSection
-          session={session}
-          profile={profile}
-          selectedTenantScope={selectedTenantScope}
-          licenseSummary={licenseSummaryForSection}
-          licenseHistory={tenantLicenseHistory}
-          onReloadWorkspace={() => loadRoleData(session, profile)}
-          onNotify={setStatusMessage}
-        />
-      )}
 
       {activeTab === "Profile" && (
         <ProfileSection
