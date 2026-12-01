@@ -11,6 +11,8 @@ const ALLOWED_ADMIN_ROLES = new Set([
   "billing_admin",
 ]);
 
+const APPROVER_ROLES = new Set(["super_admin", "billing", "billing_admin"]);
+
 const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
@@ -36,27 +38,66 @@ function cleanGstin(val) {
     .slice(0, 20);
 }
 
-function resolveTargetTenantId(caller, requestedTenantId) {
-  if (caller.profile.role === "super_admin") {
-    return requestedTenantId || caller.profile.tenant_id || null;
-  }
-  return caller.profile.tenant_id || null;
+function isGlobalApprover(caller) {
+  return (
+    caller.profile.role === "super_admin" ||
+    ((caller.profile.role === "billing" ||
+      caller.profile.role === "billing_admin") &&
+      !caller.profile.tenant_id)
+  );
 }
 
-async function attachSignedProofUrl(supabase, kycRecord) {
-  if (!kycRecord) return null;
-  const docPath = kycRecord.document_path || "";
-  let documentUrl = "";
-  if (docPath) {
-    const { data: signed } = await supabase.storage
-      .from("payment-proofs")
-      .createSignedUrl(docPath, 60 * 60 * 12);
-    documentUrl = signed?.signedUrl || "";
+function resolveTargetTenantId(caller, requestedTenantId) {
+  if (isGlobalApprover(caller)) {
+    return requestedTenantId || null;
   }
-  return {
-    ...kycRecord,
-    document_url: documentUrl,
-  };
+  return caller.profile.tenant_id || requestedTenantId || null;
+}
+
+function formatTenantNotification(status, tenantName, reason = "") {
+  const cleanStatus = String(status || "").toLowerCase();
+  if (cleanStatus === "approved" || cleanStatus === "verified") {
+    return `Your KYC for ${tenantName || "your account"} has been approved.`;
+  }
+  if (cleanStatus === "rejected") {
+    return reason
+      ? `Your KYC for ${tenantName || "your account"} was rejected: ${reason}.`
+      : `Your KYC for ${tenantName || "your account"} was rejected. Please re-submit updated details.`;
+  }
+  return `Your KYC for ${tenantName || "your account"} is under review.`;
+}
+
+async function enrichKycRows(supabase, rows = [], tenantsById = new Map()) {
+  const enriched = [];
+  for (const kycRecord of rows || []) {
+    if (!kycRecord) continue;
+    const docPath = kycRecord.document_path || "";
+    let documentUrl = kycRecord.document_url || "";
+    if (docPath) {
+      const { data: signed } = await supabase.storage
+        .from("payment-proofs")
+        .createSignedUrl(docPath, 60 * 60 * 12);
+      if (signed?.signedUrl) {
+        documentUrl = signed.signedUrl;
+      }
+    }
+    const tenantRow = tenantsById.get(String(kycRecord.tenant_id));
+    const tenantName =
+      tenantRow?.name || kycRecord.legal_name || "Tenant Account";
+    const notificationText = formatTenantNotification(
+      kycRecord.status,
+      tenantName,
+      kycRecord.rejection_reason || ""
+    );
+
+    enriched.push({
+      ...kycRecord,
+      tenant_name: tenantName,
+      document_url: documentUrl,
+      tenant_notification: notificationText,
+    });
+  }
+  return enriched;
 }
 
 export async function GET(req) {
@@ -78,48 +119,98 @@ export async function GET(req) {
     }
 
     const { searchParams } = new URL(req.url);
-    const tenantId = resolveTargetTenantId(caller, searchParams.get("tenant_id"));
+    const scope = searchParams.get("scope");
+    const requestedTenantId = searchParams.get("tenant_id");
+    const globalMode =
+      isGlobalApprover(caller) &&
+      (scope === "global" || !requestedTenantId);
 
+    const { data: allTenants } = await supabase
+      .from("tenants")
+      .select("id, name, pan_number, gstin");
+    const tenantsById = new Map(
+      (allTenants || []).map((t) => [String(t.id), t])
+    );
+
+    if (globalMode) {
+      const { data: allKyc, error } = await supabase
+        .from("tenant_kyc")
+        .select("*")
+        .order("updated_at", { ascending: false });
+
+      if (
+        error &&
+        error.code !== "PGRST116" &&
+        !/does not exist/i.test(error.message || "")
+      ) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+
+      const list = await enrichKycRows(supabase, allKyc || [], tenantsById);
+      const selected = requestedTenantId
+        ? list.find((r) => String(r.tenant_id) === String(requestedTenantId)) ||
+          null
+        : list[0] || null;
+
+      return NextResponse.json({
+        ok: true,
+        kyc: selected,
+        kyc_list: list,
+      });
+    }
+
+    const tenantId = resolveTargetTenantId(caller, requestedTenantId);
     if (!tenantId) {
       return NextResponse.json({
         ok: true,
         kyc: null,
+        kyc_list: [],
       });
     }
 
-    const { data: tenantRow } = await supabase
-      .from("tenants")
-      .select("id, name, pan_number, gstin")
-      .eq("id", tenantId)
-      .maybeSingle();
-
+    const tenantRow = tenantsById.get(String(tenantId)) || null;
     const { data: kycRow, error } = await supabase
       .from("tenant_kyc")
       .select("*")
       .eq("tenant_id", tenantId)
       .maybeSingle();
 
-    if (error && error.code !== "PGRST116" && !/does not exist/i.test(error.message || "")) {
+    if (
+      error &&
+      error.code !== "PGRST116" &&
+      !/does not exist/i.test(error.message || "")
+    ) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const enriched = await attachSignedProofUrl(supabase, kycRow);
+    const [enriched] = kycRow
+      ? await enrichKycRows(supabase, [kycRow], tenantsById)
+      : [null];
+
+    const fallbackKyc = enriched || {
+      tenant_id: tenantId,
+      tenant_name: tenantRow?.name || "Tenant Account",
+      legal_name: tenantRow?.name || "",
+      pan_number: tenantRow?.pan_number || "",
+      gstin: tenantRow?.gstin || "",
+      document_name: "",
+      document_path: "",
+      document_type: "",
+      document_url: "",
+      status: tenantRow?.pan_number ? "submitted" : "pending",
+      tenant_notification: formatTenantNotification(
+        tenantRow?.pan_number ? "submitted" : "pending",
+        tenantRow?.name || "Tenant Account"
+      ),
+    };
 
     return NextResponse.json({
       ok: true,
       tenant_id: tenantId,
       tenant_name: tenantRow?.name || "",
-      kyc: enriched || {
-        tenant_id: tenantId,
-        legal_name: tenantRow?.name || "",
-        pan_number: tenantRow?.pan_number || "",
-        gstin: tenantRow?.gstin || "",
-        document_name: "",
-        document_path: "",
-        document_type: "",
-        document_url: "",
-        status: tenantRow?.pan_number ? "submitted" : "pending",
-      },
+      kyc: fallbackKyc,
+      kyc_list: kycRow ? [fallbackKyc] : [],
+      notification: fallbackKyc.tenant_notification,
     });
   } catch (err) {
     return NextResponse.json(
@@ -228,7 +319,7 @@ export async function POST(req) {
       document_path: documentPath || null,
       document_name: documentName || null,
       document_type: documentType || null,
-      status: caller.profile.role === "super_admin" ? "verified" : "submitted",
+      status: caller.profile.role === "super_admin" ? "approved" : "submitted",
       updated_by: caller.profile.id,
       updated_at: nowIso,
     };
@@ -251,7 +342,15 @@ export async function POST(req) {
       })
       .eq("id", tenantId);
 
-    const enriched = await attachSignedProofUrl(supabase, savedKyc);
+    const { data: tenantRow } = await supabase
+      .from("tenants")
+      .select("id, name, pan_number, gstin")
+      .eq("id", tenantId)
+      .maybeSingle();
+    const tenantsById = new Map(
+      tenantRow ? [[String(tenantRow.id), tenantRow]] : []
+    );
+    const [enriched] = await enrichKycRows(supabase, [savedKyc], tenantsById);
 
     return NextResponse.json({
       ok: true,
@@ -260,6 +359,123 @@ export async function POST(req) {
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to save KYC details." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(req) {
+  try {
+    const supabase = getServiceSupabase();
+    const caller = await getCallerProfile(req, supabase);
+    if (caller.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
+
+    if (!APPROVER_ROLES.has(caller.profile.role)) {
+      return NextResponse.json(
+        { error: "Only Super Admin or authorized Billing can approve or reject KYC." },
+        { status: 403 }
+      );
+    }
+
+    const body = await req.json().catch(() => ({}));
+    const rawAction = String(body.action || body.status || "").toLowerCase();
+    const nextStatus =
+      rawAction === "approve" || rawAction === "approved" || rawAction === "verified"
+        ? "approved"
+        : rawAction === "reject" || rawAction === "rejected"
+        ? "rejected"
+        : "";
+
+    if (!nextStatus) {
+      return NextResponse.json(
+        { error: "Valid action ('approve' or 'reject') is required." },
+        { status: 400 }
+      );
+    }
+
+    const targetId = body.id || null;
+    const targetTenantId = body.tenant_id || null;
+
+    let query = supabase.from("tenant_kyc").select("*");
+    if (targetId) {
+      query = query.eq("id", targetId);
+    } else if (targetTenantId) {
+      query = query.eq("tenant_id", targetTenantId);
+    } else {
+      return NextResponse.json(
+        { error: "KYC id or tenant_id is required." },
+        { status: 400 }
+      );
+    }
+
+    const { data: existing, error: findErr } = await query.maybeSingle();
+    if (findErr || !existing) {
+      return NextResponse.json(
+        { error: findErr?.message || "KYC record not found." },
+        { status: 404 }
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const rejectionReason =
+      nextStatus === "rejected"
+        ? String(body.reason || "").trim() || "KYC documents need revision"
+        : null;
+
+    const updatePayload = {
+      status: nextStatus,
+      approved_by: caller.profile.id,
+      approved_by_role: caller.profile.role,
+      reviewed_at: nowIso,
+      updated_at: nowIso,
+      ...(rejectionReason ? { rejection_reason: rejectionReason } : {}),
+    };
+
+    let { data: updated, error: updErr } = await supabase
+      .from("tenant_kyc")
+      .update(updatePayload)
+      .eq("id", existing.id)
+      .select("*")
+      .single();
+
+    if (updErr && /column/i.test(updErr.message || "")) {
+      const fallback = await supabase
+        .from("tenant_kyc")
+        .update({ status: nextStatus, updated_at: nowIso })
+        .eq("id", existing.id)
+        .select("*")
+        .single();
+      updated = fallback.data;
+      updErr = fallback.error;
+    }
+
+    if (updErr) {
+      return NextResponse.json({ error: updErr.message }, { status: 400 });
+    }
+
+    const { data: tenantRow } = await supabase
+      .from("tenants")
+      .select("id, name, pan_number, gstin")
+      .eq("id", existing.tenant_id)
+      .maybeSingle();
+    const tenantsById = new Map(
+      tenantRow ? [[String(tenantRow.id), tenantRow]] : []
+    );
+    const [enriched] = await enrichKycRows(supabase, [updated], tenantsById);
+
+    return NextResponse.json({
+      ok: true,
+      kyc: enriched,
+      notification: enriched?.tenant_notification || "",
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to update KYC status." },
       { status: 500 }
     );
   }
