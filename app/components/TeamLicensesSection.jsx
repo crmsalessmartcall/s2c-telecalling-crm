@@ -61,6 +61,20 @@ export default function TeamLicensesSection({
     }
   }, [isSuperAdmin, newUserForm.role]);
 
+  // Reflect Super Admin created/internal users under Super Admin's User Configuration
+  const scopedUsers = useMemo(() => {
+    const list = Array.isArray(teamUsers) ? teamUsers : [];
+    if (isSuperAdmin) {
+      return list.filter(
+        (u) =>
+          u.created_by_super_admin ||
+          GLOBAL_INTERNAL_ROLES.has(u.role) ||
+          !u.tenant_id
+      );
+    }
+    return list;
+  }, [teamUsers, isSuperAdmin]);
+
   const userById = useMemo(() => {
     const map = new Map();
     for (const u of teamUsers || []) {
@@ -70,13 +84,13 @@ export default function TeamLicensesSection({
   }, [teamUsers]);
 
   const activeUsers = useMemo(
-    () => (teamUsers || []).filter((u) => (u.status || "active") === "active"),
-    [teamUsers]
+    () => scopedUsers.filter((u) => (u.status || "active") === "active"),
+    [scopedUsers]
   );
 
   const disabledUsers = useMemo(
-    () => (teamUsers || []).filter((u) => (u.status || "active") !== "active"),
-    [teamUsers]
+    () => scopedUsers.filter((u) => (u.status || "active") !== "active"),
+    [scopedUsers]
   );
 
   const filteredUsers = useMemo(() => {
@@ -121,7 +135,7 @@ export default function TeamLicensesSection({
       return;
     }
 
-    if (availableSeats <= 0) {
+    if (!isSuperAdmin && availableSeats <= 0) {
       onNotify?.(
         "No license seats available. Increase seat capacity in Tenants & Licenses or Payment first."
       );
@@ -232,7 +246,7 @@ export default function TeamLicensesSection({
   async function handleToggleUserStatus(u) {
     if (!session?.access_token) return;
     const nextStatus = (u.status || "active") === "active" ? "disabled" : "active";
-    if (nextStatus === "active" && availableSeats <= 0) {
+    if (!isSuperAdmin && nextStatus === "active" && availableSeats <= 0) {
       onNotify?.("No available license seats to re-enable this user.");
       return;
     }
@@ -306,7 +320,7 @@ export default function TeamLicensesSection({
     if (
       typeof window !== "undefined" &&
       !window.confirm(
-        `Permanently delete user "${u.full_name || u.email}"? This frees their license seat.`
+        `Permanently delete user "${u.full_name || u.email}"?`
       )
     ) {
       return;
@@ -364,11 +378,21 @@ export default function TeamLicensesSection({
                 borderRadius: 999,
                 fontSize: 12,
                 fontWeight: 700,
-                background: availableSeats > 0 ? "#dcfce7" : "#fee2e2",
-                color: availableSeats > 0 ? "#166534" : "#991b1b",
+                background: isSuperAdmin
+                  ? "#eff6ff"
+                  : availableSeats > 0
+                  ? "#dcfce7"
+                  : "#fee2e2",
+                color: isSuperAdmin
+                  ? "#1d4ed8"
+                  : availableSeats > 0
+                  ? "#166534"
+                  : "#991b1b",
               }}
             >
-              {availableSeats} available of {totalSeats} licenses
+              {isSuperAdmin
+                ? "Unlimited (No License Restriction)"
+                : `${availableSeats} available of ${totalSeats} licenses`}
             </span>
           </div>
 
@@ -409,24 +433,25 @@ export default function TeamLicensesSection({
           </div>
         </div>
 
-        {/* Seat Usage Bar */}
-        <div
-          style={{
-            height: 8,
-            borderRadius: 999,
-            background: "#e2e8f0",
-            overflow: "hidden",
-          }}
-        >
+        {!isSuperAdmin && (
           <div
             style={{
-              width: `${usagePct}%`,
-              height: "100%",
-              background: usagePct >= 100 ? "#dc2626" : "#2563eb",
-              transition: "width 0.2s ease",
+              height: 8,
+              borderRadius: 999,
+              background: "#e2e8f0",
+              overflow: "hidden",
             }}
-          />
-        </div>
+          >
+            <div
+              style={{
+                width: `${usagePct}%`,
+                height: "100%",
+                background: usagePct >= 100 ? "#dc2626" : "#2563eb",
+                transition: "width 0.2s ease",
+              }}
+            />
+          </div>
+        )}
 
         {showLicenseHistory && (
           <div
@@ -664,7 +689,7 @@ export default function TeamLicensesSection({
           <div>
             <button
               type="submit"
-              disabled={creatingUser || availableSeats <= 0}
+              disabled={creatingUser || (!isSuperAdmin && availableSeats <= 0)}
               style={{
                 padding: "9px 16px",
                 borderRadius: 7,
