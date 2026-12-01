@@ -68,7 +68,7 @@ export const ROLE_DEFAULT_TABS = {
 const DEFAULT_LANDING_TAB = {
   super_admin: "Account Setup",
   admin: "Account Setup",
-  tenant_admin: "Account Setup",
+  tenant_admin: "Reports",
   billing: "Account Setup",
   support: "Reports",
   knock: "Reports",
@@ -150,6 +150,17 @@ function dedupeById(items = []) {
   return out;
 }
 
+function computeBillableUsedSeats(users = [], fallbackUsed = 0) {
+  const list = Array.isArray(users) ? users : [];
+  if (list.length === 0) return Math.max(0, Number(fallbackUsed || 0));
+  return list.filter(
+    (u) =>
+      (u.status || "active") === "active" &&
+      String(u.role || "").toLowerCase() !== "tenant_admin" &&
+      String(u.role || "").toLowerCase() !== "super_admin"
+  ).length;
+}
+
 export default function HomePage() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -226,7 +237,7 @@ export default function HomePage() {
     [profile]
   );
 
-  // When tenant_admin has 0 licenses, only Account Setup (Payment) is unlocked; other tabs are greyed out
+  // Zero license applies only when tenant_admin has 0 total licenses (tenant_admin is free)
   const hasZeroLicenseForTenantAdmin = useMemo(() => {
     if (profile?.role !== "tenant_admin") return false;
     return Number(licenseInfo?.max ?? 0) <= 0;
@@ -425,20 +436,23 @@ export default function HomePage() {
       }
       if (usersRes.ok) {
         const allReturned = dedupeById(usersRes.data?.users || []);
+        const filteredTenantTeam = allReturned.filter(
+          (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+        );
         setGlobalStaffUsers(
           allReturned.filter((u) => GLOBAL_STAFF_ROLES.has(u.role))
         );
-        setTeamUsers(
-          allReturned.filter(
-            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
-          )
-        );
+        setTeamUsers(filteredTenantTeam);
         setTenantLicenseHistory(
           dedupeById(usersRes.data?.license_periods || [])
         );
-        const activeSeats =
-          usersRes.data?.active_seats ?? usersRes.data?.tenant?.max_licenses ?? 0;
-        const used = usersRes.data?.used_licenses ?? 0;
+        const activeSeats = Number(
+          usersRes.data?.active_seats ?? usersRes.data?.tenant?.max_licenses ?? 0
+        );
+        const used = computeBillableUsedSeats(
+          filteredTenantTeam,
+          usersRes.data?.used_licenses ?? 0
+        );
         setLicenseInfo({
           used,
           max: activeSeats,
@@ -456,7 +470,8 @@ export default function HomePage() {
       try {
         const params = new URLSearchParams();
         const targetTenant =
-          currentProfile?.role === "super_admin" || isGlobalStaffProfile(currentProfile)
+          currentProfile?.role === "super_admin" ||
+          isGlobalStaffProfile(currentProfile)
             ? tenantScope
             : currentProfile?.tenant_id;
         if (targetTenant) params.set("tenant_id", targetTenant);
@@ -479,7 +494,8 @@ export default function HomePage() {
   const loadCampaignAndLeadsData = useCallback(
     async (token, currentProfile, projectId = "", tenantScope = "") => {
       const hasGlobalView =
-        currentProfile?.role === "super_admin" || isGlobalStaffProfile(currentProfile);
+        currentProfile?.role === "super_admin" ||
+        isGlobalStaffProfile(currentProfile);
       const configParams = new URLSearchParams();
       if (projectId) configParams.set("project_id", projectId);
       if (hasGlobalView && tenantScope) {
@@ -587,14 +603,13 @@ export default function HomePage() {
       let activeSeatsForTenant = 0;
       if (uRes.ok) {
         const allReturned = dedupeById(uRes.data?.users || []);
+        const filteredTenantTeam = allReturned.filter(
+          (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+        );
         setGlobalStaffUsers(
           allReturned.filter((u) => GLOBAL_STAFF_ROLES.has(u.role))
         );
-        setTeamUsers(
-          allReturned.filter(
-            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
-          )
-        );
+        setTeamUsers(filteredTenantTeam);
         setTenantLicenseHistory(
           dedupeById(uRes.data?.license_periods || [])
         );
@@ -603,7 +618,10 @@ export default function HomePage() {
           const activeSeats =
             uRes.data?.active_seats ?? uRes.data?.tenant?.max_licenses ?? 0;
           activeSeatsForTenant = Number(activeSeats || 0);
-          const used = uRes.data?.used_licenses ?? 0;
+          const used = computeBillableUsedSeats(
+            filteredTenantTeam,
+            uRes.data?.used_licenses ?? 0
+          );
           setLicenseInfo({
             used,
             max: activeSeatsForTenant,
