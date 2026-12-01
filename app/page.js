@@ -56,7 +56,7 @@ export const ROLE_DEFAULT_TABS = {
   ],
   billing: ["Account Setup", "Reports", "Profile"],
   support: ["Reports", "Campaigns", "Profile"],
-  knock: ["Reports", "Campaigns", "Profile"],
+  noc: ["Reports", "Campaigns", "Profile"],
   provisioning: ["Account Setup", "Campaigns", "Profile"],
   manager: ["Reports", "Campaigns", "Follow-Ups", "Profile"],
   platform_ops: ["Account Setup", "Reports", "Profile"],
@@ -71,7 +71,7 @@ const DEFAULT_LANDING_TAB = {
   tenant_admin: "Reports",
   billing: "Account Setup",
   support: "Reports",
-  knock: "Reports",
+  noc: "Reports",
   provisioning: "Account Setup",
   manager: "Reports",
   platform_ops: "Account Setup",
@@ -86,7 +86,7 @@ const ADMIN_ROLES = new Set([
   "tenant_admin",
   "billing",
   "support",
-  "knock",
+  "noc",
   "provisioning",
   "platform_ops",
 ]);
@@ -1196,7 +1196,7 @@ export default function HomePage() {
       {!hasZeroLicenseForTenantAdmin &&
         !isGlobalStaff &&
         profile.role !== "platform_ops" &&
-        !["billing", "support", "knock", "provisioning"].includes(
+        !["billing", "support", "noc", "provisioning"].includes(
           profile.role
         ) && (
           <div style={{ marginBottom: 16 }}>
