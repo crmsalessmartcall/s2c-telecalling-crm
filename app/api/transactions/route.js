@@ -67,6 +67,19 @@ function fallbackTenantName(tenantId, email) {
   return idStr ? `Tenant (${idStr.slice(0, 8)})` : "Unknown Tenant";
 }
 
+function formatApproverLabel(profile) {
+  if (!profile) return "Approver";
+  const name = profile.full_name || profile.user_id || profile.email || "Staff";
+  const roleLabel =
+    profile.role === "super_admin"
+      ? "Super Admin"
+      : profile.role === "billing" || profile.role === "billing_admin"
+      ? "Billing"
+      : profile.role || "Admin";
+  const shortId = String(profile.id || "").slice(0, 8);
+  return `${roleLabel} — ${name}${shortId ? ` (ID: ${shortId})` : ""}`;
+}
+
 const DURATION_TIERS = [1, 3, 6, 12];
 
 const PRICING_MATRIX = [
@@ -181,8 +194,12 @@ async function enrichTransactions(supabase, rows = []) {
   const tenantIds = [
     ...new Set((rows || []).map((r) => r.tenant_id).filter(Boolean)),
   ];
-  const creatorIds = [
-    ...new Set((rows || []).map((r) => r.created_by).filter(Boolean)),
+  const profileIds = [
+    ...new Set(
+      (rows || [])
+        .flatMap((r) => [r.created_by, r.metadata?.approved_by])
+        .filter(Boolean)
+    ),
   ];
 
   const tenantMap = new Map();
@@ -200,11 +217,11 @@ async function enrichTransactions(supabase, rows = []) {
   }
 
   const profileMap = new Map();
-  if (creatorIds.length > 0) {
+  if (profileIds.length > 0) {
     const { data: pRows } = await supabase
       .from("profiles")
       .select("*")
-      .in("id", creatorIds);
+      .in("id", profileIds);
     for (const p of pRows || []) {
       profileMap.set(String(p.id), p);
     }
@@ -230,17 +247,27 @@ async function enrichTransactions(supabase, rows = []) {
     }
 
     const creator = tx.created_by ? profileMap.get(String(tx.created_by)) : null;
+    const approver = tx.metadata?.approved_by
+      ? profileMap.get(String(tx.metadata.approved_by))
+      : null;
     const effectiveTenantId = tx.tenant_id || creator?.tenant_id || "";
     const tenantName =
       (effectiveTenantId && tenantMap.get(String(effectiveTenantId))) ||
+      tx?.metadata?.tenant_name ||
       fallbackTenantName(effectiveTenantId, creator?.email);
     const trackingId = resolveTrackingId(tx);
+    const approvedByDisplay =
+      tx?.metadata?.approved_by_display ||
+      (approver ? formatApproverLabel(approver) : "") ||
+      tx?.metadata?.approved_by_email ||
+      "";
 
     enriched.push({
       ...tx,
       tracking_id: trackingId,
       receipt_number: trackingId,
       tenant_name: tenantName,
+      approved_by_display: approvedByDisplay || null,
       proof_path: proofPath || null,
       proof_name: proofName || null,
       proof_type: proofType || null,
@@ -251,6 +278,7 @@ async function enrichTransactions(supabase, rows = []) {
         receipt_number: trackingId,
         invoice_number: trackingId,
         tenant_name: tenantName,
+        approved_by_display: approvedByDisplay || null,
         proof_path: proofPath || null,
         proof_name: proofName || null,
         proof_type: proofType || null,
@@ -268,7 +296,8 @@ async function applySeatLicenseGrant(
   seatsAdded,
   durationDays,
   reasonText,
-  taxDetails = {}
+  taxDetails = {},
+  approverMeta = {}
 ) {
   const { data: tenant, error: tenantFetchErr } = await supabase
     .from("tenants")
@@ -290,13 +319,32 @@ async function applySeatLicenseGrant(
     now.getTime() + Number(durationDays || 30) * 24 * 60 * 60 * 1000
   );
 
-  const { error: periodErr } = await supabase.from("license_periods").insert({
+  const periodInsert = {
     tenant_id: tenantId,
     seat_count: Number(seatsAdded || 0),
     starts_at: now.toISOString(),
     ends_at: endsAt.toISOString(),
     reason: reasonText,
-  });
+  };
+
+  let { error: periodErr } = await supabase
+    .from("license_periods")
+    .insert({
+      ...periodInsert,
+      ...(approverMeta.approved_by_id
+        ? { approved_by: approverMeta.approved_by_id }
+        : {}),
+      ...(approverMeta.approved_by_display
+        ? { approved_by_display: approverMeta.approved_by_display }
+        : {}),
+    });
+
+  if (periodErr && /column/i.test(periodErr.message || "")) {
+    const fallbackRes = await supabase
+      .from("license_periods")
+      .insert(periodInsert);
+    periodErr = fallbackRes.error;
+  }
 
   if (periodErr) {
     return { error: periodErr.message };
@@ -351,7 +399,10 @@ export async function GET(req) {
     }
 
     const { searchParams } = new URL(req.url);
-    const tenantId = resolveTenantId(caller.profile, searchParams.get("tenant_id"));
+    const tenantId = resolveTenantId(
+      caller.profile,
+      searchParams.get("tenant_id")
+    );
 
     let query = supabase
       .from("transactions")
@@ -484,7 +535,7 @@ export async function POST(req) {
     const trackingId = generateTrackingId();
 
     const metaPayload = {
-      mode: "super_admin_approval_required",
+      mode: "approval_required",
       tracking_id: trackingId,
       tenant_name: tenantName,
       pan_number: panNumber || null,
@@ -504,6 +555,7 @@ export async function POST(req) {
         "GST is additional; currently GST is not collected so no GST invoice is issued. Standard receipt/invoice only; once GST starts, 18% GST will apply with a GST invoice.",
       invoice_number: trackingId,
       receipt_number: trackingId,
+      requested_by_id: caller.profile.id || null,
       requested_by_email: caller.profile.email || null,
       requested_by_role: caller.profile.role || null,
     };
@@ -572,7 +624,7 @@ export async function PATCH(req) {
       return NextResponse.json(
         {
           error:
-            "Only Super Admin can approve or reject license payments. Tenant Admin cannot self-approve.",
+            "Only Super Admin or authorized Billing can approve or reject license payments.",
         },
         { status: 403 }
       );
@@ -618,6 +670,7 @@ export async function PATCH(req) {
       tx.created_by
     );
     const trackingId = resolveTrackingId(tx) || generateTrackingId();
+    const approverDisplay = formatApproverLabel(caller.profile);
 
     if (action === "reject") {
       const { data: rejectedTx, error: rejErr } = await supabase
@@ -632,7 +685,10 @@ export async function PATCH(req) {
             invoice_number: trackingId,
             tenant_name: tenantName,
             rejected_by: caller.profile.id,
+            rejected_by_name: caller.profile.full_name || null,
             rejected_by_email: caller.profile.email || null,
+            rejected_by_role: caller.profile.role || null,
+            rejected_by_display: approverDisplay,
             rejected_at: new Date().toISOString(),
             rejection_reason:
               String(body.reason || "").trim() ||
@@ -669,8 +725,11 @@ export async function PATCH(req) {
       pan_number: panNumber || null,
       gstin: gstin || null,
       approved_by: caller.profile.id,
+      approved_by_name: caller.profile.full_name || null,
+      approved_by_user_id: caller.profile.user_id || null,
       approved_by_email: caller.profile.email || null,
       approved_by_role: caller.profile.role || null,
+      approved_by_display: approverDisplay,
       approved_at: nowIso,
       gst_applicable: false,
       gst_rate_percent: 18,
@@ -694,14 +753,18 @@ export async function PATCH(req) {
       return NextResponse.json({ error: appErr.message }, { status: 400 });
     }
 
-    const reasonText = `Super Admin Approved (${tenantName}) +${seatsAdded} seats, ${durationDays}d · Receipt: ${trackingId}`;
+    const reasonText = `Approved by ${approverDisplay} (${tenantName}) +${seatsAdded} seats, ${durationDays}d · Receipt: ${trackingId}`;
     const grant = await applySeatLicenseGrant(
       supabase,
       tx.tenant_id,
       seatsAdded,
       durationDays,
       reasonText,
-      { pan_number: panNumber, gstin }
+      { pan_number: panNumber, gstin },
+      {
+        approved_by_id: caller.profile.id,
+        approved_by_display: approverDisplay,
+      }
     );
 
     if (grant.error) {
