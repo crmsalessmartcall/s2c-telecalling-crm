@@ -23,6 +23,7 @@ const ADMIN_ROLES = new Set([
   "tenant_admin",
   "admin",
   "billing",
+  "billing_admin",
   "support",
   "noc",
   "provisioning",
@@ -127,7 +128,6 @@ function resolveApproverDisplay(item, { isCustomerView = false } = {}) {
     /super\s*admin/i.test(explicitDisplay) ||
     /super\s*admin/i.test(reason);
 
-  // Customer / Tenant view: clean summary only
   if (isCustomerView) {
     if (isBillingApprover) return "Approved by Billing Admin";
     if (isSuperAdminApprover) return "Approved by Super Admin";
@@ -136,7 +136,6 @@ function resolveApproverDisplay(item, { isCustomerView = false } = {}) {
     return explicitDisplay || approverName || "—";
   }
 
-  // Super Admin & Billing audit view: full details including ID, name, and role
   const roleTitle = isBillingApprover
     ? "Billing"
     : isSuperAdminApprover
@@ -162,6 +161,32 @@ function resolveApproverDisplay(item, { isCustomerView = false } = {}) {
   if (roleTitle) return roleTitle;
   if (/trial/i.test(reason)) return "System Trial";
   return "—";
+}
+
+function formatKycApproverCell(item, viewerIsPrivileged) {
+  const statusVal = String(item?.status || "").toLowerCase();
+  if (!["approved", "verified"].includes(statusVal)) {
+    return statusVal === "rejected" ? "Rejected" : "Pending approval";
+  }
+
+  const roleRaw = String(item?.approved_by_role || "").toLowerCase();
+  const deptLabel =
+    item?.approved_by_department ||
+    (roleRaw === "super_admin"
+      ? "Super Admin"
+      : roleRaw === "billing" || roleRaw === "billing_admin"
+      ? "Billing"
+      : item?.approved_by_role || "Billing");
+
+  // Tenant / customer user view: show Billing or Super Admin
+  if (!viewerIsPrivileged) {
+    return deptLabel;
+  }
+
+  // Super Admin / Billing view: show Name, User ID, and Department/Role
+  const name = item?.approved_by_name || "Approved";
+  const userId = item?.approved_by_user_id || item?.approved_by || "—";
+  return `${name} · ID: ${userId} · ${deptLabel}`;
 }
 
 export default function AccountSetupSection({
@@ -240,6 +265,9 @@ export default function AccountSetupSection({
   const [historyFilter, setHistoryFilter] = useState("all");
   const [historyTenantFilter, setHistoryTenantFilter] = useState("all");
 
+  // Pending Payment & Pending KYC alert counts for Billing / Super Admin
+  const [pendingPaymentCount, setPendingPaymentCount] = useState(0);
+
   // Super Admin global staff & granular access state
   const [selectedStaffId, setSelectedStaffId] = useState("");
   const [staffForm, setStaffForm] = useState({
@@ -255,7 +283,7 @@ export default function AccountSetupSection({
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
-  // KYC state (searchable tenant for reference entry + all-tenant submissions queue)
+  // KYC state (searchable tenant for reference entry + all-tenant submissions queue + filters)
   const [kycTenantSearch, setKycTenantSearch] = useState("");
   const [kycTenantId, setKycTenantId] = useState(
     selectedTenantScope || profile?.tenant_id || ""
@@ -266,6 +294,8 @@ export default function AccountSetupSection({
   const [kycFile, setKycFile] = useState(null);
   const [kycRecord, setKycRecord] = useState(null);
   const [kycSubmissions, setKycSubmissions] = useState([]);
+  const [kycStatusFilter, setKycStatusFilter] = useState("all");
+  const [kycSearchQuery, setKycSearchQuery] = useState("");
   const [kycLoading, setKycLoading] = useState(false);
   const [kycSaving, setKycSaving] = useState(false);
   const [kycActionId, setKycActionId] = useState("");
@@ -310,6 +340,51 @@ export default function AccountSetupSection({
         : teamUsers || [];
     return source.filter((u) => GLOBAL_STAFF_ROLES.has(u.role));
   }, [globalStaffUsers, teamUsers]);
+
+  const pendingKycCount = useMemo(() => {
+    return (kycSubmissions || []).filter((item) =>
+      ["pending", "submitted"].includes(
+        String(item?.status || "").toLowerCase()
+      )
+    ).length;
+  }, [kycSubmissions]);
+
+  const filteredKycSubmissions = useMemo(() => {
+    const q = kycSearchQuery.trim().toLowerCase();
+    return (kycSubmissions || []).filter((item) => {
+      const st = String(item?.status || "pending").toLowerCase();
+      if (
+        kycStatusFilter === "pending" &&
+        !["pending", "submitted"].includes(st)
+      ) {
+        return false;
+      }
+      if (
+        kycStatusFilter === "approved" &&
+        !["approved", "verified"].includes(st)
+      ) {
+        return false;
+      }
+      if (kycStatusFilter === "rejected" && st !== "rejected") {
+        return false;
+      }
+      if (!q) return true;
+      const tenantName = resolveTenantNameFromRecord(item, tenants);
+      return [
+        tenantName,
+        item?.legal_name,
+        item?.pan_number,
+        item?.gstin,
+        item?.approved_by_name,
+        item?.approved_by_user_id,
+        item?.approved_by_department,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [kycSubmissions, kycStatusFilter, kycSearchQuery, tenants]);
 
   function handleSelectProfileTemplate(roleKey) {
     const defaults =
@@ -479,11 +554,28 @@ export default function AccountSetupSection({
     }
   }, [session?.access_token, isAdmin, isAuditViewer, isGlobalStaff, kycTenantId]);
 
+  const loadBillingAlerts = useCallback(async () => {
+    if (!session?.access_token || !isAuditViewer) return;
+    const res = await safeJsonFetch("/api/transactions?scope=global", {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    });
+    if (res.ok && Array.isArray(res.data?.transactions)) {
+      const count = res.data.transactions.filter(
+        (t) => String(t?.status || "").toLowerCase() === "pending"
+      ).length;
+      setPendingPaymentCount(count);
+    }
+  }, [session?.access_token, isAuditViewer]);
+
   useEffect(() => {
-    if (activeSubTab === "kyc") {
+    if (activeSubTab === "kyc" || isAuditViewer) {
       loadKyc();
     }
-  }, [activeSubTab, loadKyc]);
+    if (isAuditViewer) {
+      loadBillingAlerts();
+    }
+  }, [activeSubTab, isAuditViewer, loadKyc, loadBillingAlerts]);
 
   async function handleKycDecision(kycItem, decision) {
     if (!session?.access_token || !kycItem) return;
@@ -663,6 +755,81 @@ export default function AccountSetupSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
+      {/* Billing & Super Admin Pending Payment / Pending KYC Alert Banner */}
+      {isAuditViewer && (pendingPaymentCount > 0 || pendingKycCount > 0) && (
+        <div
+          style={{
+            padding: "12px 16px",
+            borderRadius: 10,
+            background: "#fffbeb",
+            border: "1.5px solid #f59e0b",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", color: "#92400e", fontWeight: 700 }}>
+            {pendingPaymentCount > 0 && (
+              <span>
+                💳 Payment Pending Alert: {pendingPaymentCount} payment request(s) awaiting verification.
+              </span>
+            )}
+            {pendingKycCount > 0 && (
+              <span>
+                🪪 KYC Pending Alert: {pendingKycCount} KYC submission(s) awaiting approval.
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {pendingPaymentCount > 0 &&
+              visibleSubTabs.some((t) => t.id === "payment") && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab("payment")}
+                  style={{
+                    padding: "5px 11px",
+                    borderRadius: 6,
+                    border: "1px solid #d97706",
+                    background: "#ffffff",
+                    color: "#92400e",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  Review Payments ({pendingPaymentCount})
+                </button>
+              )}
+            {pendingKycCount > 0 &&
+              visibleSubTabs.some((t) => t.id === "kyc") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKycStatusFilter("pending");
+                    setActiveSubTab("kyc");
+                  }}
+                  style={{
+                    padding: "5px 11px",
+                    borderRadius: 6,
+                    border: "1px solid #d97706",
+                    background: "#ffffff",
+                    color: "#92400e",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  Review KYC ({pendingKycCount})
+                </button>
+              )}
+          </div>
+        </div>
+      )}
+
       <div
         style={{
           padding: "16px 20px",
@@ -1059,39 +1226,92 @@ export default function AccountSetupSection({
             </div>
 
             {!isAuditViewer && kycRecord?.status && (
-              <span
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 999,
-                  fontSize: 12,
-                  fontWeight: 700,
-                  background:
-                    kycRecord.status === "verified" ||
-                    kycRecord.status === "approved"
-                      ? "#dcfce7"
-                      : kycRecord.status === "rejected"
-                      ? "#fee2e2"
-                      : "#eff6ff",
-                  color:
-                    kycRecord.status === "verified" ||
-                    kycRecord.status === "approved"
-                      ? "#166534"
-                      : kycRecord.status === "rejected"
-                      ? "#991b1b"
-                      : "#1d4ed8",
-                }}
-              >
-                KYC Status: {kycRecord.status}
-              </span>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <span
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 999,
+                    fontSize: 12,
+                    fontWeight: 700,
+                    background:
+                      kycRecord.status === "verified" ||
+                      kycRecord.status === "approved"
+                        ? "#dcfce7"
+                        : kycRecord.status === "rejected"
+                        ? "#fee2e2"
+                        : "#eff6ff",
+                    color:
+                      kycRecord.status === "verified" ||
+                      kycRecord.status === "approved"
+                        ? "#166534"
+                        : kycRecord.status === "rejected"
+                        ? "#991b1b"
+                        : "#1d4ed8",
+                  }}
+                >
+                  KYC Status: {kycRecord.status}
+                </span>
+                {["approved", "verified"].includes(
+                  String(kycRecord.status || "").toLowerCase()
+                ) && (
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "#15803d" }}>
+                    ({formatKycApproverCell(kycRecord, false)})
+                  </span>
+                )}
+              </div>
             )}
           </div>
 
           {/* All-Tenant KYC Approval Queue for Super Admin & Global Billing */}
           {isAuditViewer && (
             <div style={{ display: "grid", gap: 10 }}>
-              <strong style={{ fontSize: 14, color: "#0f172a" }}>
-                Tenant KYC Requests ({kycSubmissions.length})
-              </strong>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <strong style={{ fontSize: 14, color: "#0f172a" }}>
+                  Tenant KYC Requests ({filteredKycSubmissions.length} of{" "}
+                  {kycSubmissions.length})
+                </strong>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    placeholder="Search tenant, PAN, approver..."
+                    value={kycSearchQuery}
+                    onChange={(e) => setKycSearchQuery(e.target.value)}
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      fontSize: 12,
+                      minWidth: 190,
+                    }}
+                  />
+                  <select
+                    value={kycStatusFilter}
+                    onChange={(e) => setKycStatusFilter(e.target.value)}
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="all">All ({kycSubmissions.length})</option>
+                    <option value="pending">Pending ({pendingKycCount})</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                </div>
+              </div>
+
               <div style={{ overflowX: "auto" }}>
                 <table
                   style={{
@@ -1112,18 +1332,21 @@ export default function AccountSetupSection({
                       <th style={{ padding: "8px 10px" }}>PAN / GSTIN</th>
                       <th style={{ padding: "8px 10px" }}>Document</th>
                       <th style={{ padding: "8px 10px" }}>Status</th>
+                      <th style={{ padding: "8px 10px" }}>
+                        Approved By (Name, User ID &amp; Role)
+                      </th>
                       <th style={{ padding: "8px 10px" }}>Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {kycSubmissions.length === 0 ? (
+                    {filteredKycSubmissions.length === 0 ? (
                       <tr>
-                        <td colSpan={6} style={{ padding: 12, color: "#64748b" }}>
-                          No tenant KYC submissions found yet.
+                        <td colSpan={7} style={{ padding: 12, color: "#64748b" }}>
+                          No matching tenant KYC submissions found.
                         </td>
                       </tr>
                     ) : (
-                      kycSubmissions.map((item, i) => {
+                      filteredKycSubmissions.map((item, i) => {
                         const statusVal = String(
                           item.status || "pending"
                         ).toLowerCase();
@@ -1187,6 +1410,16 @@ export default function AccountSetupSection({
                               >
                                 {statusVal}
                               </span>
+                            </td>
+                            <td
+                              style={{
+                                padding: "8px 10px",
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: "#0f172a",
+                              }}
+                            >
+                              {formatKycApproverCell(item, true)}
                             </td>
                             <td style={{ padding: "8px 10px" }}>
                               <div style={{ display: "flex", gap: 6 }}>
