@@ -24,7 +24,7 @@ const ADMIN_ROLES = new Set([
   "admin",
   "billing",
   "support",
-  "knock",
+  "noc",
   "provisioning",
   "platform_ops",
 ]);
@@ -38,8 +38,8 @@ const INTERNAL_PROFILES = [
     defaultTabs: ["Account Setup", "Reports", "Profile"],
   },
   {
-    role: "knock",
-    label: "Knock / Support User (Global All-Tenant Support & Reports)",
+    role: "noc",
+    label: "NOC (Support Team) (Global All-Tenant Support & Reports)",
     description:
       "Global access across all tenants. Grant or restrict reports, prospect browse, or specific pages/settings.",
     defaultTabs: ["Reports", "Campaigns", "Profile"],
@@ -74,6 +74,53 @@ function getRemainingDays(endsAt) {
   const diffMs = new Date(endsAt).getTime() - Date.now();
   if (diffMs <= 0) return "0 days";
   return `${Math.ceil(diffMs / (1000 * 60 * 60 * 24))} days left`;
+}
+
+function resolveTenantNameFromPeriod(item, tenants = []) {
+  if (item?.tenant_name) return item.tenant_name;
+  const matched = (tenants || []).find(
+    (t) => String(t.id) === String(item?.tenant_id)
+  );
+  if (matched?.name) return matched.name;
+  const reasonStr = String(item?.reason || "");
+  const parenMatch = reasonStr.match(/\(([^()]+)\)/);
+  if (parenMatch?.[1]) return parenMatch[1];
+  if (String(item?.tenant_id || "").toLowerCase() === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
+    return "Simple2call";
+  }
+  return item?.tenant_id ? `Tenant (${String(item.tenant_id).slice(0, 8)})` : "Global / Unassigned";
+}
+
+function resolveApproverDisplay(item) {
+  const approverName =
+    item?.approved_by_name ||
+    item?.approved_by_email ||
+    item?.approved_by_role ||
+    item?.approver_role ||
+    "";
+  const approverId =
+    item?.approved_by_id ||
+    item?.approved_by ||
+    item?.changed_by_id ||
+    item?.changed_by ||
+    "";
+
+  if (approverId && approverName) {
+    return `${approverName} (ID: ${approverId})`;
+  }
+  if (approverId) {
+    return `ID: ${approverId}`;
+  }
+  if (approverName) {
+    return approverName;
+  }
+
+  const reason = String(item?.reason || "");
+  if (/super\s*admin/i.test(reason)) return "Super Admin";
+  if (/billing/i.test(reason)) return "Billing";
+  if (/noc|support/i.test(reason)) return "NOC (Support Team)";
+  if (/trial/i.test(reason)) return "System Trial";
+  return "—";
 }
 
 export default function AccountSetupSection({
@@ -126,7 +173,7 @@ export default function AccountSetupSection({
       return tabs;
     }
 
-    // Tenant Admin / Admin: strictly tenant-level tabs (no billing/knock/provisioning creation)
+    // Tenant Admin / Admin: strictly tenant-level tabs
     return [
       { id: "user_config", label: "User Configuration" },
       { id: "license_history", label: "License History" },
@@ -149,6 +196,7 @@ export default function AccountSetupSection({
   );
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
+  const [historyTenantFilter, setHistoryTenantFilter] = useState("all");
 
   // Super Admin global staff & granular access state
   const [selectedStaffId, setSelectedStaffId] = useState("");
@@ -165,7 +213,7 @@ export default function AccountSetupSection({
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
-  // KYC state
+  // KYC state (form + all-tenant submissions queue for approvers)
   const [kycTenantId, setKycTenantId] = useState(
     selectedTenantScope || profile?.tenant_id || ""
   );
@@ -174,8 +222,10 @@ export default function AccountSetupSection({
   const [gstin, setGstin] = useState("");
   const [kycFile, setKycFile] = useState(null);
   const [kycRecord, setKycRecord] = useState(null);
+  const [kycSubmissions, setKycSubmissions] = useState([]);
   const [kycLoading, setKycLoading] = useState(false);
   const [kycSaving, setKycSaving] = useState(false);
+  const [kycActionId, setKycActionId] = useState("");
   const [kycError, setKycError] = useState("");
 
   useEffect(() => {
@@ -198,7 +248,6 @@ export default function AccountSetupSection({
     }
   }, [selectedTenantScope, profile?.tenant_id, kycTenantId]);
 
-  // Global staff list only (excludes normal tenant users: agent, supervisor, team_leader, tenant_admin)
   const globalStaffList = useMemo(() => {
     const source =
       Array.isArray(globalStaffUsers) && globalStaffUsers.length > 0
@@ -210,7 +259,7 @@ export default function AccountSetupSection({
   function handleSelectProfileTemplate(roleKey) {
     const defaults =
       ROLE_DEFAULT_TABS[roleKey] ||
-      (roleKey === "knock"
+      (roleKey === "noc" || roleKey === "support"
         ? ["Reports", "Campaigns", "Profile"]
         : ["Account Setup", "Reports", "Profile"]);
     setStaffForm((prev) => ({
@@ -338,9 +387,14 @@ export default function AccountSetupSection({
     setKycLoading(true);
     setKycError("");
     try {
-      const qs = kycTenantId
-        ? `?tenant_id=${encodeURIComponent(kycTenantId)}`
-        : "";
+      const params = new URLSearchParams();
+      if (isSuperAdmin || isGlobalStaff) {
+        params.set("scope", "global");
+      }
+      if (kycTenantId) {
+        params.set("tenant_id", kycTenantId);
+      }
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await safeJsonFetch(`/api/kyc${qs}`, {
         cache: "no-store",
         headers: { Authorization: `Bearer ${session.access_token}` },
@@ -351,19 +405,75 @@ export default function AccountSetupSection({
       }
       const record = res.data?.kyc || null;
       setKycRecord(record);
+      setKycSubmissions(
+        Array.isArray(res.data?.kyc_list)
+          ? res.data.kyc_list
+          : Array.isArray(res.data?.submissions)
+          ? res.data.submissions
+          : record
+          ? [record]
+          : []
+      );
       setLegalName(record?.legal_name || res.data?.tenant_name || "");
       setPanNumber(record?.pan_number || "");
       setGstin(record?.gstin || "");
     } finally {
       setKycLoading(false);
     }
-  }, [session?.access_token, isAdmin, kycTenantId]);
+  }, [session?.access_token, isAdmin, isSuperAdmin, isGlobalStaff, kycTenantId]);
 
   useEffect(() => {
     if (activeSubTab === "kyc") {
       loadKyc();
     }
   }, [activeSubTab, loadKyc]);
+
+  async function handleKycDecision(kycItem, decision) {
+    if (!session?.access_token || !kycItem) return;
+    const targetId = kycItem.id || kycItem.tenant_id;
+    setKycActionId(targetId);
+    setKycError("");
+    try {
+      const res = await safeJsonFetch("/api/kyc", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          id: kycItem.id,
+          tenant_id: kycItem.tenant_id,
+          status: decision === "approve" ? "approved" : "rejected",
+          action: decision,
+          notify_tenant: true,
+        }),
+      });
+      if (!res.ok) {
+        const msg = res.data?.error || `Failed to ${decision} KYC.`;
+        setKycError(msg);
+        onNotify?.(msg);
+        return;
+      }
+      const tenantLabel = resolveTenantNameFromPeriod(kycItem, tenants);
+      onNotify?.(
+        `KYC ${decision === "approve" ? "approved" : "rejected"} for ${tenantLabel}. Tenant user will be notified.`
+      );
+      await loadKyc();
+      await onReload?.();
+    } finally {
+      setKycActionId("");
+    }
+  }
+
+  const historyTenantOptions = useMemo(() => {
+    const map = new Map();
+    for (const item of Array.isArray(licenseHistory) ? licenseHistory : []) {
+      const label = resolveTenantNameFromPeriod(item, tenants);
+      const key = String(item.tenant_id || label);
+      map.set(key, label);
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [licenseHistory, tenants]);
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -373,15 +483,31 @@ export default function AccountSetupSection({
         if (historyFilter !== "all" && status.tone !== historyFilter) {
           return false;
         }
+        const tenantName = resolveTenantNameFromPeriod(item, tenants);
+        const tenantKey = String(item.tenant_id || tenantName);
+        if (
+          historyTenantFilter !== "all" &&
+          tenantKey !== historyTenantFilter
+        ) {
+          return false;
+        }
         if (!q) return true;
-        const hay = [item.reason, item.id, item.tenant_id, item.seat_count]
+        const approverText = resolveApproverDisplay(item);
+        const hay = [
+          tenantName,
+          approverText,
+          item.reason,
+          item.id,
+          item.tenant_id,
+          item.seat_count,
+        ]
           .filter((v) => v !== undefined && v !== null)
           .join(" ")
           .toLowerCase();
         return hay.includes(q);
       }
     );
-  }, [licenseHistory, historySearch, historyFilter]);
+  }, [licenseHistory, historySearch, historyFilter, historyTenantFilter, tenants]);
 
   async function handleSaveKyc(e) {
     e.preventDefault();
@@ -416,6 +542,7 @@ export default function AccountSetupSection({
       setKycFile(null);
       setKycRecord(data.kyc || null);
       onNotify?.("KYC details and PAN document saved.");
+      await loadKyc();
       await onReload?.();
     } catch (err) {
       const msg = err?.message || "Failed to save KYC details.";
@@ -473,7 +600,9 @@ export default function AccountSetupSection({
               {isSuperAdmin
                 ? "Super Admin — Tenants & Licenses, Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
                 : isGlobalStaff
-                ? `Global ${profile?.role?.toUpperCase()} — All-tenant global scope with configured page & capability access.`
+                ? `Global ${
+                    profile?.role === "noc" ? "NOC (Support Team)" : profile?.role?.toUpperCase()
+                  } — All-tenant global scope with configured page & capability access.`
                 : "Tenant Admin — User Configuration, License History, Payment, and KYC."}
             </p>
           </div>
@@ -561,22 +690,7 @@ export default function AccountSetupSection({
       )}
 
       {/* Tenant User Configuration (Tenant users only: tenant_admin, supervisor, team_leader, agent) */}
-      {activeSubTab === "user_config" && isSuperAdmin && (
-        <TeamLicensesSection
-          session={session}
-          profile={profile}
-          selectedTenantScope={selectedTenantScope}
-          teamUsers={teamUsers.filter(
-            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
-          )}
-          licenseSummary={licenseSummary}
-          licenseHistory={licenseHistory}
-          onReload={onReload}
-          onNotify={onNotify}
-        />
-      )}
-
-      {activeSubTab === "user_config" && !isSuperAdmin && !isGlobalStaff && (
+      {activeSubTab === "user_config" && (
         <TeamLicensesSection
           session={session}
           profile={profile}
@@ -617,15 +731,34 @@ export default function AccountSetupSection({
                 License History &amp; Validity ({filteredHistory.length})
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Inspect seat allocations, validity dates, remaining days, and
-                receipt/tracking IDs.
+                Inspect tenant name, seat allocations, validity dates, approver
+                (ID &amp; Billing/Super Admin), and receipt/tracking IDs.
               </p>
             </div>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {(isSuperAdmin || isGlobalStaff) && historyTenantOptions.length > 0 && (
+                <select
+                  value={historyTenantFilter}
+                  onChange={(e) => setHistoryTenantFilter(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="all">All Tenants</option>
+                  {historyTenantOptions.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 type="text"
-                placeholder="Search receipt ID, reason..."
+                placeholder="Search tenant, approver, receipt ID..."
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
                 style={{
@@ -633,7 +766,7 @@ export default function AccountSetupSection({
                   borderRadius: 6,
                   border: "1px solid #cbd5e1",
                   fontSize: 12,
-                  minWidth: 200,
+                  minWidth: 210,
                 }}
               />
               <select
@@ -669,18 +802,20 @@ export default function AccountSetupSection({
                     textAlign: "left",
                   }}
                 >
+                  <th style={{ padding: "8px 10px" }}>Tenant</th>
                   <th style={{ padding: "8px 10px" }}>Seats</th>
                   <th style={{ padding: "8px 10px" }}>Validity Status</th>
                   <th style={{ padding: "8px 10px" }}>Valid From</th>
                   <th style={{ padding: "8px 10px" }}>Valid Till</th>
                   <th style={{ padding: "8px 10px" }}>Remaining</th>
+                  <th style={{ padding: "8px 10px" }}>Approved By (ID &amp; Role)</th>
                   <th style={{ padding: "8px 10px" }}>License / Receipt Details</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredHistory.length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ padding: 14, color: "#64748b" }}>
+                    <td colSpan={8} style={{ padding: 14, color: "#64748b" }}>
                       No license history entries match your filter.
                     </td>
                   </tr>
@@ -690,11 +825,16 @@ export default function AccountSetupSection({
                     const seats = Number(
                       item.seat_count ?? item.seats_added ?? 0
                     );
+                    const tenantName = resolveTenantNameFromPeriod(item, tenants);
+                    const approverLabel = resolveApproverDisplay(item);
                     return (
                       <tr
                         key={item.id || idx}
                         style={{ borderBottom: "1px solid #f1f5f9" }}
                       >
+                        <td style={{ padding: "8px 10px", fontWeight: 700 }}>
+                          {tenantName}
+                        </td>
                         <td style={{ padding: "8px 10px", fontWeight: 700 }}>
                           {seats >= 0 ? `+${seats}` : seats} seats
                         </td>
@@ -743,6 +883,16 @@ export default function AccountSetupSection({
                           style={{
                             padding: "8px 10px",
                             fontSize: 12,
+                            fontWeight: 600,
+                            color: "#0f172a",
+                          }}
+                        >
+                          {approverLabel}
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            fontSize: 12,
                             color: "#334155",
                           }}
                         >
@@ -783,7 +933,7 @@ export default function AccountSetupSection({
             border: "1px solid #cbd5e1",
             background: "#ffffff",
             display: "grid",
-            gap: 16,
+            gap: 18,
           }}
         >
           <div
@@ -796,10 +946,13 @@ export default function AccountSetupSection({
             }}
           >
             <div>
-              <h3 style={{ margin: 0, fontSize: 16 }}>KYC &amp; PAN Verification</h3>
+              <h3 style={{ margin: 0, fontSize: 16 }}>
+                KYC &amp; PAN Verification
+              </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Upload PAN card and billing KYC details for account compliance and
-                receipts.
+                {isSuperAdmin || isGlobalStaff
+                  ? "Review all-tenant KYC submissions, inspect uploaded PAN/documents, and approve or reject to notify the tenant user."
+                  : "Upload PAN card and billing KYC details for account compliance and receipts."}
               </p>
             </div>
 
@@ -811,9 +964,19 @@ export default function AccountSetupSection({
                   fontSize: 12,
                   fontWeight: 700,
                   background:
-                    kycRecord.status === "verified" ? "#dcfce7" : "#eff6ff",
+                    kycRecord.status === "verified" ||
+                    kycRecord.status === "approved"
+                      ? "#dcfce7"
+                      : kycRecord.status === "rejected"
+                      ? "#fee2e2"
+                      : "#eff6ff",
                   color:
-                    kycRecord.status === "verified" ? "#166534" : "#1d4ed8",
+                    kycRecord.status === "verified" ||
+                    kycRecord.status === "approved"
+                      ? "#166534"
+                      : kycRecord.status === "rejected"
+                      ? "#991b1b"
+                      : "#1d4ed8",
                 }}
               >
                 KYC Status: {kycRecord.status}
@@ -821,15 +984,202 @@ export default function AccountSetupSection({
             )}
           </div>
 
-          <form onSubmit={handleSaveKyc} style={{ display: "grid", gap: 14 }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                gap: 12,
-              }}
-            >
-              {(isSuperAdmin || isGlobalStaff) && (
+          {/* All-Tenant KYC Approval Queue for Super Admin & Global Billing */}
+          {(isSuperAdmin || isGlobalStaff) && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <strong style={{ fontSize: 14, color: "#0f172a" }}>
+                Tenant KYC Requests ({kycSubmissions.length})
+              </strong>
+              <div style={{ overflowX: "auto" }}>
+                <table
+                  style={{
+                    width: "100%",
+                    borderCollapse: "collapse",
+                    fontSize: 13,
+                  }}
+                >
+                  <thead>
+                    <tr
+                      style={{
+                        borderBottom: "1px solid #e2e8f0",
+                        textAlign: "left",
+                      }}
+                    >
+                      <th style={{ padding: "8px 10px" }}>Tenant</th>
+                      <th style={{ padding: "8px 10px" }}>Legal Name</th>
+                      <th style={{ padding: "8px 10px" }}>PAN / GSTIN</th>
+                      <th style={{ padding: "8px 10px" }}>Document</th>
+                      <th style={{ padding: "8px 10px" }}>Status</th>
+                      <th style={{ padding: "8px 10px" }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {kycSubmissions.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} style={{ padding: 12, color: "#64748b" }}>
+                          No tenant KYC submissions found yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      kycSubmissions.map((item, i) => {
+                        const statusVal = String(
+                          item.status || "pending"
+                        ).toLowerCase();
+                        const isApproved =
+                          statusVal === "approved" || statusVal === "verified";
+                        const isRejected = statusVal === "rejected";
+                        const rowKey = item.id || item.tenant_id || i;
+                        const isBusy =
+                          kycActionId === (item.id || item.tenant_id);
+                        return (
+                          <tr
+                            key={rowKey}
+                            style={{ borderBottom: "1px solid #f1f5f9" }}
+                          >
+                            <td style={{ padding: "8px 10px", fontWeight: 700 }}>
+                              {resolveTenantNameFromPeriod(item, tenants)}
+                            </td>
+                            <td style={{ padding: "8px 10px" }}>
+                              {item.legal_name || "—"}
+                            </td>
+                            <td style={{ padding: "8px 10px", fontSize: 12 }}>
+                              <div>PAN: {item.pan_number || "—"}</div>
+                              {item.gstin && <div>GSTIN: {item.gstin}</div>}
+                            </td>
+                            <td style={{ padding: "8px 10px", fontSize: 12 }}>
+                              {item.document_url ? (
+                                <a
+                                  href={item.document_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{
+                                    color: "#0369a1",
+                                    fontWeight: 700,
+                                    textDecoration: "none",
+                                  }}
+                                >
+                                  {item.document_name || "View Document"}
+                                </a>
+                              ) : (
+                                item.document_name || "No document"
+                              )}
+                            </td>
+                            <td style={{ padding: "8px 10px" }}>
+                              <span
+                                style={{
+                                  padding: "2px 8px",
+                                  borderRadius: 999,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  background: isApproved
+                                    ? "#dcfce7"
+                                    : isRejected
+                                    ? "#fee2e2"
+                                    : "#fef9c3",
+                                  color: isApproved
+                                    ? "#166534"
+                                    : isRejected
+                                    ? "#991b1b"
+                                    : "#854d0e",
+                                }}
+                              >
+                                {statusVal}
+                              </span>
+                            </td>
+                            <td style={{ padding: "8px 10px" }}>
+                              <div style={{ display: "flex", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isApproved}
+                                  onClick={() =>
+                                    handleKycDecision(item, "approve")
+                                  }
+                                  style={{
+                                    padding: "4px 10px",
+                                    borderRadius: 6,
+                                    border: "1px solid #15803d",
+                                    background: isApproved
+                                      ? "#bbf7d0"
+                                      : "#16a34a",
+                                    color: isApproved ? "#166534" : "#ffffff",
+                                    fontWeight: 700,
+                                    fontSize: 12,
+                                    cursor: isApproved ? "default" : "pointer",
+                                  }}
+                                >
+                                  {isApproved ? "Approved" : "Approve"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isRejected}
+                                  onClick={() =>
+                                    handleKycDecision(item, "reject")
+                                  }
+                                  style={{
+                                    padding: "4px 10px",
+                                    borderRadius: 6,
+                                    border: "1px solid #dc2626",
+                                    background: "#ffffff",
+                                    color: "#dc2626",
+                                    fontWeight: 700,
+                                    fontSize: 12,
+                                    cursor: isRejected ? "default" : "pointer",
+                                  }}
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {!isSuperAdmin && (
+            <form onSubmit={handleSaveKyc} style={{ display: "grid", gap: 14 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {isGlobalStaff && (
+                  <label
+                    style={{
+                      display: "grid",
+                      gap: 4,
+                      fontSize: 13,
+                      fontWeight: 600,
+                    }}
+                  >
+                    Tenant (Global Scope)
+                    <select
+                      value={kycTenantId}
+                      onChange={(e) => setKycTenantId(e.target.value)}
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        fontSize: 12,
+                        background: "#ffffff",
+                      }}
+                    >
+                      <option value="">Select Tenant</option>
+                      {(tenants || []).map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name || t.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
                 <label
                   style={{
                     display: "grid",
@@ -838,132 +1188,124 @@ export default function AccountSetupSection({
                     fontWeight: 600,
                   }}
                 >
-                  Tenant (Global Scope)
-                  <select
-                    value={kycTenantId}
-                    onChange={(e) => setKycTenantId(e.target.value)}
+                  Account / Legal Name
+                  <input
+                    type="text"
+                    placeholder="Enter legal or business name"
+                    value={legalName}
+                    onChange={(e) => setLegalName(e.target.value)}
                     style={{
                       padding: "8px 10px",
                       borderRadius: 6,
                       border: "1px solid #cbd5e1",
-                      fontSize: 12,
-                      background: "#ffffff",
                     }}
-                  >
-                    <option value="">Select Tenant</option>
-                    {(tenants || []).map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name || t.id}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </label>
-              )}
 
-              <label
-                style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
-              >
-                Account / Legal Name
-                <input
-                  type="text"
-                  placeholder="Enter legal or business name"
-                  value={legalName}
-                  onChange={(e) => setLegalName(e.target.value)}
+                <label
                   style={{
-                    padding: "8px 10px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                  }}
-                />
-              </label>
-
-              <label
-                style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
-              >
-                PAN Card Number *
-                <input
-                  type="text"
-                  placeholder="e.g. ABCDE1234F"
-                  value={panNumber}
-                  onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
-                  required
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                  }}
-                />
-              </label>
-
-              <label
-                style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
-              >
-                GSTIN (Optional)
-                <input
-                  type="text"
-                  placeholder="e.g. 27ABCDE1234F1Z5"
-                  value={gstin}
-                  onChange={(e) => setGstin(e.target.value.toUpperCase())}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                  }}
-                />
-              </label>
-
-              <label
-                style={{ display: "grid", gap: 4, fontSize: 13, fontWeight: 600 }}
-              >
-                PAN Card / KYC Document (Image or PDF)
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,application/pdf"
-                  onChange={(e) => setKycFile(e.target.files?.[0] || null)}
-                  style={{
-                    padding: "6px 8px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    fontSize: 12,
-                  }}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-              <button
-                type="submit"
-                disabled={kycSaving || kycLoading}
-                style={{
-                  padding: "9px 16px",
-                  borderRadius: 7,
-                  border: "1px solid #1d4ed8",
-                  background: "#2563eb",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
-              >
-                {kycSaving ? "Saving KYC..." : "Save KYC Details"}
-              </button>
-
-              {kycRecord?.document_url && (
-                <a
-                  href={kycRecord.document_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 700,
-                    color: "#0369a1",
-                    textDecoration: "none",
+                    display: "grid",
+                    gap: 4,
+                    fontSize: 13,
+                    fontWeight: 600,
                   }}
                 >
-                  View Uploaded Document ({kycRecord.document_name || "PAN File"})
-                </a>
-              )}
-            </div>
-          </form>
+                  PAN Card Number *
+                  <input
+                    type="text"
+                    placeholder="e.g. ABCDE1234F"
+                    value={panNumber}
+                    onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
+                    required
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                    }}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "grid",
+                    gap: 4,
+                    fontSize: 13,
+                    fontWeight: 600,
+                  }}
+                >
+                  GSTIN (Optional)
+                  <input
+                    type="text"
+                    placeholder="e.g. 27ABCDE1234F1Z5"
+                    value={gstin}
+                    onChange={(e) => setGstin(e.target.value.toUpperCase())}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                    }}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "grid",
+                    gap: 4,
+                    fontSize: 13,
+                    fontWeight: 600,
+                  }}
+                >
+                  PAN Card / KYC Document (Image or PDF)
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => setKycFile(e.target.files?.[0] || null)}
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      fontSize: 12,
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                <button
+                  type="submit"
+                  disabled={kycSaving || kycLoading}
+                  style={{
+                    padding: "9px 16px",
+                    borderRadius: 7,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    cursor: "pointer",
+                  }}
+                >
+                  {kycSaving ? "Saving KYC..." : "Save KYC Details"}
+                </button>
+
+                {kycRecord?.document_url && (
+                  <a
+                    href={kycRecord.document_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: "#0369a1",
+                      textDecoration: "none",
+                    }}
+                  >
+                    View Uploaded Document (
+                    {kycRecord.document_name || "PAN File"})
+                  </a>
+                )}
+              </div>
+            </form>
+          )}
 
           {kycError && (
             <div
@@ -996,12 +1338,14 @@ export default function AccountSetupSection({
         >
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>
-              Global Staff &amp; Granular Access Control (All Tenants, No License Limit)
+              Global Staff &amp; Granular Access Control (All Tenants, No License
+              Limit)
             </h3>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-              Users created here are global staff (Billing, Knock, Provisioning) with
-              access across all tenants and no seat license restrictions. Decide
-              page visibility and individual capability access (Given / Not Given).
+              Users created here are global staff (Billing, NOC (Support Team),
+              Provisioning) with access across all tenants and no seat license
+              restrictions. Decide page visibility and individual capability access
+              (Given / Not Given).
             </p>
           </div>
 
@@ -1044,7 +1388,10 @@ export default function AccountSetupSection({
             })}
           </div>
 
-          <form onSubmit={handleSaveGlobalStaff} style={{ display: "grid", gap: 14 }}>
+          <form
+            onSubmit={handleSaveGlobalStaff}
+            style={{ display: "grid", gap: 14 }}
+          >
             <div
               style={{
                 display: "grid",
@@ -1069,7 +1416,8 @@ export default function AccountSetupSection({
                   <option value="">+ Create New Global Staff User</option>
                   {globalStaffList.map((u) => (
                     <option key={u.id} value={u.id}>
-                      {u.full_name || u.email} ({u.role})
+                      {u.full_name || u.email} (
+                      {u.role === "noc" ? "NOC (Support Team)" : u.role})
                     </option>
                   ))}
                 </select>
@@ -1090,7 +1438,7 @@ export default function AccountSetupSection({
                   }}
                 >
                   <option value="billing">billing (Global Billing)</option>
-                  <option value="knock">knock (Global Knock / Support)</option>
+                  <option value="noc">noc (NOC (Support Team))</option>
                   <option value="provisioning">
                     provisioning (Global Provisioning)
                   </option>
@@ -1255,7 +1603,9 @@ export default function AccountSetupSection({
                           const wantGiven = e.target.value === "given";
                           setStaffForm((prev) => {
                             const next = wantGiven
-                              ? Array.from(new Set([...prev.visible_tabs, tabName]))
+                              ? Array.from(
+                                  new Set([...prev.visible_tabs, tabName])
+                                )
                               : prev.visible_tabs.filter((t) => t !== tabName);
                             return { ...prev, visible_tabs: next };
                           });
@@ -1370,7 +1720,11 @@ export default function AccountSetupSection({
                   ? "Saving..."
                   : selectedStaffId
                   ? "Save Global Staff Access"
-                  : `Create Global ${staffForm.role.toUpperCase()} User`}
+                  : `Create Global ${
+                      staffForm.role === "noc"
+                        ? "NOC (Support Team)"
+                        : staffForm.role.toUpperCase()
+                    } User`}
               </button>
             </div>
           </form>
@@ -1421,9 +1775,17 @@ export default function AccountSetupSection({
                         </td>
                         <td style={{ padding: "8px 10px" }}>{staff.email}</td>
                         <td style={{ padding: "8px 10px", fontWeight: 700 }}>
-                          {staff.role}
+                          {staff.role === "noc"
+                            ? "NOC (Support Team)"
+                            : staff.role}
                         </td>
-                        <td style={{ padding: "8px 10px", color: "#15803d", fontWeight: 600 }}>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            color: "#15803d",
+                            fontWeight: 600,
+                          }}
+                        >
                           Global (All Tenants, Unlimited)
                         </td>
                         <td style={{ padding: "8px 10px" }}>
