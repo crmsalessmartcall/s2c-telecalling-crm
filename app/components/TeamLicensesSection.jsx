@@ -10,7 +10,7 @@ const STATUS_BADGE = {
   suspended: { bg: "#fef9c3", fg: "#854d0e", label: "Suspended" },
 };
 
-const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "provisioning"]);
+const GLOBAL_INTERNAL_ROLES = new Set(["billing", "support", "noc", "provisioning"]);
 
 export default function TeamLicensesSection({
   session,
@@ -768,7 +768,9 @@ export default function TeamLicensesSection({
           </div>
 
           <input
-            type="text"
+            type="search"
+            name="team_user_search"
+            autoComplete="off"
             placeholder="Search by name, user ID, email, role..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
