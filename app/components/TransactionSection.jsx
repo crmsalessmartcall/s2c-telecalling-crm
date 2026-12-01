@@ -93,11 +93,16 @@ function getTrackingId(tx) {
   );
 }
 
-function getTenantLabel(tx) {
+function getTenantLabel(tx, tenants = []) {
   const explicit = tx?.tenant_name || tx?.metadata?.tenant_name;
   if (explicit && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(explicit)) {
     return explicit;
   }
+  const matchedTenant = (tenants || []).find(
+    (t) => String(t.id) === String(tx?.tenant_id)
+  );
+  if (matchedTenant?.name) return matchedTenant.name;
+
   const idStr = String(tx?.tenant_id || explicit || "").trim().toLowerCase();
   if (idStr === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
     return "Simple2call";
@@ -108,6 +113,9 @@ function getTenantLabel(tx) {
 export default function TransactionSection({
   session,
   profile,
+  tenants = [],
+  isGlobalApprovalScope = false,
+  canApprovePayments: canApproveProp = null,
   selectedTenantScope = "",
   licenseSummary = { total_seats: 0, used_seats: 0, available_seats: 0 },
   licenseHistory = [],
@@ -136,8 +144,16 @@ export default function TransactionSection({
   const [activeInvoiceTx, setActiveInvoiceTx] = useState(null);
   const [previewProofTx, setPreviewProofTx] = useState(null);
 
-  const canApprove = APPROVER_ROLES.has(profile?.role);
   const isSuperAdmin = profile?.role === "super_admin";
+  const hasGlobalView = Boolean(
+    isGlobalApprovalScope ||
+      isSuperAdmin ||
+      (["billing", "billing_admin"].includes(profile?.role) && !profile?.tenant_id)
+  );
+  const canApprove =
+    typeof canApproveProp === "boolean"
+      ? canApproveProp
+      : APPROVER_ROLES.has(profile?.role);
 
   const quote = useMemo(
     () => computeQuote(usersCount, durationMonths),
@@ -146,13 +162,16 @@ export default function TransactionSection({
 
   const tenantOptions = useMemo(() => {
     const map = new Map();
+    for (const t of tenants || []) {
+      if (t?.id) map.set(String(t.id), t.name || `Tenant (${String(t.id).slice(0, 8)})`);
+    }
     for (const tx of transactions || []) {
-      if (tx.tenant_id) {
-        map.set(String(tx.tenant_id), getTenantLabel(tx));
+      if (tx.tenant_id && !map.has(String(tx.tenant_id))) {
+        map.set(String(tx.tenant_id), getTenantLabel(tx, tenants));
       }
     }
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
-  }, [transactions]);
+  }, [transactions, tenants]);
 
   const pendingTransactions = useMemo(
     () => (transactions || []).filter((t) => t.status === "pending"),
@@ -163,7 +182,7 @@ export default function TransactionSection({
     const q = searchQuery.trim().toLowerCase();
     return (transactions || []).filter((tx) => {
       if (
-        isSuperAdmin &&
+        hasGlobalView &&
         tenantFilter !== "all" &&
         String(tx.tenant_id) !== tenantFilter
       ) {
@@ -179,7 +198,7 @@ export default function TransactionSection({
         tx.metadata?.invoice_number,
         tx.gateway_order_id,
         tx.id,
-        getTenantLabel(tx),
+        getTenantLabel(tx, tenants),
         tx.metadata?.reference_note,
         tx.gateway_payment_id,
         tx.pan_number,
@@ -191,14 +210,15 @@ export default function TransactionSection({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [transactions, isSuperAdmin, tenantFilter, statusFilter, searchQuery]);
+  }, [transactions, hasGlobalView, tenantFilter, statusFilter, searchQuery, tenants]);
 
   const loadTransactions = useCallback(async () => {
     if (!session?.access_token) return;
     setLoading(true);
     setErrorMsg("");
     try {
-      const res = await safeJsonFetch("/api/transactions", {
+      const qs = hasGlobalView ? "?scope=global" : "";
+      const res = await safeJsonFetch(`/api/transactions${qs}`, {
         cache: "no-store",
         headers: { Authorization: `Bearer ${session.access_token}` },
       });
@@ -212,7 +232,7 @@ export default function TransactionSection({
     } finally {
       setLoading(false);
     }
-  }, [session?.access_token]);
+  }, [session?.access_token, hasGlobalView]);
 
   useEffect(() => {
     loadTransactions();
@@ -279,9 +299,9 @@ export default function TransactionSection({
 
     try {
       const targetTenantId =
-        isSuperAdmin && tenantFilter !== "all"
+        hasGlobalView && tenantFilter !== "all"
           ? tenantFilter
-          : isSuperAdmin && selectedTenantScope
+          : hasGlobalView && selectedTenantScope
           ? selectedTenantScope
           : "";
 
@@ -325,7 +345,7 @@ export default function TransactionSection({
           quote.months
         } mo · ${formatINR(
           quote.totalAmount
-        )}). Seats are NOT added yet — awaiting Super Admin approval.`
+        )}). Seats are NOT added yet — awaiting approval.`
       );
       await loadTransactions();
     } finally {
@@ -336,7 +356,7 @@ export default function TransactionSection({
   async function handleApprovalAction(txId, action) {
     if (!session?.access_token || !txId) return;
     if (!canApprove) {
-      setErrorMsg("Only Super Admin can approve or reject payments.");
+      setErrorMsg("You do not have payment approval access.");
       return;
     }
 
@@ -369,9 +389,10 @@ export default function TransactionSection({
         setActiveInvoiceTx(updatedTx);
         setPreviewProofTx(null);
         onNotify?.(
-          `Approved payment ${trackingId} for ${getTenantLabel(updatedTx)}! Added +${
-            updatedTx.seats_added
-          } user licenses & generated receipt.`
+          `Approved payment ${trackingId} for ${getTenantLabel(
+            updatedTx,
+            tenants
+          )}! Added +${updatedTx.seats_added} user licenses & generated receipt.`
         );
       } else {
         onNotify?.(`Payment request ${action}ed.`);
@@ -386,7 +407,7 @@ export default function TransactionSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* Structured Super Admin Pending Verification Panel */}
+      {/* Structured Pending Verification Panel for Super Admin & Global Billing */}
       {canApprove && pendingTransactions.length > 0 && (
         <div
           style={{
@@ -428,7 +449,7 @@ export default function TransactionSection({
                   <div style={{ display: "grid", gap: 2 }}>
                     <div>
                       <strong style={{ color: "#0f172a" }}>
-                        Tenant: {getTenantLabel(pt)}
+                        Tenant: {getTenantLabel(pt, tenants)}
                       </strong>{" "}
                       · ID: <code>{trackingId}</code> · +{pt.seats_added} users (
                       {pt.duration_days}d) ·{" "}
@@ -509,8 +530,8 @@ export default function TransactionSection({
         </div>
       )}
 
-      {/* NEFT & UPI Payment Details Card (Hidden for Super Admin) */}
-      {!isSuperAdmin && (
+      {/* NEFT & UPI Payment Details Card (Hidden for Global Approvers) */}
+      {!hasGlobalView && (
         <div
           style={{
             padding: 16,
@@ -588,8 +609,8 @@ export default function TransactionSection({
         </div>
       )}
 
-      {/* License Calculator & Payment Submission Form (Hidden for Super Admin) */}
-      {!isSuperAdmin && (
+      {/* License Calculator & Payment Submission Form (Hidden for Global Approvers) */}
+      {!hasGlobalView && (
         <div
           style={{
             padding: 20,
@@ -614,7 +635,7 @@ export default function TransactionSection({
                 License Calculator &amp; Payment Submission
               </h3>
               <p style={{ margin: "4px 0 0", fontSize: 12, color: "#64748b" }}>
-                Licenses are NOT added automatically on submission — seats and receipt are granted only after Super Admin approval.
+                Licenses are NOT added automatically on submission — seats and receipt are granted only after approval.
               </p>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
@@ -833,7 +854,7 @@ export default function TransactionSection({
                   cursor: "pointer",
                 }}
               >
-                {submitting ? "Submitting..." : "Submit Payment for Super Admin Approval"}
+                {submitting ? "Submitting..." : "Submit Payment for Approval"}
               </button>
             </div>
 
@@ -893,7 +914,7 @@ export default function TransactionSection({
             Transactions &amp; Verification Queue ({filteredTransactions.length})
           </h4>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            {isSuperAdmin && tenantOptions.length > 0 && (
+            {hasGlobalView && tenantOptions.length > 0 && (
               <select
                 value={tenantFilter}
                 onChange={(e) => setTenantFilter(e.target.value)}
@@ -997,7 +1018,7 @@ export default function TransactionSection({
                   return (
                     <tr key={tx.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
                       <td style={{ padding: "8px 10px", fontWeight: 600 }}>
-                        {getTenantLabel(tx)}
+                        {getTenantLabel(tx, tenants)}
                       </td>
                       <td style={{ padding: "8px 10px", fontFamily: "monospace", fontSize: 12 }}>
                         {trackingId}
@@ -1135,7 +1156,7 @@ export default function TransactionSection({
                           )}
                           {isPending && !canApprove && (
                             <span style={{ fontSize: 12, color: "#854d0e" }}>
-                              Waiting for Super Admin
+                              Waiting for Approval
                             </span>
                           )}
                           {isPaid && (
@@ -1205,7 +1226,7 @@ export default function TransactionSection({
                   "Attachment"}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
-                Tenant: <strong>{getTenantLabel(previewProofTx)}</strong> · ID:{" "}
+                Tenant: <strong>{getTenantLabel(previewProofTx, tenants)}</strong> · ID:{" "}
                 <code>{getTrackingId(previewProofTx)}</code> · UTR:{" "}
                 {previewProofTx.metadata?.reference_note || "—"}
               </p>
@@ -1309,7 +1330,7 @@ export default function TransactionSection({
                 Payment Receipt — {getTrackingId(activeInvoiceTx)}
               </h4>
               <p style={{ margin: "2px 0 0", fontSize: 12, color: "#475569" }}>
-                Tenant: <strong>{getTenantLabel(activeInvoiceTx)}</strong> · Standard Non-GST Receipt
+                Tenant: <strong>{getTenantLabel(activeInvoiceTx, tenants)}</strong> · Standard Non-GST Receipt
               </p>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -1360,7 +1381,7 @@ export default function TransactionSection({
             }}
           >
             <div>
-              <strong>Tenant:</strong> {getTenantLabel(activeInvoiceTx)}
+              <strong>Tenant:</strong> {getTenantLabel(activeInvoiceTx, tenants)}
             </div>
             <div>
               <strong>Tracking / Receipt ID:</strong> <code>{getTrackingId(activeInvoiceTx)}</code>
