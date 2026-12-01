@@ -76,7 +76,7 @@ function getRemainingDays(endsAt) {
   return `${Math.ceil(diffMs / (1000 * 60 * 60 * 24))} days left`;
 }
 
-function resolveTenantNameFromPeriod(item, tenants = []) {
+function resolveTenantNameFromRecord(item, tenants = []) {
   if (item?.tenant_name) return item.tenant_name;
   const matched = (tenants || []).find(
     (t) => String(t.id) === String(item?.tenant_id)
@@ -85,40 +85,81 @@ function resolveTenantNameFromPeriod(item, tenants = []) {
   const reasonStr = String(item?.reason || "");
   const parenMatch = reasonStr.match(/\(([^()]+)\)/);
   if (parenMatch?.[1]) return parenMatch[1];
-  if (String(item?.tenant_id || "").toLowerCase() === "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e") {
+  if (
+    String(item?.tenant_id || "").toLowerCase() ===
+    "1d6f9b9e-5a55-4352-a8c2-f5b51c74827e"
+  ) {
     return "Simple2call";
   }
-  return item?.tenant_id ? `Tenant (${String(item.tenant_id).slice(0, 8)})` : "Global / Unassigned";
+  return item?.tenant_id
+    ? `Tenant (${String(item.tenant_id).slice(0, 8)})`
+    : "Global / Unassigned";
 }
 
-function resolveApproverDisplay(item) {
-  const approverName =
-    item?.approved_by_name ||
-    item?.approved_by_email ||
-    item?.approved_by_role ||
-    item?.approver_role ||
-    "";
-  const approverId =
+function resolveApproverDisplay(item, { isCustomerView = false } = {}) {
+  const explicitDisplay = String(item?.approved_by_display || "").trim();
+  const approverName = String(
+    item?.approved_by_name || item?.approved_by_email || ""
+  ).trim();
+  const approverUserId = String(item?.approved_by_user_id || "").trim();
+  const approverRole = String(
+    item?.approved_by_role || item?.approver_role || ""
+  )
+    .trim()
+    .toLowerCase();
+  const approverId = String(
     item?.approved_by_id ||
-    item?.approved_by ||
-    item?.changed_by_id ||
-    item?.changed_by ||
-    "";
-
-  if (approverId && approverName) {
-    return `${approverName} (ID: ${approverId})`;
-  }
-  if (approverId) {
-    return `ID: ${approverId}`;
-  }
-  if (approverName) {
-    return approverName;
-  }
-
+      item?.approved_by ||
+      item?.changed_by_id ||
+      item?.changed_by ||
+      ""
+  ).trim();
   const reason = String(item?.reason || "");
-  if (/super\s*admin/i.test(reason)) return "Super Admin";
-  if (/billing/i.test(reason)) return "Billing";
-  if (/noc|support/i.test(reason)) return "NOC (Support Team)";
+
+  const isBillingApprover =
+    approverRole === "billing" ||
+    approverRole === "billing_admin" ||
+    /billing/i.test(explicitDisplay) ||
+    /billing/i.test(reason);
+
+  const isSuperAdminApprover =
+    approverRole === "super_admin" ||
+    /super\s*admin/i.test(explicitDisplay) ||
+    /super\s*admin/i.test(reason);
+
+  // Customer / Tenant view: clean summary only
+  if (isCustomerView) {
+    if (isBillingApprover) return "Approved by Billing Admin";
+    if (isSuperAdminApprover) return "Approved by Super Admin";
+    if (/noc|support/i.test(reason)) return "Approved by NOC (Support Team)";
+    if (/trial/i.test(reason)) return "System Trial";
+    return explicitDisplay || approverName || "—";
+  }
+
+  // Super Admin & Billing audit view: full details including ID, name, and role
+  const roleTitle = isBillingApprover
+    ? "Billing"
+    : isSuperAdminApprover
+    ? "Super Admin"
+    : approverRole || (explicitDisplay ? "Admin" : "");
+
+  const idPart = approverUserId || approverId;
+  if (roleTitle && approverName && idPart) {
+    return `${roleTitle} — ${approverName} (ID: ${idPart})`;
+  }
+  if (roleTitle && idPart) {
+    return `${roleTitle} (ID: ${idPart})`;
+  }
+  if (explicitDisplay) {
+    return idPart && !explicitDisplay.includes(idPart)
+      ? `${explicitDisplay} (ID: ${idPart})`
+      : explicitDisplay;
+  }
+  if (approverName && idPart) {
+    return `${approverName} (ID: ${idPart})`;
+  }
+  if (idPart) return `ID: ${idPart}`;
+  if (roleTitle) return roleTitle;
   if (/trial/i.test(reason)) return "System Trial";
   return "—";
 }
@@ -140,6 +181,8 @@ export default function AccountSetupSection({
   const isAdmin = ADMIN_ROLES.has(profile?.role);
   const isSuperAdmin = profile?.role === "super_admin";
   const isGlobalStaff = isGlobalStaffProfile(profile);
+  const isAuditViewer = isSuperAdmin || isGlobalStaff;
+  const isCustomerView = !isAuditViewer;
 
   const canViewTenants = isSuperAdmin || hasPermission(profile, "manage_tenants");
   const canViewLicenses = isSuperAdmin || hasPermission(profile, "manage_licenses");
@@ -173,7 +216,6 @@ export default function AccountSetupSection({
       return tabs;
     }
 
-    // Tenant Admin / Admin: strictly tenant-level tabs
     return [
       { id: "user_config", label: "User Configuration" },
       { id: "license_history", label: "License History" },
@@ -213,7 +255,8 @@ export default function AccountSetupSection({
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
-  // KYC state (form + all-tenant submissions queue for approvers)
+  // KYC state (searchable tenant for reference entry + all-tenant submissions queue)
+  const [kycTenantSearch, setKycTenantSearch] = useState("");
   const [kycTenantId, setKycTenantId] = useState(
     selectedTenantScope || profile?.tenant_id || ""
   );
@@ -241,12 +284,24 @@ export default function AccountSetupSection({
   }, [visibleSubTabs, activeSubTab]);
 
   useEffect(() => {
-    if (selectedTenantScope) {
+    if (!isGlobalStaff && selectedTenantScope) {
       setKycTenantId(selectedTenantScope);
-    } else if (profile?.tenant_id && !kycTenantId) {
+    } else if (!isGlobalStaff && profile?.tenant_id && !kycTenantId) {
       setKycTenantId(profile.tenant_id);
     }
-  }, [selectedTenantScope, profile?.tenant_id, kycTenantId]);
+  }, [isGlobalStaff, selectedTenantScope, profile?.tenant_id, kycTenantId]);
+
+  const matchingTenantsForKyc = useMemo(() => {
+    const q = kycTenantSearch.trim().toLowerCase();
+    const list = Array.isArray(tenants) ? tenants : [];
+    if (!q) return list;
+    return list.filter((t) => {
+      const name = String(t.name || "").toLowerCase();
+      const id = String(t.id || "").toLowerCase();
+      const pan = String(t.pan_number || "").toLowerCase();
+      return name.includes(q) || id.includes(q) || pan.includes(q);
+    });
+  }, [tenants, kycTenantSearch]);
 
   const globalStaffList = useMemo(() => {
     const source =
@@ -388,7 +443,7 @@ export default function AccountSetupSection({
     setKycError("");
     try {
       const params = new URLSearchParams();
-      if (isSuperAdmin || isGlobalStaff) {
+      if (isAuditViewer) {
         params.set("scope", "global");
       }
       if (kycTenantId) {
@@ -414,13 +469,15 @@ export default function AccountSetupSection({
           ? [record]
           : []
       );
-      setLegalName(record?.legal_name || res.data?.tenant_name || "");
-      setPanNumber(record?.pan_number || "");
-      setGstin(record?.gstin || "");
+      if (!isGlobalStaff || kycTenantId) {
+        setLegalName(record?.legal_name || res.data?.tenant_name || "");
+        setPanNumber(record?.pan_number || "");
+        setGstin(record?.gstin || "");
+      }
     } finally {
       setKycLoading(false);
     }
-  }, [session?.access_token, isAdmin, isSuperAdmin, isGlobalStaff, kycTenantId]);
+  }, [session?.access_token, isAdmin, isAuditViewer, isGlobalStaff, kycTenantId]);
 
   useEffect(() => {
     if (activeSubTab === "kyc") {
@@ -454,9 +511,11 @@ export default function AccountSetupSection({
         onNotify?.(msg);
         return;
       }
-      const tenantLabel = resolveTenantNameFromPeriod(kycItem, tenants);
+      const tenantLabel = resolveTenantNameFromRecord(kycItem, tenants);
       onNotify?.(
-        `KYC ${decision === "approve" ? "approved" : "rejected"} for ${tenantLabel}. Tenant user will be notified.`
+        `KYC ${
+          decision === "approve" ? "approved" : "rejected"
+        } for ${tenantLabel}. Tenant user will be notified.`
       );
       await loadKyc();
       await onReload?.();
@@ -468,7 +527,7 @@ export default function AccountSetupSection({
   const historyTenantOptions = useMemo(() => {
     const map = new Map();
     for (const item of Array.isArray(licenseHistory) ? licenseHistory : []) {
-      const label = resolveTenantNameFromPeriod(item, tenants);
+      const label = resolveTenantNameFromRecord(item, tenants);
       const key = String(item.tenant_id || label);
       map.set(key, label);
     }
@@ -483,7 +542,7 @@ export default function AccountSetupSection({
         if (historyFilter !== "all" && status.tone !== historyFilter) {
           return false;
         }
-        const tenantName = resolveTenantNameFromPeriod(item, tenants);
+        const tenantName = resolveTenantNameFromRecord(item, tenants);
         const tenantKey = String(item.tenant_id || tenantName);
         if (
           historyTenantFilter !== "all" &&
@@ -492,7 +551,9 @@ export default function AccountSetupSection({
           return false;
         }
         if (!q) return true;
-        const approverText = resolveApproverDisplay(item);
+        const approverText = resolveApproverDisplay(item, {
+          isCustomerView,
+        });
         const hay = [
           tenantName,
           approverText,
@@ -507,19 +568,37 @@ export default function AccountSetupSection({
         return hay.includes(q);
       }
     );
-  }, [licenseHistory, historySearch, historyFilter, historyTenantFilter, tenants]);
+  }, [
+    licenseHistory,
+    historySearch,
+    historyFilter,
+    historyTenantFilter,
+    tenants,
+    isCustomerView,
+  ]);
 
   async function handleSaveKyc(e) {
     e.preventDefault();
     if (!session?.access_token) return;
+    const effectiveTenantId = isGlobalStaff
+      ? kycTenantId
+      : kycTenantId || profile?.tenant_id || "";
+    if (!effectiveTenantId) {
+      setKycError("Please select or search a tenant before saving KYC details.");
+      return;
+    }
+
     setKycSaving(true);
     setKycError("");
     try {
       const fd = new FormData();
-      if (kycTenantId) fd.append("tenant_id", kycTenantId);
+      fd.append("tenant_id", effectiveTenantId);
       fd.append("legal_name", legalName.trim());
       fd.append("pan_number", panNumber.trim().toUpperCase());
       fd.append("gstin", gstin.trim().toUpperCase());
+      if (isGlobalStaff) {
+        fd.append("entry_mode", "manual_reference_by_billing");
+      }
       if (kycFile) {
         fd.append("file", kycFile);
       }
@@ -541,7 +620,18 @@ export default function AccountSetupSection({
 
       setKycFile(null);
       setKycRecord(data.kyc || null);
-      onNotify?.("KYC details and PAN document saved.");
+      if (isGlobalStaff) {
+        setKycTenantId("");
+        setKycTenantSearch("");
+        setLegalName("");
+        setPanNumber("");
+        setGstin("");
+      }
+      onNotify?.(
+        isGlobalStaff
+          ? "Manual reference KYC saved for the selected tenant."
+          : "KYC details and PAN document saved."
+      );
       await loadKyc();
       await onReload?.();
     } catch (err) {
@@ -601,7 +691,9 @@ export default function AccountSetupSection({
                 ? "Super Admin — Tenants & Licenses, Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
                 : isGlobalStaff
                 ? `Global ${
-                    profile?.role === "noc" ? "NOC (Support Team)" : profile?.role?.toUpperCase()
+                    profile?.role === "noc"
+                      ? "NOC (Support Team)"
+                      : profile?.role?.toUpperCase()
                   } — All-tenant global scope with configured page & capability access.`
                 : "Tenant Admin — User Configuration, License History, Payment, and KYC."}
             </p>
@@ -689,7 +781,7 @@ export default function AccountSetupSection({
         />
       )}
 
-      {/* Tenant User Configuration (Tenant users only: tenant_admin, supervisor, team_leader, agent) */}
+      {/* Tenant User Configuration */}
       {activeSubTab === "user_config" && (
         <TeamLicensesSection
           session={session}
@@ -731,13 +823,14 @@ export default function AccountSetupSection({
                 License History &amp; Validity ({filteredHistory.length})
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Inspect tenant name, seat allocations, validity dates, approver
-                (ID &amp; Billing/Super Admin), and receipt/tracking IDs.
+                {isAuditViewer
+                  ? "Inspect tenant name, seat allocations, validity dates, approver details (ID, name & role), and receipt/tracking IDs."
+                  : "Inspect your tenant seat allocations, validity dates, approval status, and receipt/tracking IDs."}
               </p>
             </div>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {(isSuperAdmin || isGlobalStaff) && historyTenantOptions.length > 0 && (
+              {isAuditViewer && historyTenantOptions.length > 0 && (
                 <select
                   value={historyTenantFilter}
                   onChange={(e) => setHistoryTenantFilter(e.target.value)}
@@ -758,6 +851,8 @@ export default function AccountSetupSection({
               )}
               <input
                 type="text"
+                name="license_history_search"
+                autoComplete="off"
                 placeholder="Search tenant, approver, receipt ID..."
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
@@ -808,7 +903,9 @@ export default function AccountSetupSection({
                   <th style={{ padding: "8px 10px" }}>Valid From</th>
                   <th style={{ padding: "8px 10px" }}>Valid Till</th>
                   <th style={{ padding: "8px 10px" }}>Remaining</th>
-                  <th style={{ padding: "8px 10px" }}>Approved By (ID &amp; Role)</th>
+                  <th style={{ padding: "8px 10px" }}>
+                    {isAuditViewer ? "Approved By (ID, Name & Role)" : "Approval"}
+                  </th>
                   <th style={{ padding: "8px 10px" }}>License / Receipt Details</th>
                 </tr>
               </thead>
@@ -825,8 +922,13 @@ export default function AccountSetupSection({
                     const seats = Number(
                       item.seat_count ?? item.seats_added ?? 0
                     );
-                    const tenantName = resolveTenantNameFromPeriod(item, tenants);
-                    const approverLabel = resolveApproverDisplay(item);
+                    const tenantName = resolveTenantNameFromRecord(
+                      item,
+                      tenants
+                    );
+                    const approverLabel = resolveApproverDisplay(item, {
+                      isCustomerView,
+                    });
                     return (
                       <tr
                         key={item.id || idx}
@@ -914,7 +1016,7 @@ export default function AccountSetupSection({
           session={session}
           profile={profile}
           tenants={tenants}
-          isGlobalApprovalScope={isSuperAdmin || isGlobalStaff}
+          isGlobalApprovalScope={isAuditViewer}
           canApprovePayments={canApprovePayments}
           selectedTenantScope={selectedTenantScope}
           licenseSummary={licenseSummary}
@@ -950,13 +1052,13 @@ export default function AccountSetupSection({
                 KYC &amp; PAN Verification
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                {isSuperAdmin || isGlobalStaff
+                {isAuditViewer
                   ? "Review all-tenant KYC submissions, inspect uploaded PAN/documents, and approve or reject to notify the tenant user."
                   : "Upload PAN card and billing KYC details for account compliance and receipts."}
               </p>
             </div>
 
-            {kycRecord?.status && (
+            {!isAuditViewer && kycRecord?.status && (
               <span
                 style={{
                   padding: "4px 10px",
@@ -985,7 +1087,7 @@ export default function AccountSetupSection({
           </div>
 
           {/* All-Tenant KYC Approval Queue for Super Admin & Global Billing */}
-          {(isSuperAdmin || isGlobalStaff) && (
+          {isAuditViewer && (
             <div style={{ display: "grid", gap: 10 }}>
               <strong style={{ fontSize: 14, color: "#0f172a" }}>
                 Tenant KYC Requests ({kycSubmissions.length})
@@ -1037,7 +1139,7 @@ export default function AccountSetupSection({
                             style={{ borderBottom: "1px solid #f1f5f9" }}
                           >
                             <td style={{ padding: "8px 10px", fontWeight: 700 }}>
-                              {resolveTenantNameFromPeriod(item, tenants)}
+                              {resolveTenantNameFromRecord(item, tenants)}
                             </td>
                             <td style={{ padding: "8px 10px" }}>
                               {item.legal_name || "—"}
@@ -1140,8 +1242,32 @@ export default function AccountSetupSection({
             </div>
           )}
 
+          {/* Tenant KYC submission OR Billing manual reference entry after searching tenant */}
           {!isSuperAdmin && (
-            <form onSubmit={handleSaveKyc} style={{ display: "grid", gap: 14 }}>
+            <form
+              onSubmit={handleSaveKyc}
+              style={{
+                display: "grid",
+                gap: 14,
+                ...(isGlobalStaff
+                  ? {
+                      paddingTop: 14,
+                      borderTop: "1px solid #e2e8f0",
+                    }
+                  : {}),
+              }}
+            >
+              {isGlobalStaff && (
+                <div>
+                  <strong style={{ fontSize: 14, color: "#0f172a" }}>
+                    Manual KYC Reference Entry (Customer-Provided Details)
+                  </strong>
+                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Search and pick a specific tenant only when adding customer-shared KYC details for reference.
+                  </p>
+                </div>
+              )}
+
               <div
                 style={{
                   display: "grid",
@@ -1150,34 +1276,75 @@ export default function AccountSetupSection({
                 }}
               >
                 {isGlobalStaff && (
-                  <label
-                    style={{
-                      display: "grid",
-                      gap: 4,
-                      fontSize: 13,
-                      fontWeight: 600,
-                    }}
-                  >
-                    Tenant (Global Scope)
-                    <select
-                      value={kycTenantId}
-                      onChange={(e) => setKycTenantId(e.target.value)}
+                  <>
+                    <label
                       style={{
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid #cbd5e1",
-                        fontSize: 12,
-                        background: "#ffffff",
+                        display: "grid",
+                        gap: 4,
+                        fontSize: 13,
+                        fontWeight: 600,
                       }}
                     >
-                      <option value="">Select Tenant</option>
-                      {(tenants || []).map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name || t.id}
+                      Search Tenant
+                      <input
+                        type="text"
+                        name="kyc_tenant_search"
+                        autoComplete="off"
+                        placeholder="Search tenant name or ID..."
+                        value={kycTenantSearch}
+                        onChange={(e) => setKycTenantSearch(e.target.value)}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          fontSize: 12,
+                        }}
+                      />
+                    </label>
+
+                    <label
+                      style={{
+                        display: "grid",
+                        gap: 4,
+                        fontSize: 13,
+                        fontWeight: 600,
+                      }}
+                    >
+                      Select Tenant *
+                      <select
+                        value={kycTenantId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setKycTenantId(nextId);
+                          const foundTenant = (tenants || []).find(
+                            (t) => String(t.id) === String(nextId)
+                          );
+                          if (foundTenant?.name && !legalName) {
+                            setLegalName(foundTenant.name);
+                          }
+                        }}
+                        required
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          fontSize: 12,
+                          background: "#ffffff",
+                        }}
+                      >
+                        <option value="">
+                          {matchingTenantsForKyc.length > 0
+                            ? "Select matching tenant"
+                            : "No matching tenant"}
                         </option>
-                      ))}
-                    </select>
-                  </label>
+                        {matchingTenantsForKyc.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name || t.id}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
                 )}
 
                 <label
@@ -1284,10 +1451,14 @@ export default function AccountSetupSection({
                     cursor: "pointer",
                   }}
                 >
-                  {kycSaving ? "Saving KYC..." : "Save KYC Details"}
+                  {kycSaving
+                    ? "Saving KYC..."
+                    : isGlobalStaff
+                    ? "Add Reference KYC"
+                    : "Save KYC Details"}
                 </button>
 
-                {kycRecord?.document_url && (
+                {!isGlobalStaff && kycRecord?.document_url && (
                   <a
                     href={kycRecord.document_url}
                     target="_blank"
@@ -1557,7 +1728,6 @@ export default function AccountSetupSection({
               )}
             </div>
 
-            {/* Page / Tab Access (Access Given / Not Given) */}
             <div
               style={{
                 padding: 14,
@@ -1629,7 +1799,6 @@ export default function AccountSetupSection({
               </div>
             </div>
 
-            {/* Granular Capabilities & Settings (Access Given / Not Given across all tenants) */}
             <div
               style={{
                 padding: 14,
@@ -1729,7 +1898,6 @@ export default function AccountSetupSection({
             </div>
           </form>
 
-          {/* Existing Global Staff Directory */}
           <div style={{ display: "grid", gap: 8 }}>
             <strong style={{ fontSize: 13 }}>
               Global Staff Users ({globalStaffList.length})
