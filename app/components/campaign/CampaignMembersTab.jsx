@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { canRoleBeAllocatedLeads } from "@/lib/hierarchy";
 
 export default function CampaignMembersTab({
   session,
@@ -25,6 +26,20 @@ export default function CampaignMembersTab({
 
   const projectId = campaign?.id || "";
 
+  // Only calling/operational users (TL, Supervisor, Agent) can be allocated leads
+  const allocatableUsers = useMemo(() => {
+    return (Array.isArray(teamUsers) ? teamUsers : []).filter((u) =>
+      canRoleBeAllocatedLeads(u?.role)
+    );
+  }, [teamUsers]);
+
+  const allocatableAssignedMemberIds = useMemo(() => {
+    const allowedIds = new Set(allocatableUsers.map((u) => String(u.id)));
+    return Array.from(assignedMemberIds).filter((id) =>
+      allowedIds.has(String(id))
+    );
+  }, [allocatableUsers, assignedMemberIds]);
+
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = Array.isArray(teamUsers) ? teamUsers : [];
@@ -40,6 +55,13 @@ export default function CampaignMembersTab({
 
   async function handleRemoveOrToggleMember(user, currentlyAssigned) {
     if (!projectId || !user?.id) return;
+
+    if (!currentlyAssigned && !canRoleBeAllocatedLeads(user.role)) {
+      onNotify?.(
+        "Tenant Admin cannot be added to a campaign or allocated leads."
+      );
+      return;
+    }
 
     if (currentlyAssigned) {
       const userAssignedLeads = (campaignLeads || []).filter(
@@ -140,10 +162,10 @@ export default function CampaignMembersTab({
   }
 
   async function handleDistributePendingLeads() {
-    const memberIds = Array.from(assignedMemberIds);
+    const memberIds = allocatableAssignedMemberIds;
     if (memberIds.length === 0) {
       onNotify?.(
-        "Select at least one member in this project to distribute pending leads."
+        "Select at least one operational member (TL, Supervisor, or Agent) in this project to distribute pending leads."
       );
       return;
     }
@@ -229,8 +251,9 @@ export default function CampaignMembersTab({
       >
         <div>
           <h4 style={{ margin: 0 }}>
-            Members ({assignedMemberIds.size} of {(teamUsers || []).length}{" "}
-            users mapped to {campaign?.name || "project"})
+            Members ({allocatableAssignedMemberIds.length} of{" "}
+            {allocatableUsers.length} assignable users mapped to{" "}
+            {campaign?.name || "project"})
           </h4>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
             Pending leads in project:{" "}
@@ -254,7 +277,7 @@ export default function CampaignMembersTab({
           {canManageCampaign && (
             <button
               type="button"
-              disabled={distributing || assignedMemberIds.size === 0}
+              disabled={distributing || allocatableAssignedMemberIds.size === 0}
               onClick={handleDistributePendingLeads}
               style={{
                 padding: "6px 12px",
@@ -264,7 +287,9 @@ export default function CampaignMembersTab({
                 color: "#ffffff",
                 fontWeight: 700,
                 cursor:
-                  assignedMemberIds.size === 0 ? "not-allowed" : "pointer",
+                  allocatableAssignedMemberIds.length === 0
+                    ? "not-allowed"
+                    : "pointer",
               }}
             >
               {distributing
@@ -293,11 +318,12 @@ export default function CampaignMembersTab({
         </thead>
         <tbody>
           {filteredUsers.map((u) => {
-            const isAssigned = assignedMemberIds.has(u.id);
+            const isAllocatable = canRoleBeAllocatedLeads(u?.role);
+            const isAssigned = isAllocatable && assignedMemberIds.has(u.id);
             const userLeadCount = (campaignLeads || []).filter(
               (l) => String(l.assigned_to) === String(u.id)
             ).length;
-            const otherMembers = (teamUsers || []).filter(
+            const otherMembers = allocatableUsers.filter(
               (other) =>
                 String(other.id) !== String(u.id) &&
                 assignedMemberIds.has(other.id)
@@ -345,26 +371,30 @@ export default function CampaignMembersTab({
                   )}
                 </td>
                 <td>
-                  <button
-                    type="button"
-                    disabled={!canManageCampaign || savingUserId === u.id}
-                    onClick={() => handleRemoveOrToggleMember(u, isAssigned)}
-                    style={{
-                      padding: "5px 10px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      background: isAssigned ? "#ffffff" : "#2563eb",
-                      color: isAssigned ? "#0f172a" : "#ffffff",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {savingUserId === u.id
-                      ? "Saving..."
-                      : isAssigned
-                      ? "Remove"
-                      : "+ Add to Campaign"}
-                  </button>
+                  {!isAllocatable ? (
+                    <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!canManageCampaign || savingUserId === u.id}
+                      onClick={() => handleRemoveOrToggleMember(u, isAssigned)}
+                      style={{
+                        padding: "5px 10px",
+                        borderRadius: 6,
+                        border: "1px solid #cbd5e1",
+                        background: isAssigned ? "#ffffff" : "#2563eb",
+                        color: isAssigned ? "#0f172a" : "#ffffff",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {savingUserId === u.id
+                        ? "Saving..."
+                        : isAssigned
+                        ? "Remove"
+                        : "+ Add to Campaign"}
+                    </button>
+                  )}
                 </td>
               </tr>
             );
