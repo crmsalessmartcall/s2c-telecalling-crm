@@ -1454,16 +1454,21 @@ export default function CampaignsSection({
         <CampaignPendingCallsTab
           session={session}
           profile={profile}
+          selectedTenantScope={selectedTenantScope}
           campaign={activeCampaign}
+          teamUsers={teamUsers}
           callFields={effectiveCampaignConfig.fields}
           dispositions={effectiveCampaignConfig.dispositions}
           forms={effectiveCampaignConfig.forms}
+          campaignLeads={pendingCallLeads}
           pendingCallLeads={pendingCallLeads}
           unassignedOpenLeads={unassignedOpenLeads}
           onAllocateNextUnassignedLead={allocateNextUnassignedLeadToCurrentUser}
           isAgent={isAgent}
+          hidePhoneNumbers={Boolean(activeCampaign?.hide_phone_numbers)}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
+          onPatchLeads={patchLeadsLocal}
           onDialLead={async (lead) => {
             setProspectsSubView("browse");
             setActiveCampaignTab("prospects");
