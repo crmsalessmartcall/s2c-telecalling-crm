@@ -2,7 +2,36 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { canRoleMakeCalls } from "@/lib/hierarchy";
+import { canRoleMakeCalls as hierarchyCanRoleMakeCalls } from "@/lib/hierarchy";
+
+const CALL_ALLOWED_ROLES = new Set([
+  "super_admin",
+  "supervisor",
+  "sv",
+  "team_leader",
+  "tl",
+  "agent",
+  "telecaller",
+]);
+
+const CALL_BLOCKED_ROLES = new Set([
+  "tenant_admin",
+  "admin",
+  "billing",
+  "provisioning",
+  "noc",
+]);
+
+function canUserMakeCalls(role) {
+  const normalized = String(role || "").trim().toLowerCase();
+  if (!normalized) return false;
+  if (CALL_BLOCKED_ROLES.has(normalized)) return false;
+  if (CALL_ALLOWED_ROLES.has(normalized)) return true;
+  if (typeof hierarchyCanRoleMakeCalls === "function") {
+    return Boolean(hierarchyCanRoleMakeCalls(normalized));
+  }
+  return false;
+}
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -173,9 +202,31 @@ function maskPhone(phone) {
   return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
 }
 
+function isClosedOrCompletedLead(lead, nowMs = Date.now()) {
+  if (!lead) return true;
+  if (lead?.follow_up_at) {
+    const fuMs = new Date(lead.follow_up_at).getTime();
+    if (!Number.isNaN(fuMs) && fuMs > nowMs) return false;
+  }
+  if (lead?.is_closed === true || lead?.is_deleted === true) return true;
+  const st = String(lead?.status || "").toLowerCase();
+  if (["closed", "converted", "completed", "won", "lost", "archived"].includes(st)) {
+    return true;
+  }
+  const disp = String(lead?.disposition || "").trim().toLowerCase();
+  return disp === "close" || disp === "closed";
+}
+
 function isFollowUpLead(lead) {
   if (!lead) return false;
-  return Boolean(lead.follow_up_at) || lead.status === "follow_up";
+  const st = String(lead.status || "").toLowerCase();
+  const disp = String(lead.disposition || "").toLowerCase();
+  return (
+    Boolean(lead.follow_up_at) ||
+    st === "follow_up" ||
+    disp.includes("call back") ||
+    disp.includes("callback")
+  );
 }
 
 function isFreshUnattendedLead(lead) {
@@ -183,15 +234,15 @@ function isFreshUnattendedLead(lead) {
   if (isFollowUpLead(lead)) return false;
   const st = String(lead.status || "new").toLowerCase();
   const hasCalledAt = Boolean(lead.last_called_at);
-  return !hasCalledAt && st === "new";
+  return !hasCalledAt && !lead.disposition && st === "new";
 }
 
-function isPendingCallLead(lead) {
-  if (!lead) return false;
+function isPendingCallLead(lead, nowMs = Date.now()) {
+  if (!lead || isClosedOrCompletedLead(lead, nowMs)) return false;
   if (isFollowUpLead(lead)) return true;
   if (isFreshUnattendedLead(lead)) return true;
-  const st = String(lead.status || "").toLowerCase();
-  return st === "pending" || st === "in_progress";
+  const st = String(lead.status || "new").toLowerCase();
+  return ["new", "pending", "in_progress", "contacted", "open"].includes(st);
 }
 
 export default function CampaignPendingCallsTab({
@@ -211,12 +262,16 @@ export default function CampaignPendingCallsTab({
   onDialLead,
   onPatchLeads,
 }) {
-  const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
+  const canCall = useMemo(() => canUserMakeCalls(profile?.role), [profile?.role]);
+
+  const isAgentLike =
+    Boolean(isAgent) ||
+    ["agent", "telecaller"].includes(String(profile?.role || "").toLowerCase());
 
   const canEditPrimaryPhone =
-    !isAgent &&
+    !isAgentLike &&
     !hidePhoneNumbers &&
-    ["admin", "super_admin", "manager"].includes(
+    ["super_admin", "supervisor", "sv", "team_leader", "tl", "manager"].includes(
       String(profile?.role || "").toLowerCase()
     );
 
@@ -231,7 +286,6 @@ export default function CampaignPendingCallsTab({
   const [activeCallLeadId, setActiveCallLeadId] = useState(null);
   const [hydratedLeadId, setHydratedLeadId] = useState(null);
 
-  // Collapsed by default so large field sets never block the calling workspace on initial load
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
 
   const [leadNameVal, setLeadNameVal] = useState("");
@@ -300,11 +354,11 @@ export default function CampaignPendingCallsTab({
 
   const allPendingLeads = useMemo(() => {
     return (campaignLeads || []).filter((lead) => {
-      if (lead.is_deleted) return false;
-      if (isAgent && profile?.id && lead.assigned_to !== profile.id) return false;
-      return isPendingCallLead(lead);
+      if (!lead || lead.is_deleted) return false;
+      if (isAgentLike && profile?.id && lead.assigned_to !== profile.id) return false;
+      return isPendingCallLead(lead, nowTick);
     });
-  }, [campaignLeads, isAgent, profile?.id]);
+  }, [campaignLeads, isAgentLike, profile?.id, nowTick]);
 
   const counts = useMemo(() => {
     let followUps = 0;
@@ -436,7 +490,7 @@ export default function CampaignPendingCallsTab({
       const savedFormData = getSavedFormDataMap(lead);
       const nextEdits = {};
       for (const item of displayedCustomFields) {
-        const key = item.field_key;
+        const key = item.field_key || item.key;
         if (key) {
           nextEdits[key] =
             key in lead && lead[key] !== undefined && lead[key] !== null
@@ -561,7 +615,20 @@ export default function CampaignPendingCallsTab({
   }, [forms, selectedDisposition]);
 
   if (!canCall) {
-    return null;
+    return (
+      <section
+        style={{
+          padding: 18,
+          borderRadius: 10,
+          border: "1px solid #e2e8f0",
+          background: "#f8fafc",
+          color: "#475569",
+          fontSize: 13,
+        }}
+      >
+        Calling from the Pending Calls queue is enabled for Super Admin, Supervisor, Team Leader, and Agent roles. Tenant Admin manages configuration and oversight without placing calls.
+      </section>
+    );
   }
 
   function handleStartCallingQueue(startLead = null) {
@@ -1110,8 +1177,8 @@ export default function CampaignPendingCallsTab({
                     Custom Fields
                   </div>
 
-                  {displayedCustomFields.map((cf) => {
-                    const key = cf.field_key;
+                  {displayedCustomFields.map((cf, cfIdx) => {
+                    const key = cf.field_key || cf.key || `custom_${cfIdx}`;
                     const editable = cf.is_editable !== false;
                     const isEditingThis = Boolean(editable && editingFieldKeys[key]);
                     const currentVal =
@@ -2169,7 +2236,7 @@ export default function CampaignPendingCallsTab({
             alignItems: "center",
           }}
         >
-          {!isAgent && (
+          {!isAgentLike && (
             <select
               aria-label="Filter by handler"
               value={selectedAssigneeFilter}
@@ -2274,7 +2341,7 @@ export default function CampaignPendingCallsTab({
               <th>Queue Type</th>
               <th>Follow-Up Time</th>
               <th>Disposition</th>
-              {!isAgent && <th>Assigned To</th>}
+              {!isAgentLike && <th>Assigned To</th>}
               <th style={{ textAlign: "center" }}>Action</th>
             </tr>
           </thead>
@@ -2359,7 +2426,7 @@ export default function CampaignPendingCallsTab({
                       </div>
                     )}
                   </td>
-                  {!isAgent && (
+                  {!isAgentLike && (
                     <td>
                       {handler ? (
                         <span>
@@ -2395,7 +2462,7 @@ export default function CampaignPendingCallsTab({
             {filteredPendingLeads.length === 0 && (
               <tr>
                 <td
-                  colSpan={isAgent ? "6" : "7"}
+                  colSpan={isAgentLike ? "6" : "7"}
                   style={{ color: "#64748b", padding: 18, textAlign: "center" }}
                 >
                   No pending calls match the selected filter.
