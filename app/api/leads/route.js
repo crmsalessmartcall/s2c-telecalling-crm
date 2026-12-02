@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import {
   extractCustomFieldsFromRow,
   normalizeAndValidatePhone,
@@ -7,8 +7,6 @@ import {
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
-
-const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -20,20 +18,6 @@ const GLOBAL_STAFF_ROLES = new Set([
   "provisioning",
   "platform_ops",
 ]);
-
-function getSupabaseServer() {
-  const url =
-    process.env.SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
-  const key =
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
 
 const STD_KEYS = new Set([
   "name",
@@ -55,63 +39,16 @@ const STD_KEYS = new Set([
   "custom_fields",
 ]);
 
-async function authenticateRequest(req, supabase) {
-  const authHeader = req.headers.get("authorization") || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  if (!token) {
-    return {
-      error: NextResponse.json(
-        { error: "Missing authorization token." },
-        { status: 401 }
-      ),
-    };
-  }
-
-  const { data: authData, error: authErr } = await supabase.auth.getUser(token);
-  if (authErr || !authData?.user) {
-    return {
-      error: NextResponse.json(
-        { error: "Invalid or expired session." },
-        { status: 401 }
-      ),
-    };
-  }
-
-  const { data: profile, error: profErr } = await supabase
-    .from("profiles")
-    .select("id, role, tenant_id, is_active")
-    .eq("id", authData.user.id)
-    .maybeSingle();
-
-  if (profErr || !profile) {
-    return {
-      error: NextResponse.json(
-        { error: "User profile not found." },
-        { status: 403 }
-      ),
-    };
-  }
-
-  if (profile.is_active === false) {
-    return {
-      error: NextResponse.json(
-        { error: "User account is disabled." },
-        { status: 403 }
-      ),
-    };
-  }
-
-  const roleLower = String(profile.role || "").toLowerCase();
-  const isGlobalStaff = GLOBAL_STAFF_ROLES.has(roleLower);
-
-  return { user: authData.user, profile, isGlobalStaff };
+function normalizeRole(role) {
+  return String(role || "").trim().toLowerCase();
 }
 
 function resolveTenantScope(profile, requestedTenantId, isGlobalStaff = false) {
-  if (profile.role === "super_admin" || isGlobalStaff) {
-    return requestedTenantId || profile.tenant_id || null;
+  const role = normalizeRole(profile?.role);
+  if (role === "super_admin" || isGlobalStaff) {
+    return requestedTenantId || profile?.tenant_id || null;
   }
-  return profile.tenant_id || null;
+  return profile?.tenant_id || null;
 }
 
 async function resolveAssigneeProfileId(
@@ -191,7 +128,7 @@ async function resolveAssigneeProfileId(
 
 export async function GET(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -199,9 +136,17 @@ export async function GET(req) {
       );
     }
 
-    const auth = await authenticateRequest(req, supabase);
-    if (auth.error) return auth.error;
-    const { profile, isGlobalStaff } = auth;
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
+
+    const { profile } = caller;
+    const role = normalizeRole(profile?.role);
+    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
 
     const { searchParams } = new URL(req.url);
     const projectId =
@@ -231,11 +176,7 @@ export async function GET(req) {
     }
 
     const allLeads = data || [];
-    if (
-      !tenantId ||
-      HIERARCHY_ADMIN_ROLES.has(profile.role) ||
-      isGlobalStaff
-    ) {
+    if (!tenantId || HIERARCHY_ADMIN_ROLES.has(role) || isGlobalStaff) {
       return NextResponse.json({ ok: true, leads: allLeads });
     }
 
@@ -249,6 +190,7 @@ export async function GET(req) {
 
     const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
 
+    // Campaigns where the user OR any descendant is mapped as a campaign member
     const allowedProjectIds = new Set(
       (members || [])
         .filter(
@@ -274,6 +216,7 @@ export async function GET(req) {
       if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
         return true;
       }
+      // Unassigned leads in campaigns where caller or downline is a campaign member
       if (
         !l?.assigned_to &&
         l?.project_id &&
@@ -295,7 +238,7 @@ export async function GET(req) {
 
 export async function POST(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -303,11 +246,19 @@ export async function POST(req) {
       );
     }
 
-    const auth = await authenticateRequest(req, supabase);
-    if (auth.error) return auth.error;
-    const { profile, isGlobalStaff } = auth;
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
 
-    const body = await req.json();
+    const { profile } = caller;
+    const role = normalizeRole(profile?.role);
+    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
+
+    const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
     const projectId = body?.project_id || body?.campaign_id || null;
 
@@ -325,7 +276,7 @@ export async function POST(req) {
         );
       }
       if (
-        profile.role !== "super_admin" &&
+        role !== "super_admin" &&
         !isGlobalStaff &&
         proj.tenant_id &&
         profile.tenant_id &&
@@ -360,7 +311,7 @@ export async function POST(req) {
 
     if (
       assigneeCheck.profileId &&
-      String(assigneeCheck.role || "").toLowerCase() === "tenant_admin"
+      normalizeRole(assigneeCheck.role) === "tenant_admin"
     ) {
       return NextResponse.json(
         { error: "Leads cannot be allocated or assigned to Tenant Admin." },
@@ -371,7 +322,7 @@ export async function POST(req) {
     if (
       assigneeCheck.profileId &&
       tenantId &&
-      !HIERARCHY_ADMIN_ROLES.has(profile.role) &&
+      !HIERARCHY_ADMIN_ROLES.has(role) &&
       !isGlobalStaff
     ) {
       const { data: profiles } = await supabase
@@ -441,7 +392,7 @@ export async function POST(req) {
 
 export async function PATCH(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -449,14 +400,21 @@ export async function PATCH(req) {
       );
     }
 
-    const auth = await authenticateRequest(req, supabase);
-    if (auth.error) return auth.error;
-    const { profile, isGlobalStaff } = auth;
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
 
-    const body = await req.json();
+    const { profile } = caller;
+    const role = normalizeRole(profile?.role);
+    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
+    const isTenantAdminUser = role === "tenant_admin";
+
+    const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
-    const isTenantAdminUser =
-      String(profile.role || "").toLowerCase() === "tenant_admin";
 
     const targetIds =
       Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
@@ -502,7 +460,7 @@ export async function PATCH(req) {
 
       if (
         assigneeCheck.profileId &&
-        String(assigneeCheck.role || "").toLowerCase() === "tenant_admin"
+        normalizeRole(assigneeCheck.role) === "tenant_admin"
       ) {
         return NextResponse.json(
           { error: "Leads cannot be allocated or assigned to Tenant Admin." },
@@ -513,7 +471,7 @@ export async function PATCH(req) {
       if (
         assigneeCheck.profileId &&
         tenantId &&
-        !HIERARCHY_ADMIN_ROLES.has(profile.role) &&
+        !HIERARCHY_ADMIN_ROLES.has(role) &&
         !isGlobalStaff
       ) {
         const { data: profiles } = await supabase
@@ -592,7 +550,7 @@ export async function PATCH(req) {
 
 export async function DELETE(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -600,9 +558,17 @@ export async function DELETE(req) {
       );
     }
 
-    const auth = await authenticateRequest(req, supabase);
-    if (auth.error) return auth.error;
-    const { profile, isGlobalStaff } = auth;
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
+
+    const { profile } = caller;
+    const role = normalizeRole(profile?.role);
+    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
 
     const { searchParams } = new URL(req.url);
     let body = {};
