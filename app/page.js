@@ -1,8 +1,15 @@
+
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { getDescendantUserIds } from "@/lib/hierarchy";
+import {
+  canRoleBeAllocatedLeads,
+  canRoleMakeCalls,
+  canRoleSeeFollowUpAlerts,
+  getDescendantUserIds,
+  isTenantAdminRole,
+} from "@/lib/hierarchy";
 import {
   GLOBAL_STAFF_ROLES,
   hasPermission,
@@ -51,7 +58,6 @@ export const ROLE_DEFAULT_TABS = {
     "Reports",
     "Campaigns",
     "Follow-Ups",
-    "Dialer",
     "Profile",
   ],
   billing: ["Account Setup", "Reports", "Profile"],
@@ -126,6 +132,11 @@ export function resolveVisibleTabsForProfile(prof) {
 
   if (customHidden.size > 0) {
     resolved = resolved.filter((t) => !customHidden.has(t));
+  }
+
+  // Tenant Admin does not carry a calling license and must not access Dialer
+  if (isTenantAdminRole(prof.role)) {
+    resolved = resolved.filter((t) => t !== "Dialer");
   }
 
   if (prof.role === "super_admin" && !resolved.includes("Account Setup")) {
@@ -232,6 +243,16 @@ export default function HomePage() {
   const isGlobalStaff = useMemo(() => isGlobalStaffProfile(profile), [profile]);
   const isSuperAdmin = profile?.role === "super_admin";
   const isProvisioning = profile?.role === "provisioning";
+  const isTenantAdmin = isTenantAdminRole(profile?.role);
+  const userCanMakeCalls = useMemo(
+    () => canRoleMakeCalls(profile?.role),
+    [profile?.role]
+  );
+  const userCanSeeFollowUpAlerts = useMemo(
+    () => canRoleSeeFollowUpAlerts(profile?.role),
+    [profile?.role]
+  );
+
   const canInspectAllTenants =
     isSuperAdmin ||
     isProvisioning ||
@@ -269,6 +290,19 @@ export default function HomePage() {
       }
     }
   }, [profile?.id, hasZeroLicenseForTenantAdmin, activeTab]);
+
+  useEffect(() => {
+    if (isTenantAdmin && activeTab === "Dialer") {
+      const fallbackTab = allowedTabs.includes("Campaigns")
+        ? "Campaigns"
+        : allowedTabs[0] || "Reports";
+      setActiveTab(fallbackTab);
+    }
+  }, [isTenantAdmin, activeTab, allowedTabs]);
+
+  const eligibleAllocationUsers = useMemo(() => {
+    return (teamUsers || []).filter((u) => canRoleBeAllocatedLeads(u?.role));
+  }, [teamUsers]);
 
   const hierarchyUserIds = useMemo(() => {
     if (!profile?.id) return new Set();
@@ -813,7 +847,14 @@ export default function HomePage() {
 
   const handleDialLeadWithAutoAssign = useCallback(
     async (lead) => {
-      if (!lead || hasZeroLicenseForTenantAdmin || isProvisioning) return;
+      if (
+        !lead ||
+        hasZeroLicenseForTenantAdmin ||
+        isProvisioning ||
+        !canRoleMakeCalls(profile?.role)
+      ) {
+        return;
+      }
       let targetLead = lead;
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
@@ -1021,7 +1062,7 @@ export default function HomePage() {
     ? "Account Setup"
     : activeTab;
   const isCampaignTab = effectiveActiveTab === "Campaigns";
-  const isDialerTab = effectiveActiveTab === "Dialer";
+  const isDialerTab = effectiveActiveTab === "Dialer" && userCanMakeCalls;
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
   const canViewProspectBrowse =
     isSuperAdmin || hasPermission(profile, "prospect_browse");
@@ -1049,6 +1090,13 @@ export default function HomePage() {
             setActiveTab("Account Setup");
             setStatusMessage(
               "You currently have 0 active licenses. Complete your license payment in Account Setup to unlock other tabs."
+            );
+            return;
+          }
+
+          if (tab === "Dialer" && !canRoleMakeCalls(profile?.role)) {
+            setStatusMessage(
+              "Tenant Admin does not have calling or dialer access."
             );
             return;
           }
@@ -1221,6 +1269,7 @@ export default function HomePage() {
       )}
 
       {!hasZeroLicenseForTenantAdmin &&
+        userCanSeeFollowUpAlerts &&
         !isGlobalStaff &&
         profile.role !== "platform_ops" &&
         !["billing", "support", "noc", "provisioning"].includes(
@@ -1269,6 +1318,7 @@ export default function HomePage() {
           profile={profile}
           tenants={tenants}
           teamUsers={hierarchyOnlyTeamUsers}
+          eligibleAssignees={eligibleAllocationUsers}
           campaignMembers={campaignMembers}
           canDeleteProject={canDeleteProject}
           selectedTenantScope={selectedTenantScope}
@@ -1317,6 +1367,7 @@ export default function HomePage() {
           selectedTenantScope={selectedTenantScope}
           activeProjects={visibleAllProjects}
           teamUsers={hierarchyOnlyTeamUsers}
+          eligibleAssignees={eligibleAllocationUsers}
           leads={scopedLeads}
           dispositions={dispositions}
           forms={forms}
