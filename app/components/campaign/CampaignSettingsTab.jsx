@@ -263,7 +263,7 @@ export default function CampaignSettingsTab({
         });
       }
 
-      onNotify?.(`Hide phone numbers ${checkedVal ? "Enabled" : "Disabled"}.`);
+      onNotify?.(`Hide phone number ${checkedVal ? "Enabled" : "Disabled"}.`);
       await onReloadAll?.();
     } finally {
       setSavingHidePhone(false);
@@ -946,7 +946,7 @@ export default function CampaignSettingsTab({
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      {/* Compact Hide Phone Number Bar */}
+      {/* Single Hide Phone Number Toggle Bar */}
       <div
         style={{
           padding: "12px 16px",
@@ -985,7 +985,7 @@ export default function CampaignSettingsTab({
         </span>
       </div>
 
-      {/* Section Filter Tabs (Single Details concept — no duplicate Details tab) */}
+      {/* Section Filter Tabs */}
       <div
         role="tablist"
         aria-label="Campaign Settings Sections"
