@@ -1,44 +1,35 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { canRoleSeeFollowUpAlerts } from "@/lib/hierarchy";
 
-function isDueFollowUpLead(lead, nowMs) {
-  if (!lead || lead.is_deleted) return false;
-  if (!lead.follow_up_at) return false;
-  const st = String(lead.status || "").toLowerCase();
-  if (["closed", "converted", "completed"].includes(st)) return false;
-  const disp = String(lead.disposition || "").trim().toLowerCase();
-  if (disp === "close" || disp === "closed") return false;
-  const fuMs = new Date(lead.follow_up_at).getTime();
-  return !Number.isNaN(fuMs) && fuMs <= nowMs;
+function getCustomFields(lead) {
+  return lead?.custom_fields && typeof lead.custom_fields === "object"
+    ? lead.custom_fields
+    : {};
 }
 
-function maskPhone(phone) {
-  const raw = String(phone || "");
-  if (!raw) return "No number";
-  const digits = raw.replace(/\D/g, "");
-  if (digits.length <= 4) return "****";
-  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+function getSecondaryDisposition(lead) {
+  const cf = getCustomFields(lead);
+  return (
+    lead?.secondary_disposition ||
+    lead?.sub_disposition ||
+    cf?.secondary_disposition ||
+    cf?.sub_disposition ||
+    ""
+  );
 }
 
-function playAlertBeep() {
-  if (typeof window === "undefined") return;
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.18);
-  } catch {
-    // Ignore audio context autoplay restrictions
-  }
+function getFollowUpTimestampMs(lead) {
+  const raw = lead?.follow_up_at || lead?.followUpAt || "";
+  if (!raw) return null;
+  const ms = new Date(raw).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function getLeadKey(lead) {
+  const fuMs = getFollowUpTimestampMs(lead);
+  return `${lead?.id || ""}:${fuMs || ""}`;
 }
 
 export default function FollowUpAlertsBanner({
@@ -49,103 +40,175 @@ export default function FollowUpAlertsBanner({
   selectedProjectId = "",
   onOpenFollowUpLead,
 }) {
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const [expanded, setExpanded] = useState(false);
+  const isAgent = profile?.role === "agent";
+  const canShowAlerts = useMemo(
+    () => canRoleSeeFollowUpAlerts(profile?.role),
+    [profile?.role]
+  );
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [soundEnabled, setSoundEnabled] = useState(true);
-  const lastAlertKeyRef = useRef("");
+  const [dismissedKeys, setDismissedKeys] = useState([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const audioCtxRef = useRef(null);
+  const lastAlertedDueIdsRef = useRef(new Set());
 
   useEffect(() => {
-    const t = setInterval(() => setNowTick(Date.now()), 5000);
-    return () => clearInterval(t);
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 5000);
+    return () => clearInterval(interval);
   }, []);
-
-  const role = String(profile?.role || "agent").toLowerCase();
-  const isManager = role === "manager" || role === "admin" || role === "super_admin";
-  const isSupervisor = role === "supervisor" || role === "team_leader";
-
-  const userById = useMemo(() => {
-    const map = {};
-    for (const u of teamUsers || []) map[u.id] = u;
-    return map;
-  }, [teamUsers]);
 
   const projectById = useMemo(() => {
     const map = {};
-    for (const p of activeProjects || []) map[p.id] = p;
+    for (const p of activeProjects || []) {
+      map[p.id] = p;
+    }
     return map;
   }, [activeProjects]);
 
-  const scopedDueFollowUps = useMemo(() => {
+  const userById = useMemo(() => {
+    const map = {};
+    for (const u of teamUsers || []) {
+      map[u.id] = u;
+    }
+    return map;
+  }, [teamUsers]);
+
+  const playReminderSound = useCallback(() => {
+    if (!soundEnabled || !canShowAlerts || typeof window === "undefined") return;
+    try {
+      const AudioContextClass =
+        window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return;
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContextClass();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+
+      const now = ctx.currentTime;
+      const notes = [880, 1174.66];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(
+          0.12,
+          now + idx * 0.14 + 0.02
+        );
+        gain.gain.exponentialRampToValueAtTime(
+          0.0001,
+          now + idx * 0.14 + 0.13
+        );
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.14);
+      });
+    } catch {
+      // Ignore browser autoplay restrictions until user interacts
+    }
+  }, [soundEnabled, canShowAlerts]);
+
+  const activeFollowUpLeads = useMemo(() => {
+    if (!canShowAlerts) return [];
+    const dismissedSet = new Set(dismissedKeys);
     return (leads || [])
       .filter((lead) => {
-        if (!isDueFollowUpLead(lead, nowTick)) return false;
-        if (selectedProjectId && lead.project_id && lead.project_id !== selectedProjectId) {
+        if (!lead || lead.is_deleted) return false;
+        if (String(lead.status || "").toLowerCase() === "closed") return false;
+        if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
           return false;
         }
-
-        if (isManager || isSupervisor) {
-          return true;
+        if (selectedProjectId && lead.project_id !== selectedProjectId) {
+          return false;
         }
-
-        // Agent: strictly only follow-ups assigned to the current user
-        return Boolean(profile?.id && lead.assigned_to === profile.id);
+        const fuMs = getFollowUpTimestampMs(lead);
+        if (!fuMs) return false;
+        if (dismissedSet.has(getLeadKey(lead))) return false;
+        return true;
       })
-      .sort((a, b) => new Date(a.follow_up_at).getTime() - new Date(b.follow_up_at).getTime());
-  }, [leads, nowTick, selectedProjectId, isManager, isSupervisor, profile?.id]);
+      .sort((a, b) => {
+        const aMs = getFollowUpTimestampMs(a) || Number.POSITIVE_INFINITY;
+        const bMs = getFollowUpTimestampMs(b) || Number.POSITIVE_INFINITY;
+        return aMs - bMs;
+      });
+  }, [canShowAlerts, leads, dismissedKeys, isAgent, profile?.id, selectedProjectId]);
 
-  const alertSignature = useMemo(() => {
-    const items = scopedDueFollowUps.map((l) => `${l.id}:${l.follow_up_at}`);
-    return `${role}:${items.join("|")}`;
-  }, [role, scopedDueFollowUps]);
+  const dueNowLeads = useMemo(() => {
+    if (!canShowAlerts) return [];
+    return activeFollowUpLeads.filter((lead) => {
+      const fuMs = getFollowUpTimestampMs(lead);
+      return fuMs !== null && fuMs <= nowMs;
+    });
+  }, [canShowAlerts, activeFollowUpLeads, nowMs]);
+
+  const upcomingLeads = useMemo(() => {
+    if (!canShowAlerts) return [];
+    return activeFollowUpLeads.filter((lead) => {
+      const fuMs = getFollowUpTimestampMs(lead);
+      return fuMs !== null && fuMs > nowMs;
+    });
+  }, [canShowAlerts, activeFollowUpLeads, nowMs]);
 
   useEffect(() => {
-    if (scopedDueFollowUps.length === 0) {
-      lastAlertKeyRef.current = "";
-      return;
-    }
-    if (soundEnabled && alertSignature && lastAlertKeyRef.current !== alertSignature) {
-      lastAlertKeyRef.current = alertSignature;
-      playAlertBeep();
-    }
-  }, [scopedDueFollowUps.length, alertSignature, soundEnabled]);
+    if (!canShowAlerts) return;
+    const currentDueIds = new Set(dueNowLeads.map((l) => getLeadKey(l)));
+    let hasBrandNewDue = false;
 
-  if (scopedDueFollowUps.length === 0) {
+    for (const key of currentDueIds) {
+      if (!lastAlertedDueIdsRef.current.has(key)) {
+        hasBrandNewDue = true;
+      }
+    }
+
+    lastAlertedDueIdsRef.current = currentDueIds;
+
+    if (hasBrandNewDue && soundEnabled) {
+      playReminderSound();
+    }
+  }, [canShowAlerts, dueNowLeads, soundEnabled, playReminderSound]);
+
+  function handleDismissLead(lead) {
+    const key = getLeadKey(lead);
+    setDismissedKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  }
+
+  function handleDismissAllDue() {
+    const keys = dueNowLeads.map((l) => getLeadKey(l));
+    setDismissedKeys((prev) => Array.from(new Set([...prev, ...keys])));
+  }
+
+  if (!canShowAlerts) {
     return null;
   }
 
-  const primaryLead = scopedDueFollowUps[0];
-  const count = scopedDueFollowUps.length;
-  const primaryProject = projectById[primaryLead.project_id];
-  const primaryHidePhone = Boolean(primaryProject?.hide_phone_numbers);
-  const primaryDisplayNumber = primaryLead.phone
-    ? primaryHidePhone
-      ? maskPhone(primaryLead.phone)
-      : primaryLead.phone
-    : "No number";
-  const primaryOwner = userById[primaryLead.assigned_to];
-  const primaryOwnerLabel = primaryOwner
-    ? primaryOwner.full_name || primaryOwner.email
-    : "Unassigned";
-  const primaryCampaignName = primaryProject?.name || "";
+  if (activeFollowUpLeads.length === 0) {
+    return null;
+  }
 
-  const headingText = isSupervisor
-    ? `Follow-Up Alert #1 of ${count} due across team & self`
-    : isManager
-    ? `Follow-Up Alert #1 of ${count} due (Active across all pages)`
-    : `Follow-Up Alert #1 of ${count} due`;
-
-  const numberMessage = `Number Alert: Call ${primaryLead.name || "Prospect"} on ${primaryDisplayNumber}`;
+  const hasDue = dueNowLeads.length > 0;
 
   return (
     <div
-      role="alert"
-      aria-live="polite"
+      role="region"
+      aria-label="Follow-up call reminders"
       style={{
-        padding: "12px 16px",
         borderRadius: 10,
-        border: "1px solid #f59e0b",
-        background: "#fffbeb",
-        color: "#78350f",
+        border: hasDue ? "1px solid #f87171" : "1px solid #f59e0b",
+        background: hasDue ? "#fef2f2" : "#fffbeb",
+        color: "#0f172a",
+        padding: "10px 14px",
         display: "grid",
         gap: 10,
       }}
@@ -159,49 +222,98 @@ export default function FollowUpAlertsBanner({
           gap: 10,
         }}
       >
-        <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span
-              style={{
-                padding: "2px 8px",
-                borderRadius: 999,
-                fontSize: 11,
-                fontWeight: 800,
-                background: "#dc2626",
-                color: "#ffffff",
-              }}
-            >
-              {count} DUE
-            </span>
-            <span style={{ fontWeight: 700, color: "#92400e" }}>{headingText}</span>
-          </div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+            fontSize: 13,
+          }}
+        >
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "2px 8px",
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 700,
+              background: hasDue ? "#dc2626" : "#d97706",
+              color: "#ffffff",
+            }}
+          >
+            {hasDue
+              ? `${dueNowLeads.length} DUE NOW`
+              : `${upcomingLeads.length} UPCOMING`}
+          </span>
 
-          <div style={{ fontWeight: 600, color: "#0f172a" }}>
-            {numberMessage}{" "}
-            <span style={{ fontWeight: 400, color: "#78350f" }}>
-              · Scheduled: <strong>{new Date(primaryLead.follow_up_at).toLocaleString()}</strong>
-              {(isSupervisor || isManager) && (
-                <span>
-                  {" "}
-                  · Handler: <strong>{primaryOwnerLabel}</strong>
-                </span>
-              )}
-              {primaryCampaignName && <span> · Campaign: {primaryCampaignName}</span>}
-            </span>
-          </div>
+          <strong>
+            {hasDue
+              ? `Follow-up call due for ${dueNowLeads
+                  .slice(0, 2)
+                  .map((l) => l.name || l.phone || "Prospect")
+                  .join(", ")}${
+                  dueNowLeads.length > 2
+                    ? ` +${dueNowLeads.length - 2} more`
+                    : ""
+                }`
+              : `Next follow-up: ${
+                  upcomingLeads[0]?.name ||
+                  upcomingLeads[0]?.phone ||
+                  "Prospect"
+                } at ${new Date(
+                  getFollowUpTimestampMs(upcomingLeads[0])
+                ).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}`}
+          </strong>
         </div>
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flexWrap: "wrap",
+          }}
+        >
+          {hasDue && typeof onOpenFollowUpLead === "function" && (
+            <button
+              type="button"
+              onClick={() => onOpenFollowUpLead(dueNowLeads[0])}
+              style={{
+                padding: "5px 10px",
+                borderRadius: 6,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Open Follow-Up Lead
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setSoundEnabled((prev) => !prev)}
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              if (next) {
+                setTimeout(() => playReminderSound(), 30);
+              }
+            }}
             style={{
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid #d97706",
-              background: soundEnabled ? "#fef3c7" : "#ffffff",
-              color: "#92400e",
-              fontWeight: 700,
+              padding: "5px 9px",
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              color: "#334155",
+              fontWeight: 600,
               fontSize: 11.5,
               cursor: "pointer",
             }}
@@ -211,106 +323,156 @@ export default function FollowUpAlertsBanner({
 
           <button
             type="button"
-            onClick={() => setExpanded((prev) => !prev)}
+            onClick={() => setDrawerOpen((o) => !o)}
             style={{
-              padding: "6px 12px",
-              borderRadius: 7,
-              border: "1px solid #d97706",
+              padding: "5px 10px",
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
               background: "#ffffff",
-              color: "#92400e",
-              fontWeight: 700,
-              fontSize: 12,
+              color: "#0f172a",
+              fontWeight: 600,
+              fontSize: 11.5,
               cursor: "pointer",
             }}
           >
-            {expanded ? "Hide Follow-Up List ▲" : `View All (${count}) ▼`}
+            {drawerOpen
+              ? "Hide List"
+              : `View All (${activeFollowUpLeads.length})`}
           </button>
 
-          {typeof onOpenFollowUpLead === "function" && (
+          {hasDue && (
             <button
               type="button"
-              onClick={() => onOpenFollowUpLead(primaryLead)}
+              onClick={handleDismissAllDue}
               style={{
-                padding: "6px 12px",
-                borderRadius: 7,
-                border: "1px solid #15803d",
-                background: "#16a34a",
-                color: "#ffffff",
-                fontWeight: 700,
-                fontSize: 12,
+                padding: "5px 9px",
+                borderRadius: 6,
+                border: "1px solid #fca5a5",
+                background: "#ffffff",
+                color: "#b91c1c",
+                fontWeight: 600,
+                fontSize: 11.5,
                 cursor: "pointer",
               }}
             >
-              Open Follow-Up
+              Dismiss Due
             </button>
           )}
         </div>
       </div>
 
-      {expanded && (
+      {drawerOpen && (
         <div
           style={{
-            borderTop: "1px solid #fde68a",
-            paddingTop: 10,
+            borderTop: "1px solid rgba(148, 163, 184, 0.35)",
+            paddingTop: 8,
             display: "grid",
             gap: 6,
-            fontSize: 12.5,
           }}
         >
-          {scopedDueFollowUps.map((item, idx) => {
-            const owner = userById[item.assigned_to];
-            const ownerName = owner ? owner.full_name || owner.email : "Unassigned";
-            const hidePhone = Boolean(projectById[item.project_id]?.hide_phone_numbers);
-            const displayNumber = item.phone
-              ? hidePhone
-                ? maskPhone(item.phone)
-                : item.phone
-              : "No number";
+          {activeFollowUpLeads.map((lead) => {
+            const fuMs = getFollowUpTimestampMs(lead);
+            const isDue = fuMs !== null && fuMs <= nowMs;
+            const proj = projectById[lead.project_id];
+            const handler = userById[lead.assigned_to];
+            const secDisp = getSecondaryDisposition(lead);
 
             return (
               <div
-                key={item.id}
+                key={getLeadKey(lead)}
                 style={{
-                  padding: "8px 12px",
-                  borderRadius: 7,
-                  background: "#ffffff",
-                  border: "1px solid #fde68a",
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
                   flexWrap: "wrap",
                   gap: 8,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "#ffffff",
+                  border: isDue ? "1px solid #fecaca" : "1px solid #fde68a",
+                  fontSize: 12,
                 }}
               >
-                <div>
-                  <strong>
-                    #{idx + 1} · {item.name || item.phone}
-                  </strong>{" "}
-                  — Number Message: <strong>{displayNumber}</strong> · Due:{" "}
-                  <strong>{new Date(item.follow_up_at).toLocaleString()}</strong>
-                  {(isSupervisor || isManager) && (
-                    <span style={{ color: "#475569" }}> · Handler: {ownerName}</span>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    style={{
+                      padding: "1px 6px",
+                      borderRadius: 5,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      background: isDue ? "#fee2e2" : "#fef3c7",
+                      color: isDue ? "#991b1b" : "#92400e",
+                    }}
+                  >
+                    {isDue ? "DUE" : "UPCOMING"}
+                  </span>
+                  <strong>{lead.name || lead.phone || "Unnamed Lead"}</strong>
+                  {lead.disposition && (
+                    <span style={{ color: "#334155" }}>
+                      · {lead.disposition}
+                      {secDisp ? ` (${secDisp})` : ""}
+                    </span>
                   )}
+                  {proj?.name && (
+                    <span style={{ color: "#64748b" }}>· {proj.name}</span>
+                  )}
+                  {!isAgent && handler && (
+                    <span style={{ color: "#475569" }}>
+                      · {handler.full_name || handler.email}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      color: isDue ? "#b91c1c" : "#92400e",
+                      fontWeight: 600,
+                    }}
+                  >
+                    · {fuMs ? new Date(fuMs).toLocaleString() : ""}
+                  </span>
                 </div>
 
-                {typeof onOpenFollowUpLead === "function" && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  {typeof onOpenFollowUpLead === "function" && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFollowUpLead(lead)}
+                      style={{
+                        padding: "4px 9px",
+                        borderRadius: 6,
+                        border: "1px solid #15803d",
+                        background: "#16a34a",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 11.5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Open
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onOpenFollowUpLead(item)}
+                    onClick={() => handleDismissLead(lead)}
                     style={{
-                      padding: "4px 10px",
+                      padding: "4px 8px",
                       borderRadius: 6,
-                      border: "1px solid #047857",
-                      background: "#059669",
-                      color: "#ffffff",
-                      fontWeight: 700,
+                      border: "1px solid #cbd5e1",
+                      background: "#f8fafc",
+                      color: "#475569",
                       fontSize: 11.5,
                       cursor: "pointer",
                     }}
                   >
-                    Open Follow-Up
+                    Dismiss
                   </button>
-                )}
+                </div>
               </div>
             );
           })}
@@ -319,3 +481,4 @@ export default function FollowUpAlertsBanner({
     </div>
   );
 }
+
