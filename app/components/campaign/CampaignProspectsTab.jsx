@@ -231,6 +231,34 @@ function isPendingCallLead(lead, nowMs = Date.now()) {
   return true;
 }
 
+function sortContinuousQueue(list, currentUserId, nowMs) {
+  return [...list].sort((a, b) => {
+    const aAssignedToMe =
+      currentUserId && String(a?.assigned_to || "") === String(currentUserId) ? 0 : 1;
+    const bAssignedToMe =
+      currentUserId && String(b?.assigned_to || "") === String(currentUserId) ? 0 : 1;
+    if (aAssignedToMe !== bAssignedToMe) return aAssignedToMe - bAssignedToMe;
+
+    const aOverdue =
+      a?.follow_up_at && new Date(a.follow_up_at).getTime() <= nowMs ? 0 : 1;
+    const bOverdue =
+      b?.follow_up_at && new Date(b.follow_up_at).getTime() <= nowMs ? 0 : 1;
+    if (aOverdue !== bOverdue) return aOverdue - bOverdue;
+
+    const aFu = a?.follow_up_at
+      ? new Date(a.follow_up_at).getTime()
+      : Number.POSITIVE_INFINITY;
+    const bFu = b?.follow_up_at
+      ? new Date(b.follow_up_at).getTime()
+      : Number.POSITIVE_INFINITY;
+    if (aFu !== bFu) return aFu - bFu;
+
+    const aCreated = a?.created_at ? new Date(a.created_at).getTime() : 0;
+    const bCreated = b?.created_at ? new Date(b.created_at).getTime() : 0;
+    return aCreated - bCreated;
+  });
+}
+
 export default function CampaignPendingCallsTab({
   session,
   profile,
@@ -242,6 +270,7 @@ export default function CampaignPendingCallsTab({
   forms = [],
   campaignLeads = [],
   pendingCallLeads,
+  onAllocateLeadToUser,
   isAgent,
   hidePhoneNumbers = false,
   onReloadAll,
@@ -268,8 +297,9 @@ export default function CampaignPendingCallsTab({
   const [selectedAssigneeFilter, setSelectedAssigneeFilter] = useState("all");
   const [selectedDispositionFilter, setSelectedDispositionFilter] = useState("all");
   const [selectedUploadTypeFilter, setSelectedUploadTypeFilter] = useState("all");
+  const [customFieldFilters, setCustomFieldFilters] = useState({});
 
-  const [callingActive, setCallingActive] = useState(false);
+  const [sessionActive, setSessionActive] = useState(false);
   const [activeCallLeadId, setActiveCallLeadId] = useState(null);
   const [hydratedLeadId, setHydratedLeadId] = useState(null);
 
@@ -308,15 +338,6 @@ export default function CampaignPendingCallsTab({
     () => toLocalDateTimeInputValue(nowTick),
     [nowTick]
   );
-
-  const userById = useMemo(() => {
-    const map = {};
-    for (const u of teamUsers || []) {
-      if (u?.id) map[String(u.id)] = u;
-      if (u?.user_id) map[String(u.user_id)] = u;
-    }
-    return map;
-  }, [teamUsers]);
 
   const campaignDispositions = useMemo(() => {
     const list = [];
@@ -362,6 +383,7 @@ export default function CampaignPendingCallsTab({
     let followUps = 0;
     let overdue = 0;
     let fresh = 0;
+    let unassignedFresh = 0;
 
     for (const l of allPendingLeads) {
       if (isFollowUpLead(l)) {
@@ -371,6 +393,9 @@ export default function CampaignPendingCallsTab({
         }
       } else if (isFreshUnattendedLead(l)) {
         fresh += 1;
+        if (!l.assigned_to) {
+          unassignedFresh += 1;
+        }
       }
     }
 
@@ -379,11 +404,16 @@ export default function CampaignPendingCallsTab({
       followUps,
       overdue,
       fresh,
+      unassignedFresh,
     };
   }, [allPendingLeads, nowTick]);
 
-  const filteredPendingLeads = useMemo(() => {
+  const filteredSessionLeads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const activeCfEntries = Object.entries(customFieldFilters).filter(
+      ([, v]) => String(v || "").trim() !== ""
+    );
+
     const list = allPendingLeads.filter((lead) => {
       if (queueFilter === "follow_up" && !isFollowUpLead(lead)) return false;
       if (queueFilter === "fresh" && !isFreshUnattendedLead(lead)) return false;
@@ -421,6 +451,22 @@ export default function CampaignPendingCallsTab({
       if (selectedUploadTypeFilter !== "all") {
         if (getUploadTypeLabel(lead) !== selectedUploadTypeFilter) return false;
       }
+      if (activeCfEntries.length > 0) {
+        const cf = getCustomFields(lead);
+        for (const [key, filterVal] of activeCfEntries) {
+          const rawLeadVal =
+            key in lead && lead[key] !== undefined && lead[key] !== null
+              ? lead[key]
+              : cf[key] ?? "";
+          if (
+            !String(rawLeadVal || "")
+              .toLowerCase()
+              .includes(String(filterVal).trim().toLowerCase())
+          ) {
+            return false;
+          }
+        }
+      }
       if (q) {
         const nameMatch = String(lead.name || "").toLowerCase().includes(q);
         const phoneMatch = hidePhoneNumbers
@@ -430,36 +476,14 @@ export default function CampaignPendingCallsTab({
         const secDispMatch = String(getSecondaryDisposition(lead) || "")
           .toLowerCase()
           .includes(q);
-        const handlerName = String(
-          userById[lead.assigned_to]?.full_name ||
-            userById[lead.assigned_to]?.email ||
-            ""
-        ).toLowerCase();
-        if (
-          !nameMatch &&
-          !phoneMatch &&
-          !dispMatch &&
-          !secDispMatch &&
-          !handlerName.includes(q)
-        ) {
+        if (!nameMatch && !phoneMatch && !dispMatch && !secDispMatch) {
           return false;
         }
       }
       return true;
     });
 
-    return [...list].sort((a, b) => {
-      const aTime = a.follow_up_at
-        ? new Date(a.follow_up_at).getTime()
-        : Number.POSITIVE_INFINITY;
-      const bTime = b.follow_up_at
-        ? new Date(b.follow_up_at).getTime()
-        : Number.POSITIVE_INFINITY;
-      if (aTime !== bTime) return aTime - bTime;
-      const aCreated = a.created_at ? new Date(a.created_at).getTime() : 0;
-      const bCreated = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return aCreated - bCreated;
-    });
+    return sortContinuousQueue(list, isAgentLike ? profile?.id : null, nowTick);
   }, [
     allPendingLeads,
     queueFilter,
@@ -467,19 +491,21 @@ export default function CampaignPendingCallsTab({
     selectedAssigneeFilter,
     selectedDispositionFilter,
     selectedUploadTypeFilter,
+    customFieldFilters,
     searchQuery,
     hidePhoneNumbers,
-    userById,
+    isAgentLike,
+    profile?.id,
   ]);
 
   const activeCallLead = useMemo(() => {
     if (!activeCallLeadId) return null;
     return (
-      filteredPendingLeads.find((l) => l.id === activeCallLeadId) ||
+      filteredSessionLeads.find((l) => l.id === activeCallLeadId) ||
       allPendingLeads.find((l) => l.id === activeCallLeadId) ||
       null
     );
-  }, [activeCallLeadId, filteredPendingLeads, allPendingLeads]);
+  }, [activeCallLeadId, filteredSessionLeads, allPendingLeads]);
 
   const hydrateLeadWorkspace = useCallback(
     (lead) => {
@@ -554,27 +580,66 @@ export default function CampaignPendingCallsTab({
     [displayedCustomFields, campaignDispositions]
   );
 
+  const ensureAgentAllocationIfNeeded = useCallback(
+    async (lead) => {
+      if (!lead || !isAgentLike || !profile?.id) return lead;
+      if (lead.assigned_to && String(lead.assigned_to) === String(profile.id)) {
+        return lead;
+      }
+      if (onAllocateLeadToUser) {
+        return onAllocateLeadToUser(lead, { silentReload: true });
+      }
+      const patched = { ...lead, assigned_to: profile.id };
+      onPatchLeads?.([lead.id], { assigned_to: profile.id });
+      if (session?.access_token) {
+        await safeJsonFetch("/api/leads", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            id: lead.id,
+            lead_ids: [lead.id],
+            assigned_to: profile.id,
+          }),
+        });
+      }
+      return patched;
+    },
+    [isAgentLike, profile?.id, onAllocateLeadToUser, onPatchLeads, session?.access_token]
+  );
+
+  function exitCallingSession() {
+    setSessionActive(false);
+    setActiveCallLeadId(null);
+    setHydratedLeadId(null);
+    setValidationError("");
+  }
+
   useEffect(() => {
-    if (!callingActive) return;
-    if (filteredPendingLeads.length === 0) {
-      setCallingActive(false);
-      setActiveCallLeadId(null);
-      setHydratedLeadId(null);
+    if (!sessionActive) return;
+    if (filteredSessionLeads.length === 0) {
+      exitCallingSession();
       return;
     }
     if (!activeCallLead) {
-      hydrateLeadWorkspace(filteredPendingLeads[0]);
+      const first = filteredSessionLeads[0];
+      ensureAgentAllocationIfNeeded(first);
+      hydrateLeadWorkspace(first);
       return;
     }
     if (hydratedLeadId !== activeCallLead.id) {
+      ensureAgentAllocationIfNeeded(activeCallLead);
       hydrateLeadWorkspace(activeCallLead);
     }
   }, [
-    callingActive,
-    filteredPendingLeads,
+    sessionActive,
+    filteredSessionLeads,
     activeCallLead,
     hydratedLeadId,
     hydrateLeadWorkspace,
+    ensureAgentAllocationIfNeeded,
   ]);
 
   const selectedDispositionObj = useMemo(() => {
@@ -629,21 +694,17 @@ export default function CampaignPendingCallsTab({
     );
   }
 
-  function handleStartCallingQueue(startLead = null) {
+  async function handleStartCallingSession() {
     if (!canCall) return;
-    if (startLead) {
-      setCallingActive(true);
-      hydrateLeadWorkspace(startLead);
-      return;
-    }
     const candidateList =
-      filteredPendingLeads.length > 0 ? filteredPendingLeads : allPendingLeads;
+      filteredSessionLeads.length > 0 ? filteredSessionLeads : allPendingLeads;
     if (candidateList.length === 0) {
       onNotify?.("No pending calls available in this campaign.");
       return;
     }
-    setCallingActive(true);
-    hydrateLeadWorkspace(candidateList[0]);
+    const firstLead = await ensureAgentAllocationIfNeeded(candidateList[0]);
+    setSessionActive(true);
+    hydrateLeadWorkspace(firstLead || candidateList[0]);
   }
 
   function handleAddSecondaryPhone(e) {
@@ -658,11 +719,16 @@ export default function CampaignPendingCallsTab({
     setAddingSecondaryPhone(false);
   }
 
-  function handlePlaceCall(phoneToDial) {
+  async function handlePlaceCall(phoneToDial) {
     if (!activeCallLead || !phoneToDial || !canCall) return;
+    const allocatedLead = await ensureAgentAllocationIfNeeded(activeCallLead);
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    onDialLead?.({ ...activeCallLead, phone: phoneToDial });
+    onDialLead?.({
+      ...(allocatedLead || activeCallLead),
+      phone: phoneToDial,
+      assigned_to: isAgentLike && profile?.id ? profile.id : activeCallLead.assigned_to,
+    });
   }
 
   function applyQuickFollowUpOffset(hoursToAdd) {
@@ -671,7 +737,7 @@ export default function CampaignPendingCallsTab({
     setValidationError("");
   }
 
-  async function persistLeadCallUpdate(lead, mode) {
+  async function persistLeadCallUpdate(lead, mode, stopAfterSave = false) {
     if (!lead || !canCall) return false;
 
     if (mode === "save") {
@@ -725,6 +791,9 @@ export default function CampaignPendingCallsTab({
           : selectedDisposition
           ? "contacted"
           : "contacted";
+
+      const nextAssignedTo =
+        isAgentLike && profile?.id ? profile.id : lead.assigned_to || null;
 
       const existingCustom = getCustomFields(lead);
       const existingHistory = getInteractionHistory(lead);
@@ -797,6 +866,7 @@ export default function CampaignPendingCallsTab({
         phone: canEditPrimaryPhone
           ? primaryPhoneVal.trim() || lead.phone
           : lead.phone,
+        assigned_to: nextAssignedTo,
         status: nextStatus,
         disposition:
           mode === "save"
@@ -841,35 +911,38 @@ export default function CampaignPendingCallsTab({
 
       onPatchLeads?.([lead.id], patchPayload);
 
-      const currentIdx = filteredPendingLeads.findIndex((l) => l.id === lead.id);
-      const remaining = filteredPendingLeads.filter((l) => l.id !== lead.id);
+      const currentIdx = filteredSessionLeads.findIndex((l) => l.id === lead.id);
+      const remaining = filteredSessionLeads.filter((l) => l.id !== lead.id);
+
+      const displayLabel =
+        patchPayload.name ||
+        (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone);
 
       if (mode === "save") {
         onNotify?.(
-          `Saved call for ${
-            patchPayload.name ||
-            (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone)
-          }.`
+          stopAfterSave
+            ? `Saved and stopped calling session after "${displayLabel}".`
+            : `Saved call for "${displayLabel}". Moving to next lead...`
         );
-        if (remaining.length > 0) {
-          const nextLead =
-            remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
-          hydrateLeadWorkspace(nextLead);
+        if (stopAfterSave) {
+          exitCallingSession();
+        } else if (remaining.length > 0) {
+          const nextLead = await ensureAgentAllocationIfNeeded(remaining[0]);
+          hydrateLeadWorkspace(nextLead || remaining[0]);
         } else {
-          setCallingActive(false);
-          setActiveCallLeadId(null);
-          setHydratedLeadId(null);
+          onNotify?.("All pending leads in this calling session are completed.");
+          exitCallingSession();
         }
       } else {
-        onNotify?.(
-          `Skipped ${
-            patchPayload.name ||
-            (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone)
-          }.`
-        );
-        if (filteredPendingLeads.length > 1) {
-          const nextIdx = (currentIdx + 1) % filteredPendingLeads.length;
-          hydrateLeadWorkspace(filteredPendingLeads[nextIdx]);
+        onNotify?.(`Skipped "${displayLabel}". Moving to next lead...`);
+        if (filteredSessionLeads.length > 1) {
+          const nextIdx = (currentIdx + 1) % filteredSessionLeads.length;
+          const nextLead = await ensureAgentAllocationIfNeeded(
+            filteredSessionLeads[nextIdx]
+          );
+          hydrateLeadWorkspace(nextLead || filteredSessionLeads[nextIdx]);
+        } else {
+          exitCallingSession();
         }
       }
 
@@ -880,14 +953,14 @@ export default function CampaignPendingCallsTab({
     }
   }
 
-  if (callingActive && activeCallLead) {
-    const currentIndex = filteredPendingLeads.findIndex(
+  if (sessionActive && activeCallLead) {
+    const currentIndex = filteredSessionLeads.findIndex(
       (l) => l.id === activeCallLead.id
     );
     const positionLabel =
       currentIndex >= 0
-        ? `Lead ${currentIndex + 1} of ${filteredPendingLeads.length}`
-        : `Active Lead`;
+        ? `Call ${currentIndex + 1} of ${filteredSessionLeads.length}`
+        : `Active Call`;
     const existingCustom = getCustomFields(activeCallLead);
     const savedFormData = getSavedFormDataMap(activeCallLead);
     const allHistory = getInteractionHistory(activeCallLead);
@@ -913,16 +986,12 @@ export default function CampaignPendingCallsTab({
           }}
         >
           <div>
-            Calling Queue · <strong>{positionLabel}</strong> (
-            {filteredPendingLeads.length} pending in view)
+            Continuous Calling Session · <strong>{positionLabel}</strong> (
+            {filteredSessionLeads.length} remaining in queue)
           </div>
           <button
             type="button"
-            onClick={() => {
-              setCallingActive(false);
-              setActiveCallLeadId(null);
-              setHydratedLeadId(null);
-            }}
+            onClick={exitCallingSession}
             style={{
               padding: "5px 11px",
               borderRadius: 7,
@@ -933,7 +1002,7 @@ export default function CampaignPendingCallsTab({
               cursor: "pointer",
             }}
           >
-            ← Back to Pending Calls List
+            Cancel Session
           </button>
         </div>
 
@@ -2096,7 +2165,7 @@ export default function CampaignPendingCallsTab({
             <button
               type="button"
               disabled={savingCall}
-              onClick={() => persistLeadCallUpdate(activeCallLead, "save")}
+              onClick={() => persistLeadCallUpdate(activeCallLead, "save", false)}
               style={{
                 padding: "7px 16px",
                 borderRadius: 6,
@@ -2108,13 +2177,31 @@ export default function CampaignPendingCallsTab({
                 cursor: "pointer",
               }}
             >
-              {savingCall ? "Saving..." : "Save"}
+              {savingCall ? "Saving..." : "Save & Next"}
             </button>
 
             <button
               type="button"
               disabled={savingCall}
-              onClick={() => persistLeadCallUpdate(activeCallLead, "skip")}
+              onClick={() => persistLeadCallUpdate(activeCallLead, "save", true)}
+              style={{
+                padding: "7px 14px",
+                borderRadius: 6,
+                border: "1px solid #0f766e",
+                background: "#f0fdfa",
+                color: "#0f766e",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              Save &amp; Stop
+            </button>
+
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={() => persistLeadCallUpdate(activeCallLead, "skip", false)}
               style={{
                 padding: "7px 14px",
                 borderRadius: 6,
@@ -2126,13 +2213,36 @@ export default function CampaignPendingCallsTab({
                 cursor: "pointer",
               }}
             >
-              Skip
+              Skip &amp; Next
+            </button>
+
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={exitCallingSession}
+              style={{
+                padding: "7px 14px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#475569",
+                fontWeight: 600,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              Cancel
             </button>
           </div>
         </div>
       </section>
     );
   }
+
+  const sessionCount =
+    filteredSessionLeads.length > 0
+      ? filteredSessionLeads.length
+      : allPendingLeads.length;
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
@@ -2158,40 +2268,34 @@ export default function CampaignPendingCallsTab({
               color: "#0f172a",
             }}
           >
-            Pending Calls Queue — {campaign?.name || "Campaign"}
+            Continuous Calling Session — {campaign?.name || "Campaign"}
           </h3>
           <div style={{ fontSize: 12, color: "#64748b" }}>
             {counts.total} pending ({counts.followUps} follow-ups,{" "}
-            {counts.overdue} overdue, {counts.fresh} fresh).
+            {counts.overdue} due/overdue, {counts.fresh} fresh
+            {counts.unassignedFresh > 0
+              ? `, ${counts.unassignedFresh} unassigned fresh`
+              : ""}
+            ). Use <strong>Prospect Browse</strong> for manual preview calling.
           </div>
         </div>
 
         <button
           type="button"
-          onClick={() => handleStartCallingQueue(null)}
-          disabled={filteredPendingLeads.length === 0 && allPendingLeads.length === 0}
+          onClick={handleStartCallingSession}
+          disabled={sessionCount === 0}
           style={{
             padding: "8px 16px",
             borderRadius: 8,
             border: "1px solid #15803d",
-            background:
-              filteredPendingLeads.length === 0 && allPendingLeads.length === 0
-                ? "#94a3b8"
-                : "#16a34a",
+            background: sessionCount === 0 ? "#94a3b8" : "#16a34a",
             color: "#ffffff",
             fontWeight: 700,
             fontSize: 13,
-            cursor:
-              filteredPendingLeads.length === 0 && allPendingLeads.length === 0
-                ? "not-allowed"
-                : "pointer",
+            cursor: sessionCount === 0 ? "not-allowed" : "pointer",
           }}
         >
-          Start Calling (
-          {filteredPendingLeads.length > 0
-            ? filteredPendingLeads.length
-            : allPendingLeads.length}
-          )
+          Start Calling ({sessionCount})
         </button>
       </div>
 
@@ -2201,56 +2305,84 @@ export default function CampaignPendingCallsTab({
           borderRadius: 10,
           border: "1px solid #e2e8f0",
           background: "#f8fafc",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
+          display: "grid",
           gap: 10,
         }}
       >
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {[
-            { id: "all", label: `All (${counts.total})` },
-            { id: "follow_up", label: `Follow-Ups (${counts.followUps})` },
-            { id: "overdue", label: `Overdue (${counts.overdue})` },
-            { id: "fresh", label: `Fresh (${counts.fresh})` },
-          ].map((pill) => {
-            const active = queueFilter === pill.id;
-            return (
-              <button
-                key={pill.id}
-                type="button"
-                onClick={() => setQueueFilter(pill.id)}
-                style={{
-                  padding: "6px 12px",
-                  borderRadius: 999,
-                  border: active ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
-                  background: active ? "#2563eb" : "#ffffff",
-                  color: active ? "#ffffff" : "#334155",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                {pill.label}
-              </button>
-            );
-          })}
-        </div>
-
         <div
           style={{
             display: "flex",
-            gap: 8,
-            flexWrap: "wrap",
+            justifyContent: "space-between",
             alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
           }}
         >
-          {!isAgentLike && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {[
+              { id: "all", label: `All (${counts.total})` },
+              { id: "follow_up", label: `Follow-Ups (${counts.followUps})` },
+              { id: "overdue", label: `Due / Overdue (${counts.overdue})` },
+              { id: "fresh", label: `Fresh (${counts.fresh})` },
+            ].map((pill) => {
+              const active = queueFilter === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setQueueFilter(pill.id)}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 999,
+                    border: active ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+                    background: active ? "#2563eb" : "#ffffff",
+                    color: active ? "#ffffff" : "#334155",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              alignItems: "center",
+            }}
+          >
+            {!isAgentLike && (
+              <select
+                aria-label="Filter by handler"
+                value={selectedAssigneeFilter}
+                onChange={(e) => setSelectedAssigneeFilter(e.target.value)}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 12,
+                }}
+              >
+                <option value="all">All Handlers</option>
+                <option value="__unassigned__">Unassigned</option>
+                {(teamUsers || []).map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.full_name || u.email}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
-              aria-label="Filter by handler"
-              value={selectedAssigneeFilter}
-              onChange={(e) => setSelectedAssigneeFilter(e.target.value)}
+              aria-label="Filter by disposition"
+              value={selectedDispositionFilter}
+              onChange={(e) => setSelectedDispositionFilter(e.target.value)}
               style={{
                 padding: "6px 10px",
                 borderRadius: 7,
@@ -2259,228 +2391,91 @@ export default function CampaignPendingCallsTab({
                 fontSize: 12,
               }}
             >
-              <option value="all">All Handlers</option>
-              <option value="__unassigned__">Unassigned</option>
-              {(teamUsers || []).map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.full_name || u.email}
+              <option value="all">All Dispositions</option>
+              <option value="__none__">No Disposition</option>
+              {campaignDispositions.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.name}
                 </option>
               ))}
             </select>
-          )}
 
-          <select
-            aria-label="Filter by disposition"
-            value={selectedDispositionFilter}
-            onChange={(e) => setSelectedDispositionFilter(e.target.value)}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12,
-            }}
-          >
-            <option value="all">All Dispositions</option>
-            <option value="__none__">No Disposition</option>
-            {campaignDispositions.map((d) => (
-              <option key={d.name} value={d.name}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by upload type"
-            value={selectedUploadTypeFilter}
-            onChange={(e) => setSelectedUploadTypeFilter(e.target.value)}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12,
-            }}
-          >
-            <option value="all">All Upload Types</option>
-            <option value="CSV">CSV</option>
-            <option value="API">API</option>
-            <option value="Manual">Manual</option>
-          </select>
-
-          <input
-            type="search"
-            placeholder="Search name, phone, disposition..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12,
-              minWidth: 190,
-            }}
-          />
-        </div>
-      </div>
-
-      <div
-        style={{
-          overflowX: "auto",
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#ffffff",
-        }}
-      >
-        <table
-          border="1"
-          cellPadding="8"
-          style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
-        >
-          <thead>
-            <tr
+            <select
+              aria-label="Filter by upload type"
+              value={selectedUploadTypeFilter}
+              onChange={(e) => setSelectedUploadTypeFilter(e.target.value)}
               style={{
-                background: "#f8fafc",
-                textAlign: "left",
-                color: "#0f172a",
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12,
               }}
             >
-              <th>Customer</th>
-              <th>Phone</th>
-              <th>Queue Type</th>
-              <th>Follow-Up Time</th>
-              <th>Disposition</th>
-              {!isAgentLike && <th>Assigned To</th>}
-              <th style={{ textAlign: "center" }}>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredPendingLeads.map((lead) => {
-              const followUp = isFollowUpLead(lead);
-              const isOverdue =
-                Boolean(lead.follow_up_at) &&
-                new Date(lead.follow_up_at).getTime() <= nowTick;
-              const handler = userById[lead.assigned_to];
-              const secDisp = getSecondaryDisposition(lead);
+              <option value="all">All Upload Types</option>
+              <option value="CSV">CSV</option>
+              <option value="API">API</option>
+              <option value="Manual">Manual</option>
+            </select>
 
+            <input
+              type="search"
+              placeholder="Search name, phone, disposition..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12,
+                minWidth: 190,
+              }}
+            />
+          </div>
+        </div>
+
+        {displayedCustomFields.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              alignItems: "center",
+              paddingTop: 4,
+              borderTop: "1px dashed #cbd5e1",
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 700, color: "#475569" }}>
+              Custom Field Filters:
+            </span>
+            {displayedCustomFields.slice(0, 4).map((cf, idx) => {
+              const key = cf.field_key || cf.key || `cf_${idx}`;
               return (
-                <tr key={lead.id}>
-                  <td>
-                    <strong>{lead.name || "—"}</strong>
-                  </td>
-                  <td>
-                    <strong>
-                      {hidePhoneNumbers
-                        ? maskPhone(lead.phone)
-                        : lead.phone || "—"}
-                    </strong>
-                  </td>
-                  <td>
-                    <span
-                      style={{
-                        display: "inline-block",
-                        padding: "2px 8px",
-                        borderRadius: 999,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        background: followUp
-                          ? isOverdue
-                            ? "#fee2e2"
-                            : "#fef3c7"
-                          : "#e0f2fe",
-                        color: followUp
-                          ? isOverdue
-                            ? "#991b1b"
-                            : "#92400e"
-                          : "#075985",
-                      }}
-                    >
-                      {followUp
-                        ? isOverdue
-                          ? "Overdue Follow-Up"
-                          : "Follow-Up"
-                        : "Fresh Lead"}
-                    </span>
-                  </td>
-                  <td>
-                    {lead.follow_up_at ? (
-                      <span
-                        style={{
-                          color: isOverdue ? "#b91c1c" : "#0f172a",
-                          fontWeight: isOverdue ? 700 : 500,
-                        }}
-                      >
-                        {new Date(lead.follow_up_at).toLocaleString()}
-                      </span>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
-                  <td>
-                    <div>{lead.disposition || "—"}</div>
-                    {secDisp && (
-                      <div
-                        style={{
-                          marginTop: 2,
-                          display: "inline-block",
-                          padding: "1px 7px",
-                          borderRadius: 999,
-                          fontSize: 11,
-                          fontWeight: 700,
-                          background: "#eef2ff",
-                          color: "#3730a3",
-                        }}
-                      >
-                        {secDisp}
-                      </div>
-                    )}
-                  </td>
-                  {!isAgentLike && (
-                    <td>
-                      {handler ? (
-                        <span>
-                          {handler.full_name || handler.email}
-                          {handler.user_id ? ` (${handler.user_id})` : ""}
-                        </span>
-                      ) : (
-                        <span style={{ color: "#64748b" }}>Unassigned</span>
-                      )}
-                    </td>
-                  )}
-                  <td style={{ textAlign: "center" }}>
-                    <button
-                      type="button"
-                      onClick={() => handleStartCallingQueue(lead)}
-                      style={{
-                        padding: "5px 12px",
-                        borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Call
-                    </button>
-                  </td>
-                </tr>
+                <input
+                  key={cf.id || key}
+                  type="text"
+                  placeholder={cf.label || key}
+                  value={customFieldFilters[key] || ""}
+                  onChange={(e) =>
+                    setCustomFieldFilters((prev) => ({
+                      ...prev,
+                      [key]: e.target.value,
+                    }))
+                  }
+                  style={{
+                    padding: "5px 9px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                    fontSize: 12,
+                    minWidth: 140,
+                  }}
+                />
               );
             })}
-            {filteredPendingLeads.length === 0 && (
-              <tr>
-                <td
-                  colSpan={isAgentLike ? "6" : "7"}
-                  style={{ color: "#64748b", padding: 18, textAlign: "center" }}
-                >
-                  No pending calls match the selected filter.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+          </div>
+        )}
       </div>
     </section>
   );
