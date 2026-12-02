@@ -338,12 +338,9 @@ export default function CampaignPendingCallsTab({
   const allPendingLeads = useMemo(() => {
     return (campaignLeads || []).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
-      if (isAgentLike && profile?.id && lead.assigned_to && String(lead.assigned_to) !== String(profile.id)) {
-        return false;
-      }
       return isPendingCallLead(lead, nowTick);
     });
-  }, [campaignLeads, isAgentLike, profile?.id, nowTick]);
+  }, [campaignLeads, nowTick]);
 
   const counts = useMemo(() => {
     let followUps = 0;
