@@ -32,6 +32,8 @@ const STD_KEYS = new Set([
   "user_id",
   "status",
   "disposition",
+  "secondary_disposition",
+  "sub_disposition",
   "source",
   "project_id",
   "campaign_id",
@@ -190,7 +192,6 @@ export async function GET(req) {
 
     const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
 
-    // Campaigns where the user OR any descendant is mapped as a campaign member
     const allowedProjectIds = new Set(
       (members || [])
         .filter(
@@ -216,7 +217,6 @@ export async function GET(req) {
       if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
         return true;
       }
-      // Unassigned leads in campaigns where caller or downline is a campaign member
       if (
         !l?.assigned_to &&
         l?.project_id &&
