@@ -1,3 +1,288 @@
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isUuid(val) {
+  return UUID_REGEX.test(String(val || "").trim());
+}
+
+function getSupabaseServer() {
+  const url =
+    process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || "";
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    "";
+  if (!url || !key) return null;
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function resolveKind(rawKind) {
+  const k = String(rawKind || "disposition").trim().toLowerCase();
+  if (k === "form" || k === "forms" || k === "campaign_form" || k === "campaign_forms") {
+    return "form";
+  }
+  if (
+    k === "field" ||
+    k === "fields" ||
+    k === "call_field" ||
+    k === "call_fields" ||
+    k === "custom_field"
+  ) {
+    return "field";
+  }
+  return "disposition";
+}
+
+function tableForKind(kind) {
+  if (kind === "form") return "campaign_forms";
+  if (kind === "field") return "call_fields";
+  return "dispositions";
+}
+
+function isMissingColumnError(err, colName) {
+  const msg = String(err?.message || "").toLowerCase();
+  return msg.includes(colName.toLowerCase()) && (msg.includes("column") || msg.includes("schema cache"));
+}
+
+async function queryByProjectOrCampaign(supabase, table, idVal) {
+  if (!idVal) {
+    return await supabase.from(table).select("*");
+  }
+
+  // Try matching project_id or campaign_id when both columns exist
+  let res = await supabase
+    .from(table)
+    .select("*")
+    .or(`project_id.eq.${idVal},campaign_id.eq.${idVal}`);
+
+  if (res.error && isMissingColumnError(res.error, "campaign_id")) {
+    res = await supabase.from(table).select("*").eq("project_id", idVal);
+  } else if (res.error && isMissingColumnError(res.error, "project_id")) {
+    res = await supabase.from(table).select("*").eq("campaign_id", idVal);
+  }
+
+  return res;
+}
+
+export async function GET(req) {
+  try {
+    const supabase = getSupabaseServer();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
+    }
+
+    const { searchParams } = new URL(req.url);
+    const projectId = String(
+      searchParams.get("project_id") || searchParams.get("campaign_id") || ""
+    ).trim();
+
+    const [dispRes, fieldRes, formRes] = await Promise.all([
+      queryByProjectOrCampaign(supabase, "dispositions", projectId),
+      queryByProjectOrCampaign(supabase, "call_fields", projectId),
+      queryByProjectOrCampaign(supabase, "campaign_forms", projectId),
+    ]);
+
+    const dispositions = dispRes.error ? [] : dispRes.data || [];
+    const call_fields = fieldRes.error ? [] : fieldRes.data || [];
+    const forms = formRes.error ? [] : formRes.data || [];
+
+    return NextResponse.json({
+      ok: true,
+      dispositions,
+      call_fields,
+      fields: call_fields,
+      forms,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to load call configuration." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req) {
+  try {
+    const supabase = getSupabaseServer();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const kind = resolveKind(body?.kind || body?.type);
+    const table = tableForKind(kind);
+    const projectId = String(body?.project_id || body?.campaign_id || "").trim() || null;
+    const tenantId = String(body?.tenant_id || "").trim() || null;
+
+    let payload = {};
+    if (kind === "disposition") {
+      const d = body?.disposition || body;
+      payload = {
+        name: String(d?.name || "").trim(),
+        secondary_options: Array.isArray(d?.secondary_options) ? d.secondary_options : [],
+        requires_followup: Boolean(d?.requires_followup),
+      };
+      if (isUuid(d?.id)) payload.id = d.id;
+    } else if (kind === "field") {
+      const f = body?.field || body?.call_field || body;
+      const label = String(f?.label || f?.name || "").trim();
+      const key = String(
+        f?.key ||
+          label
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_|_$/g, "") ||
+          `field_${Date.now()}`
+      ).trim();
+      payload = {
+        key,
+        label: label || key,
+        field_type: f?.field_type || "text",
+        options: Array.isArray(f?.options) ? f.options : [],
+        is_editable: f?.is_editable !== false,
+        is_displayed: f?.is_displayed !== false,
+      };
+      if (isUuid(f?.id)) payload.id = f.id;
+    } else if (kind === "form") {
+      const fm = body?.form || body;
+      payload = {
+        name: String(fm?.name || "").trim(),
+        linked_dispositions: Array.isArray(fm?.linked_dispositions)
+          ? fm.linked_dispositions
+          : [],
+        fields: Array.isArray(fm?.fields) ? fm.fields : [],
+      };
+      if (isUuid(fm?.id)) payload.id = fm.id;
+    }
+
+    if (projectId && isUuid(projectId)) {
+      payload.project_id = projectId;
+      payload.campaign_id = projectId;
+    }
+    if (tenantId && isUuid(tenantId)) {
+      payload.tenant_id = tenantId;
+    }
+
+    let { data, error } = await supabase.from(table).insert(payload).select().single();
+
+    // Retry without campaign_id or project_id if one of those columns doesn't exist in the table
+    if (error && isMissingColumnError(error, "campaign_id")) {
+      const { campaign_id: _c, ...rest } = payload;
+      ({ data, error } = await supabase.from(table).insert(rest).select().single());
+    } else if (error && isMissingColumnError(error, "project_id")) {
+      const { project_id: _p, ...rest } = payload;
+      ({ data, error } = await supabase.from(table).insert(rest).select().single());
+    }
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    return NextResponse.json({ ok: true, id: data?.id, item: data, data });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to create call configuration." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(req) {
+  try {
+    const supabase = getSupabaseServer();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const kind = resolveKind(body?.kind || body?.type);
+    const table = tableForKind(kind);
+    const id = String(
+      body?.id ||
+        body?.form_id ||
+        body?.field_id ||
+        body?.disposition_id ||
+        body?.disposition?.id ||
+        body?.field?.id ||
+        body?.form?.id ||
+        ""
+    ).trim();
+
+    if (!id) {
+      return NextResponse.json({ error: "Record id is required to update." }, { status: 400 });
+    }
+
+    if (!isUuid(id)) {
+      return NextResponse.json({ ok: true, id, local_only: true });
+    }
+
+    let updates = {};
+    if (kind === "disposition") {
+      const d = body?.disposition || body;
+      updates = {
+        ...(d?.name !== undefined ? { name: String(d.name).trim() } : {}),
+        ...(d?.secondary_options !== undefined
+          ? { secondary_options: d.secondary_options }
+          : {}),
+        ...(d?.requires_followup !== undefined
+          ? { requires_followup: Boolean(d.requires_followup) }
+          : {}),
+      };
+    } else if (kind === "field") {
+      const f = body?.field || body?.call_field || body;
+      updates = {
+        ...(f?.label !== undefined ? { label: String(f.label).trim() } : {}),
+        ...(f?.key !== undefined ? { key: String(f.key).trim() } : {}),
+        ...(f?.field_type !== undefined ? { field_type: f.field_type } : {}),
+        ...(f?.options !== undefined ? { options: f.options } : {}),
+        ...(f?.is_editable !== undefined ? { is_editable: Boolean(f.is_editable) } : {}),
+        ...(f?.is_displayed !== undefined ? { is_displayed: Boolean(f.is_displayed) } : {}),
+      };
+    } else if (kind === "form") {
+      const fm = body?.form || body;
+      updates = {
+        ...(fm?.name !== undefined ? { name: String(fm.name).trim() } : {}),
+        ...(fm?.linked_dispositions !== undefined
+          ? { linked_dispositions: fm.linked_dispositions }
+          : {}),
+        ...(fm?.fields !== undefined ? { fields: fm.fields } : {}),
+      };
+    }
+
+    const { data, error } = await supabase
+      .from(table)
+      .update(updates)
+      .eq("id", id)
+      .select()
+      .single();
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    return NextResponse.json({ ok: true, id: data?.id, item: data, data });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to update call configuration." },
+      { status: 500 }
+    );
+  }
+}
+
 export async function DELETE(req) {
   try {
     const supabase = getSupabaseServer();
@@ -16,8 +301,14 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const kind = body?.kind || body?.type || searchParams.get("kind") || "disposition";
-    const id = String(body?.id || searchParams.get("id") || "").trim();
+    const kind = resolveKind(body?.kind || body?.type || searchParams.get("kind") || searchParams.get("type") || "disposition");
+    const id = String(
+      body?.id ||
+        body?.form_id ||
+        searchParams.get("id") ||
+        searchParams.get("form_id") ||
+        ""
+    ).trim();
 
     if (!id) {
       return NextResponse.json({ error: "Record id is required to delete." }, { status: 400 });
@@ -27,12 +318,7 @@ export async function DELETE(req) {
       return NextResponse.json({ ok: true, deleted_id: id, local_only: true });
     }
 
-    const table =
-      kind === "form"
-        ? "campaign_forms"
-        : kind === "call_field" || kind === "field"
-        ? "call_fields"
-        : "dispositions";
+    const table = tableForKind(kind);
 
     const { error } = await supabase.from(table).delete().eq("id", id);
     if (error) {
