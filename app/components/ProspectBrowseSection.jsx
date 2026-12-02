@@ -267,6 +267,17 @@ const filterGroupHeaderStyle = {
   cursor: "pointer",
 };
 
+const stickyThStyle = {
+  position: "sticky",
+  top: 0,
+  zIndex: 2,
+  background: "#f8fafc",
+  color: "#0f172a",
+  fontWeight: 700,
+  fontSize: 12,
+  letterSpacing: "0.01em",
+};
+
 export default function ProspectBrowseSection({
   session,
   profile,
@@ -295,8 +306,8 @@ export default function ProspectBrowseSection({
   const isTenantAdmin = isTenantAdminRole(profile?.role);
   const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
   const canTransfer = useMemo(
-    () => canRoleTransferLeads(profile?.role),
-    [profile?.role]
+    () => isTenantAdmin || canRoleTransferLeads(profile?.role),
+    [isTenantAdmin, profile?.role]
   );
 
   const canEditPrimaryPhoneBase =
@@ -620,7 +631,9 @@ export default function ProspectBrowseSection({
     const sourceList = Array.isArray(eligibleAssignees)
       ? eligibleAssignees
       : teamUsers || [];
-    return sourceList.filter((u) => canRoleBeAllocatedLeads(u?.role));
+    return sourceList.filter(
+      (u) => !isTenantAdminRole(u?.role) && canRoleBeAllocatedLeads(u?.role)
+    );
   }, [eligibleAssignees, teamUsers]);
 
   const otherFieldOptions = useMemo(() => {
@@ -1209,7 +1222,7 @@ export default function ProspectBrowseSection({
     try {
       if (bulkAction === "assign") {
         if (!canTransfer) {
-          onNotify?.("Tenant Admin cannot transfer or assign leads.");
+          onNotify?.("You are not authorized to transfer or assign leads.");
           return;
         }
         const chosenUser = bulkAssigneeId ? userById[bulkAssigneeId] : null;
@@ -3455,9 +3468,9 @@ export default function ProspectBrowseSection({
           style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
         >
           <thead>
-            <tr style={{ background: "#f8fafc", textAlign: "left", color: "#0f172a" }}>
+            <tr style={{ textAlign: "left" }}>
               {!isAgent && (
-                <th style={{ width: 38, textAlign: "center" }}>
+                <th style={{ ...stickyThStyle, width: 38, textAlign: "center" }}>
                   <input
                     type="checkbox"
                     aria-label="Select all visible prospects"
@@ -3467,15 +3480,15 @@ export default function ProspectBrowseSection({
                   />
                 </th>
               )}
-              <th>Customer</th>
-              <th>Phone</th>
-              <th>Amount</th>
-              <th>Remark</th>
-              <th>Serial</th>
-              <th>Assigned To</th>
-              <th>Status</th>
-              <th>Disposition</th>
-              <th style={{ textAlign: "center" }}>Actions</th>
+              <th style={stickyThStyle}>Customer</th>
+              <th style={stickyThStyle}>Phone</th>
+              <th style={stickyThStyle}>Amount</th>
+              <th style={stickyThStyle}>Remark</th>
+              <th style={stickyThStyle}>Serial</th>
+              <th style={stickyThStyle}>Assigned To</th>
+              <th style={stickyThStyle}>Status</th>
+              <th style={stickyThStyle}>Disposition</th>
+              <th style={{ ...stickyThStyle, textAlign: "center" }}>Actions</th>
             </tr>
           </thead>
           <tbody>
