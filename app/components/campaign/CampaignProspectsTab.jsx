@@ -6,6 +6,7 @@ import {
   buildLeadCsvSample,
   getTenantSampleUserIds,
 } from "@/lib/leadSampleHelpers";
+import { canRoleBeAllocatedLeads } from "@/lib/hierarchy";
 
 function toKey(raw) {
   return String(raw || "")
@@ -28,7 +29,9 @@ function getDigits(val) {
 }
 
 function buildDefaultTwoLeadPayload(teamUsers = []) {
-  const safeUsers = Array.isArray(teamUsers) ? teamUsers : [];
+  const safeUsers = Array.isArray(teamUsers)
+    ? teamUsers.filter((u) => canRoleBeAllocatedLeads(u?.role))
+    : [];
   const { firstUserId, secondUserId } = getTenantSampleUserIds(safeUsers);
   return JSON.stringify(
     {
@@ -148,7 +151,13 @@ export default function CampaignProspectsTab({
   onReloadAll,
   onNotify,
 }) {
-  const safeTeamUsers = Array.isArray(teamUsers) ? teamUsers : [];
+  const safeTeamUsers = useMemo(
+    () =>
+      (Array.isArray(teamUsers) ? teamUsers : []).filter((u) =>
+        canRoleBeAllocatedLeads(u?.role)
+      ),
+    [teamUsers]
+  );
   const safeCallFields = Array.isArray(callFields) ? callFields : [];
   const safeCampaignLeads = Array.isArray(campaignLeads) ? campaignLeads : [];
   const campaignName = campaign?.name || "Campaign";
@@ -1487,3 +1496,4 @@ export default function CampaignProspectsTab({
     </div>
   );
 }
+
