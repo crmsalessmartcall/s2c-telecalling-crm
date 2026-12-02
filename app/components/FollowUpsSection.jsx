@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { canRoleMakeCalls, isTenantAdminRole } from "@/lib/hierarchy";
 
 function maskPhone(phone) {
   const raw = String(phone || "");
@@ -9,6 +10,16 @@ function maskPhone(phone) {
   const digits = raw.replace(/\D/g, "");
   if (digits.length <= 4) return "****";
   return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function toLocalDateTimeInputValue(dateVal) {
+  if (!dateVal) return "";
+  const d = new Date(dateVal);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
 }
 
 function getTimingBadge(followUpAt, nowMs = Date.now()) {
@@ -43,6 +54,9 @@ export default function FollowUpsSection({
   onNotify,
   onDialLead,
 }) {
+  const isTenantAdmin = isTenantAdminRole(profile?.role);
+  const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
+
   const [projectFilter, setProjectFilter] = useState("");
   const [timingFilter, setTimingFilter] = useState("all");
   const [dispositionFilter, setDispositionFilter] = useState("all");
@@ -59,6 +73,12 @@ export default function FollowUpsSection({
   const [nextFollowUpAt, setNextFollowUpAt] = useState("");
   const [formResponses, setFormResponses] = useState({});
   const [savingId, setSavingId] = useState(null);
+
+  const [editingLeadId, setEditingLeadId] = useState(null);
+  const [editName, setEditName] = useState("");
+  const [editDisposition, setEditDisposition] = useState("");
+  const [editFollowUpAt, setEditFollowUpAt] = useState("");
+  const [editNotes, setEditNotes] = useState("");
 
   const userById = useMemo(() => {
     const map = {};
@@ -172,18 +192,24 @@ export default function FollowUpsSection({
   ]);
 
   const activeCallLead = useMemo(() => {
-    if (!activeCallLeadId) return null;
+    if (!activeCallLeadId || !canCall) return null;
     return (leads || []).find((l) => String(l.id) === String(activeCallLeadId)) || null;
-  }, [leads, activeCallLeadId]);
+  }, [leads, activeCallLeadId, canCall]);
+
+  const editingLead = useMemo(() => {
+    if (!editingLeadId) return null;
+    return (leads || []).find((l) => String(l.id) === String(editingLeadId)) || null;
+  }, [leads, editingLeadId]);
 
   const campaignDispositions = useMemo(() => {
-    if (!activeCallLead) return dispositions || [];
-    const pid = activeCallLead.project_id || activeCallLead.campaign_id;
+    const targetLead = activeCallLead || editingLead;
+    if (!targetLead) return dispositions || [];
+    const pid = targetLead.project_id || targetLead.campaign_id;
     const scoped = (dispositions || []).filter(
       (d) => !d.project_id || String(d.project_id) === String(pid)
     );
     return scoped.length > 0 ? scoped : dispositions || [];
-  }, [activeCallLead, dispositions]);
+  }, [activeCallLead, editingLead, dispositions]);
 
   const selectedDispositionObj = useMemo(() => {
     return (
@@ -219,7 +245,8 @@ export default function FollowUpsSection({
   }, [activeCallLead, callFields]);
 
   function openSinglePageCallView(lead) {
-    if (!lead) return;
+    if (!lead || !canCall || isTenantAdmin) return;
+    setEditingLeadId(null);
     setActiveCallLeadId(lead.id);
     setCallDisposition(lead.disposition || "");
     setCallSubDisposition(lead.sub_disposition || lead.secondary_disposition || "");
@@ -240,6 +267,66 @@ export default function FollowUpsSection({
     setFormResponses({});
   }
 
+  function openEditFollowUpView(lead) {
+    if (!lead) return;
+    setActiveCallLeadId(null);
+    setEditingLeadId(lead.id);
+    setEditName(lead.name || "");
+    setEditDisposition(lead.disposition || "");
+    setEditFollowUpAt(toLocalDateTimeInputValue(lead.follow_up_at));
+    setEditNotes(lead.notes || "");
+  }
+
+  function closeEditFollowUpView() {
+    setEditingLeadId(null);
+    setEditName("");
+    setEditDisposition("");
+    setEditFollowUpAt("");
+    setEditNotes("");
+  }
+
+  async function handleSaveFollowUpEdit(e) {
+    e.preventDefault();
+    if (!editingLead?.id) return;
+    setSavingId(editingLead.id);
+    try {
+      const payload = {
+        lead_id: editingLead.id,
+        id: editingLead.id,
+        name: editName.trim() || editingLead.name,
+        disposition: editDisposition || null,
+        notes: editNotes,
+        follow_up_at: editFollowUpAt
+          ? new Date(editFollowUpAt).toISOString()
+          : null,
+        status: editFollowUpAt ? "follow_up" : editingLead.status || "contacted",
+        tenant_id:
+          profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+      };
+
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/leads", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to update follow-up.");
+          return;
+        }
+      }
+
+      onNotify?.(`Updated follow-up for ${payload.name || editingLead.phone}.`);
+      await onReload?.();
+      closeEditFollowUpView();
+    } finally {
+      setSavingId(null);
+    }
+  }
+
   function toggleHideLead(leadId) {
     if (!leadId) return;
     setHiddenLeadIds((prev) => {
@@ -251,7 +338,7 @@ export default function FollowUpsSection({
   }
 
   async function handleSaveCallDiscussion(lead, { markCompleted = false } = {}) {
-    if (!lead?.id) return;
+    if (!lead?.id || !canCall) return;
     setSavingId(lead.id);
     try {
       const hasFollowUpDate = Boolean(nextFollowUpAt);
@@ -339,7 +426,176 @@ export default function FollowUpsSection({
     }
   }
 
-  if (activeCallLead) {
+  if (editingLead) {
+    const hidePhone = Boolean(projectById[editingLead.project_id]?.hide_phone_numbers);
+    return (
+      <section style={{ display: "grid", gap: 14 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+            paddingBottom: 10,
+            borderBottom: "1px solid #e2e8f0",
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+              Edit Follow-Up — {editingLead.name || (hidePhone ? maskPhone(editingLead.phone) : editingLead.phone)}
+            </h3>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Campaign: <strong>{projectNameById[editingLead.project_id] || "—"}</strong> · Phone:{" "}
+              <strong>{hidePhone ? maskPhone(editingLead.phone) : editingLead.phone || "—"}</strong>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={closeEditFollowUpView}
+            style={{
+              padding: "7px 12px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              color: "#0f172a",
+              fontWeight: 600,
+              fontSize: 12.5,
+              cursor: "pointer",
+            }}
+          >
+            ← Back to Follow-Ups
+          </button>
+        </div>
+
+        <form
+          onSubmit={handleSaveFollowUpEdit}
+          style={{
+            padding: 16,
+            borderRadius: 10,
+            border: "1px solid #e2e8f0",
+            background: "#ffffff",
+            display: "grid",
+            gap: 12,
+          }}
+        >
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+              gap: 12,
+            }}
+          >
+            <label style={{ display: "grid", gap: 4, fontSize: 12.5, fontWeight: 600, color: "#334155" }}>
+              <span>Lead Name</span>
+              <input
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 13,
+                }}
+              />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12.5, fontWeight: 600, color: "#334155" }}>
+              <span>Disposition</span>
+              <select
+                value={editDisposition}
+                onChange={(e) => setEditDisposition(e.target.value)}
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 13,
+                }}
+              >
+                <option value="">No Disposition</option>
+                {campaignDispositions.map((d) => (
+                  <option key={d.id || d.name} value={d.name}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: 12.5, fontWeight: 600, color: "#334155" }}>
+              <span>Follow-Up Date &amp; Time</span>
+              <input
+                type="datetime-local"
+                value={editFollowUpAt}
+                onChange={(e) => setEditFollowUpAt(e.target.value)}
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 13,
+                }}
+              />
+            </label>
+          </div>
+
+          <label style={{ display: "grid", gap: 4, fontSize: 12.5, fontWeight: 600, color: "#334155" }}>
+            <span>Notes / Comment</span>
+            <textarea
+              rows={3}
+              value={editNotes}
+              onChange={(e) => setEditNotes(e.target.value)}
+              style={{
+                padding: "8px 10px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                fontSize: 13,
+                fontFamily: "inherit",
+              }}
+            />
+          </label>
+
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={closeEditFollowUpView}
+              style={{
+                padding: "8px 14px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#334155",
+                fontWeight: 600,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingId === editingLead.id}
+              style={{
+                padding: "8px 16px",
+                borderRadius: 8,
+                border: "1px solid #047857",
+                background: "#059669",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              {savingId === editingLead.id ? "Saving..." : "Save Changes"}
+            </button>
+          </div>
+        </form>
+      </section>
+    );
+  }
+
+  if (activeCallLead && canCall) {
     const hidePhone = Boolean(projectById[activeCallLead.project_id]?.hide_phone_numbers);
     const isLeadHidden = hiddenLeadIds.has(activeCallLead.id);
     const assignee = userById[activeCallLead.assigned_to];
@@ -1044,22 +1300,24 @@ export default function FollowUpsSection({
                   </td>
                   <td style={{ padding: "10px 12px" }}>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <button
-                        type="button"
-                        onClick={() => openSinglePageCallView(l)}
-                        style={{
-                          fontWeight: 700,
-                          padding: "6px 11px",
-                          borderRadius: 7,
-                          border: "1px solid #15803d",
-                          background: "#16a34a",
-                          color: "#ffffff",
-                          fontSize: 12,
-                          cursor: "pointer",
-                        }}
-                      >
-                        Call
-                      </button>
+                      {canCall && !isTenantAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => openSinglePageCallView(l)}
+                          style={{
+                            fontWeight: 700,
+                            padding: "6px 11px",
+                            borderRadius: 7,
+                            border: "1px solid #15803d",
+                            background: "#16a34a",
+                            color: "#ffffff",
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Call
+                        </button>
+                      )}
 
                       <button
                         type="button"
@@ -1077,6 +1335,23 @@ export default function FollowUpsSection({
                         }}
                       >
                         {savingId === l.id ? "Saving..." : "Complete"}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openEditFollowUpView(l)}
+                        style={{
+                          padding: "6px 10px",
+                          borderRadius: 7,
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          color: "#0f172a",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Edit
                       </button>
 
                       <button
