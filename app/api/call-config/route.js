@@ -45,6 +45,19 @@ function normalizeSecondaryList(raw, fallbackRaw) {
   return [];
 }
 
+function normalizeOptionsList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item || "").trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 function normalizeFormRecord(row) {
   if (!row) return null;
   const cid = row.campaign_id || row.project_id || null;
@@ -71,6 +84,19 @@ function normalizeDispositionRecord(row) {
     project_id: cid,
     secondary_options: list,
     sub_dispositions: list,
+  };
+}
+
+function normalizeFieldRecord(row) {
+  if (!row) return null;
+  const cid = row.campaign_id || row.project_id || null;
+  return {
+    ...row,
+    campaign_id: cid,
+    project_id: cid,
+    options: normalizeOptionsList(row.options),
+    is_displayed: row.is_displayed !== false,
+    is_editable: row.is_editable !== false,
   };
 }
 
@@ -121,9 +147,13 @@ export async function GET(req) {
       .map(normalizeDispositionRecord)
       .filter(Boolean);
 
+    const callFieldsList = (fieldsRes.data || [])
+      .map(normalizeFieldRecord)
+      .filter(Boolean);
+
     return NextResponse.json({
       ok: true,
-      call_fields: fieldsRes.data || [],
+      call_fields: callFieldsList,
       dispositions: dispositionsList,
       forms: formsList,
     });
@@ -204,6 +234,7 @@ export async function POST(req) {
         label,
         field_key: fieldKey,
         field_type: body?.field_type || "text",
+        options: normalizeOptionsList(body?.options),
         is_displayed: body?.is_displayed !== false,
         is_editable: body?.is_editable !== false,
       };
@@ -218,7 +249,8 @@ export async function POST(req) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
 
-      return NextResponse.json({ ok: true, call_field: data, field: data }, { status: 201 });
+      const norm = normalizeFieldRecord(data);
+      return NextResponse.json({ ok: true, call_field: norm, field: norm }, { status: 201 });
     }
 
     const dispObj =
@@ -340,7 +372,21 @@ export async function PATCH(req) {
       }
       if ("is_editable" in body) patch.is_editable = Boolean(body.is_editable);
       if ("is_displayed" in body) patch.is_displayed = Boolean(body.is_displayed);
-      if ("label" in body) patch.label = String(body.label || "").trim();
+      if ("label" in body) {
+        const cleanLabel = String(body.label || "").trim();
+        if (cleanLabel) {
+          patch.label = cleanLabel;
+          patch.field_key = String(
+            body.field_key || cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_")
+          ).trim();
+        }
+      }
+      if ("field_type" in body && body.field_type) {
+        patch.field_type = String(body.field_type).trim();
+      }
+      if ("options" in body) {
+        patch.options = normalizeOptionsList(body.options);
+      }
 
       if (Object.keys(patch).length === 0) {
         return NextResponse.json(
@@ -360,7 +406,8 @@ export async function PATCH(req) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
 
-      return NextResponse.json({ ok: true, call_field: data, field: data });
+      const norm = normalizeFieldRecord(data);
+      return NextResponse.json({ ok: true, call_field: norm, field: norm });
     }
 
     const dispObj =
