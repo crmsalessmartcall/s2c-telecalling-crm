@@ -2,35 +2,20 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { canRoleMakeCalls as hierarchyCanRoleMakeCalls } from "@/lib/hierarchy";
 
 const CALL_ALLOWED_ROLES = new Set([
-  "super_admin",
   "supervisor",
   "sv",
   "team_leader",
+  "team_lead",
   "tl",
   "agent",
   "telecaller",
 ]);
 
-const CALL_BLOCKED_ROLES = new Set([
-  "tenant_admin",
-  "admin",
-  "billing",
-  "provisioning",
-  "noc",
-]);
-
-function canUserMakeCalls(role) {
+function canRoleMakePendingCalls(role) {
   const normalized = String(role || "").trim().toLowerCase();
-  if (!normalized) return false;
-  if (CALL_BLOCKED_ROLES.has(normalized)) return false;
-  if (CALL_ALLOWED_ROLES.has(normalized)) return true;
-  if (typeof hierarchyCanRoleMakeCalls === "function") {
-    return Boolean(hierarchyCanRoleMakeCalls(normalized));
-  }
-  return false;
+  return CALL_ALLOWED_ROLES.has(normalized);
 }
 
 function getCustomFields(lead) {
@@ -239,10 +224,7 @@ function isFreshUnattendedLead(lead) {
 
 function isPendingCallLead(lead, nowMs = Date.now()) {
   if (!lead || isClosedOrCompletedLead(lead, nowMs)) return false;
-  if (isFollowUpLead(lead)) return true;
-  if (isFreshUnattendedLead(lead)) return true;
-  const st = String(lead.status || "new").toLowerCase();
-  return ["new", "pending", "in_progress", "contacted", "open"].includes(st);
+  return true;
 }
 
 export default function CampaignPendingCallsTab({
@@ -262,7 +244,7 @@ export default function CampaignPendingCallsTab({
   onDialLead,
   onPatchLeads,
 }) {
-  const canCall = useMemo(() => canUserMakeCalls(profile?.role), [profile?.role]);
+  const canCall = useMemo(() => canRoleMakePendingCalls(profile?.role), [profile?.role]);
 
   const isAgentLike =
     Boolean(isAgent) ||
@@ -271,7 +253,7 @@ export default function CampaignPendingCallsTab({
   const canEditPrimaryPhone =
     !isAgentLike &&
     !hidePhoneNumbers &&
-    ["super_admin", "supervisor", "sv", "team_leader", "tl", "manager"].includes(
+    ["supervisor", "sv", "team_leader", "team_lead", "tl"].includes(
       String(profile?.role || "").toLowerCase()
     );
 
@@ -325,7 +307,8 @@ export default function CampaignPendingCallsTab({
   const userById = useMemo(() => {
     const map = {};
     for (const u of teamUsers || []) {
-      map[u.id] = u;
+      if (u?.id) map[String(u.id)] = u;
+      if (u?.user_id) map[String(u.user_id)] = u;
     }
     return map;
   }, [teamUsers]);
@@ -355,7 +338,9 @@ export default function CampaignPendingCallsTab({
   const allPendingLeads = useMemo(() => {
     return (campaignLeads || []).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
-      if (isAgentLike && profile?.id && lead.assigned_to !== profile.id) return false;
+      if (isAgentLike && profile?.id && lead.assigned_to && String(lead.assigned_to) !== String(profile.id)) {
+        return false;
+      }
       return isPendingCallLead(lead, nowTick);
     });
   }, [campaignLeads, isAgentLike, profile?.id, nowTick]);
@@ -400,7 +385,7 @@ export default function CampaignPendingCallsTab({
         }
         if (
           selectedAssigneeFilter !== "__unassigned__" &&
-          lead.assigned_to !== selectedAssigneeFilter
+          String(lead.assigned_to || "") !== String(selectedAssigneeFilter)
         ) {
           return false;
         }
@@ -626,7 +611,7 @@ export default function CampaignPendingCallsTab({
           fontSize: 13,
         }}
       >
-        Calling from the Pending Calls queue is enabled for Super Admin, Supervisor, Team Leader, and Agent roles. Tenant Admin manages configuration and oversight without placing calls.
+        Only TL, SV, and Agent can make a call.
       </section>
     );
   }
