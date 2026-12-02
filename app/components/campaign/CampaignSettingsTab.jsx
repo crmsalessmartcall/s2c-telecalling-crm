@@ -1,14 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 
 function toKey(raw) {
-  return String(raw || "")
+  const cleaned = String(raw || "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
+  if (cleaned === "to_field") return "to";
+  return cleaned;
 }
 
 function normalizeSecondaryList(disp) {
@@ -24,6 +27,35 @@ function normalizeSecondaryList(disp) {
   return raw.map((s) => String(s || "").trim()).filter(Boolean);
 }
 
+function normalizeOptionsList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s || "").trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function normalizeFormFields(fields = []) {
+  return (Array.isArray(fields) ? fields : []).map((f, idx) => {
+    const label = String(f?.label || f?.name || f?.key || `Field ${idx + 1}`).trim();
+    const fieldType = String(f?.field_type || f?.type || "text").toLowerCase();
+    const options = normalizeOptionsList(f?.options);
+    return {
+      key: String(f?.key || f?.field_key || toKey(label) || `field_${idx + 1}`),
+      label,
+      field_type: ["text", "number", "date", "select", "radio"].includes(fieldType)
+        ? fieldType
+        : "text",
+      options,
+    };
+  });
+}
+
 const SETTINGS_SECTIONS = [
   { id: "details", label: "Details" },
   { id: "disposition", label: "Disposition" },
@@ -36,6 +68,8 @@ export default function CampaignSettingsTab({
   profile,
   selectedTenantScope,
   campaign,
+  teamUsers = [],
+  campaignUsers = [],
   callFields = [],
   dispositions = [],
   forms = [],
@@ -45,6 +79,18 @@ export default function CampaignSettingsTab({
   onPatchCampaign,
   onUpdateCampaignConfig,
 }) {
+  const effectiveCanManage = useMemo(
+    () =>
+      canUserManageCampaignSettings({
+        profile,
+        campaign,
+        teamUsers,
+        campaignUsers,
+        fallbackCanManage: canManageCampaign,
+      }),
+    [profile, campaign, teamUsers, campaignUsers, canManageCampaign]
+  );
+
   const [activeSection, setActiveSection] = useState("details");
 
   const [editingDetails, setEditingDetails] = useState(false);
@@ -56,6 +102,7 @@ export default function CampaignSettingsTab({
   });
   const [savingDetails, setSavingDetails] = useState(false);
 
+  // Dispositions state
   const [primaryDispName, setPrimaryDispName] = useState("");
   const [secondaryDispInput, setSecondaryDispInput] = useState("");
   const [requiresFollowup, setRequiresFollowup] = useState(false);
@@ -66,23 +113,46 @@ export default function CampaignSettingsTab({
     requires_followup: false,
   });
 
+  // Campaign custom fields state (Create + Edit + Delete)
   const [fieldForm, setFieldForm] = useState({
     label: "",
+    field_key: "",
     field_type: "text",
     optionsText: "",
     is_editable: true,
     is_displayed: true,
   });
   const [fieldDraftFlags, setFieldDraftFlags] = useState({});
+  const [editingFieldId, setEditingFieldId] = useState(null);
+  const [editingFieldForm, setEditingFieldForm] = useState({
+    label: "",
+    field_key: "",
+    field_type: "text",
+    optionsText: "",
+    is_editable: true,
+    is_displayed: true,
+  });
 
+  // Create Form state
   const [formName, setFormName] = useState("");
   const [linkedDispositions, setLinkedDispositions] = useState([]);
   const [newFormField, setNewFormField] = useState({
     label: "",
-    field_type: "number",
-    optionsText: "Mumbai, Pune, Bangalore",
+    field_type: "text",
+    optionsText: "",
   });
   const [draftFormFields, setDraftFormFields] = useState([]);
+
+  // Edit Existing Form state (preserves fields, edits name/linked dispositions/fields, adds/removes fields)
+  const [editingFormId, setEditingFormId] = useState(null);
+  const [editFormName, setEditFormName] = useState("");
+  const [editFormLinkedDisps, setEditFormLinkedDisps] = useState([]);
+  const [editFormFields, setEditFormFields] = useState([]);
+  const [editAddField, setEditAddField] = useState({
+    label: "",
+    field_type: "text",
+    optionsText: "",
+  });
 
   const [selectedTestDisposition, setSelectedTestDisposition] = useState("");
   const [formValues, setFormValues] = useState({
@@ -118,6 +188,14 @@ export default function CampaignSettingsTab({
     setFieldDraftFlags(nextFlags);
   }, [callFields]);
 
+  const hasToFieldInCampaign = useMemo(() => {
+    return (callFields || []).some(
+      (cf) =>
+        String(cf?.field_key || "").trim().toLowerCase() === "to" ||
+        String(cf?.label || "").trim().toLowerCase() === "to"
+    );
+  }, [callFields]);
+
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const ingestEndpoint = campaign?.id ? `${origin}/api/campaigns/${campaign.id}/ingest` : "—";
 
@@ -135,9 +213,22 @@ export default function CampaignSettingsTab({
     );
   });
 
+  function buildAuthHeaders() {
+    return {
+      "Content-Type": "application/json",
+      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+    };
+  }
+
+  function tenantPayloadExtra() {
+    return profile?.role === "super_admin" && selectedTenantScope
+      ? { tenant_id: selectedTenantScope }
+      : {};
+  }
+
   async function handleSaveDetails(e) {
     e.preventDefault();
-    if (!campaign?.id) return;
+    if (!campaign?.id || !effectiveCanManage) return;
     setSavingDetails(true);
     try {
       const nextPatch = {
@@ -152,17 +243,13 @@ export default function CampaignSettingsTab({
       if (session?.access_token) {
         await safeJsonFetch("/api/projects", {
           method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
+          headers: buildAuthHeaders(),
           body: JSON.stringify({
             id: campaign.id,
             campaign_id: campaign.id,
             project_id: campaign.id,
             ...nextPatch,
-            tenant_id:
-              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            ...tenantPayloadExtra(),
           }),
         });
       }
@@ -179,9 +266,10 @@ export default function CampaignSettingsTab({
     }
   }
 
+  // --- Dispositions CRUD ---
   async function handleAddDisposition(e) {
     e.preventDefault();
-    if (!primaryDispName.trim()) return;
+    if (!effectiveCanManage || !primaryDispName.trim()) return;
     const cleanPrimary = primaryDispName.trim();
     const secondaryList = secondaryDispInput
       .split(",")
@@ -201,10 +289,7 @@ export default function CampaignSettingsTab({
     if (session?.access_token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({
           kind: "disposition",
           name: cleanPrimary,
@@ -213,8 +298,7 @@ export default function CampaignSettingsTab({
           requires_followup: requiresFollowup,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          ...tenantPayloadExtra(),
         }),
       });
       if (!res.ok) {
@@ -245,7 +329,7 @@ export default function CampaignSettingsTab({
 
   async function handleSaveDispositionEdit(e, disp) {
     e.preventDefault();
-    if (!disp?.id || !editingDispForm.name.trim()) return;
+    if (!effectiveCanManage || !disp?.id || !editingDispForm.name.trim()) return;
     const updatedName = editingDispForm.name.trim();
     const updatedSecondary = editingDispForm.secondaryText
       .split(",")
@@ -255,10 +339,7 @@ export default function CampaignSettingsTab({
     if (session?.access_token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({
           kind: "disposition",
           id: disp.id,
@@ -268,6 +349,7 @@ export default function CampaignSettingsTab({
           requires_followup: editingDispForm.requires_followup,
           campaign_id: campaign.id,
           project_id: campaign.id,
+          ...tenantPayloadExtra(),
         }),
       });
       if (!res.ok) {
@@ -296,24 +378,65 @@ export default function CampaignSettingsTab({
     await onReloadAll?.();
   }
 
-  async function handleAddCampaignField(e) {
-    e.preventDefault();
-    if (!fieldForm.label.trim()) return;
-    const label = fieldForm.label.trim();
-    const fieldKey = toKey(label) || `field_${Date.now()}`;
-    const parsedOptions = fieldForm.optionsText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  async function handleDeleteDisposition(disp) {
+    if (!effectiveCanManage || !disp?.id) return;
+    const confirmed =
+      typeof window === "undefined"
+        ? true
+        : window.confirm(`Delete disposition "${disp.name}"?`);
+    if (!confirmed) return;
+
+    if (session?.access_token) {
+      const params = new URLSearchParams({
+        kind: "disposition",
+        id: disp.id,
+        campaign_id: campaign.id,
+        project_id: campaign.id,
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete disposition.");
+        return;
+      }
+    }
+
+    onUpdateCampaignConfig?.((cur) => ({
+      ...cur,
+      dispositions: (cur.dispositions || dispositions || []).filter((item) => item.id !== disp.id),
+    }));
+    if (editingDispId === disp.id) setEditingDispId(null);
+    onNotify?.(`Deleted disposition "${disp.name}".`);
+    await onReloadAll?.();
+  }
+
+  // --- Campaign Custom Fields CRUD + "To" field helper ---
+  async function createCampaignFieldRecord({
+    label,
+    fieldKey,
+    fieldType = "text",
+    options = [],
+    isEditable = true,
+    isDisplayed = true,
+  }) {
+    const cleanLabel = String(label || "").trim();
+    if (!cleanLabel || !campaign?.id) return;
+    const cleanKey = toKey(fieldKey || cleanLabel) || `field_${Date.now()}`;
+    const parsedOptions = normalizeOptionsList(options);
 
     let createdField = {
       id: `fld-${Date.now()}`,
-      label,
-      field_key: fieldKey,
-      field_type: fieldForm.field_type,
-      options: parsedOptions,
-      is_editable: Boolean(fieldForm.is_editable),
-      is_displayed: Boolean(fieldForm.is_displayed),
+      label: cleanLabel,
+      field_key: cleanKey,
+      field_type: fieldType,
+      options: ["select", "radio"].includes(fieldType) ? parsedOptions : [],
+      is_editable: Boolean(isEditable),
+      is_displayed: Boolean(isDisplayed),
       campaign_id: campaign.id,
       project_id: campaign.id,
     };
@@ -321,22 +444,18 @@ export default function CampaignSettingsTab({
     if (session?.access_token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({
           kind: "field",
-          label,
-          field_key: fieldKey,
-          field_type: fieldForm.field_type,
-          options: parsedOptions,
+          label: cleanLabel,
+          field_key: cleanKey,
+          field_type: fieldType,
+          options: createdField.options,
           is_editable: createdField.is_editable,
           is_displayed: createdField.is_displayed,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          ...tenantPayloadExtra(),
         }),
       });
       if (!res.ok) {
@@ -344,7 +463,12 @@ export default function CampaignSettingsTab({
         return;
       }
       if (res.data?.call_field || res.data?.field) {
-        createdField = res.data.call_field || res.data.field;
+        createdField = {
+          ...(res.data.call_field || res.data.field),
+          options: normalizeOptionsList(
+            (res.data.call_field || res.data.field)?.options || createdField.options
+          ),
+        };
       }
     }
 
@@ -352,19 +476,114 @@ export default function CampaignSettingsTab({
       ...cur,
       fields: [...(cur.fields || callFields || []), createdField],
     }));
+    setActiveSection("fields");
+    onNotify?.(`Added campaign field "${cleanLabel}".`);
+    await onReloadAll?.();
+  }
+
+  async function handleAddCampaignField(e) {
+    e.preventDefault();
+    if (!effectiveCanManage || !fieldForm.label.trim()) return;
+    await createCampaignFieldRecord({
+      label: fieldForm.label.trim(),
+      fieldKey: fieldForm.field_key || fieldForm.label.trim(),
+      fieldType: fieldForm.field_type,
+      options: fieldForm.optionsText,
+      isEditable: fieldForm.is_editable,
+      isDisplayed: fieldForm.is_displayed,
+    });
     setFieldForm({
       label: "",
+      field_key: "",
       field_type: "text",
       optionsText: "",
       is_editable: true,
       is_displayed: true,
     });
-    setActiveSection("fields");
-    onNotify?.(`Added campaign field "${label}".`);
+  }
+
+  async function handleQuickAddToField() {
+    if (!effectiveCanManage) return;
+    await createCampaignFieldRecord({
+      label: "To",
+      fieldKey: "to",
+      fieldType: "text",
+      options: [],
+      isEditable: true,
+      isDisplayed: true,
+    });
+  }
+
+  function startEditCampaignField(cf) {
+    setEditingFieldId(cf.id);
+    setEditingFieldForm({
+      label: cf.label || "",
+      field_key: cf.field_key || toKey(cf.label || ""),
+      field_type: cf.field_type || "text",
+      optionsText: normalizeOptionsList(cf.options).join(", "),
+      is_editable: cf.is_editable !== false,
+      is_displayed: cf.is_displayed !== false,
+    });
+  }
+
+  async function handleSaveCampaignFieldEdit(e, cf) {
+    e.preventDefault();
+    if (!effectiveCanManage || !cf?.id || !editingFieldForm.label.trim()) return;
+    const cleanLabel = editingFieldForm.label.trim();
+    const cleanKey = toKey(editingFieldForm.field_key || cleanLabel) || cf.field_key;
+    const parsedOptions = ["select", "radio"].includes(editingFieldForm.field_type)
+      ? normalizeOptionsList(editingFieldForm.optionsText)
+      : [];
+
+    const patchPayload = {
+      kind: "field",
+      id: cf.id,
+      label: cleanLabel,
+      field_key: cleanKey,
+      field_type: editingFieldForm.field_type,
+      options: parsedOptions,
+      is_editable: Boolean(editingFieldForm.is_editable),
+      is_displayed: Boolean(editingFieldForm.is_displayed),
+      campaign_id: campaign.id,
+      project_id: campaign.id,
+      ...tenantPayloadExtra(),
+    };
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch("/api/call-config", {
+        method: "PATCH",
+        headers: buildAuthHeaders(),
+        body: JSON.stringify(patchPayload),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to update campaign field.");
+        return;
+      }
+    }
+
+    onUpdateCampaignConfig?.((cur) => ({
+      ...cur,
+      fields: (cur.fields || callFields || []).map((item) =>
+        item.id === cf.id
+          ? {
+              ...item,
+              label: cleanLabel,
+              field_key: cleanKey,
+              field_type: editingFieldForm.field_type,
+              options: parsedOptions,
+              is_editable: Boolean(editingFieldForm.is_editable),
+              is_displayed: Boolean(editingFieldForm.is_displayed),
+            }
+          : item
+      ),
+    }));
+    setEditingFieldId(null);
+    onNotify?.(`Updated campaign field "${cleanLabel}".`);
     await onReloadAll?.();
   }
 
   async function handleApplyFieldFlags() {
+    if (!effectiveCanManage) return;
     const updatedFields = (callFields || []).map((cf) => {
       const draft = fieldDraftFlags[cf.id] || {
         is_editable: cf.is_editable !== false,
@@ -386,10 +605,7 @@ export default function CampaignSettingsTab({
       for (const uf of updatedFields) {
         await safeJsonFetch("/api/call-config", {
           method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
+          headers: buildAuthHeaders(),
           body: JSON.stringify({
             kind: "field",
             id: uf.id,
@@ -397,6 +613,7 @@ export default function CampaignSettingsTab({
             is_displayed: uf.is_displayed,
             campaign_id: campaign.id,
             project_id: campaign.id,
+            ...tenantPayloadExtra(),
           }),
         });
       }
@@ -407,50 +624,77 @@ export default function CampaignSettingsTab({
   }
 
   async function handleDeleteCampaignField(field) {
-    if (!field?.id) return;
+    if (!effectiveCanManage || !field?.id) return;
+    const confirmed =
+      typeof window === "undefined"
+        ? true
+        : window.confirm(`Delete campaign field "${field.label}"?`);
+    if (!confirmed) return;
+
     if (session?.access_token) {
-      await safeJsonFetch(
-        `/api/call-config?kind=field&id=${encodeURIComponent(
-          field.id
-        )}&campaign_id=${encodeURIComponent(campaign.id)}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${session.access_token}` },
-        }
-      );
+      const params = new URLSearchParams({
+        kind: "field",
+        id: field.id,
+        campaign_id: campaign.id,
+        project_id: campaign.id,
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete field.");
+        return;
+      }
     }
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
       fields: (cur.fields || callFields || []).filter((f) => f.id !== field.id),
     }));
+    if (editingFieldId === field.id) setEditingFieldId(null);
     setActiveSection("fields");
     onNotify?.(`Deleted field "${field.label}".`);
+    await onReloadAll?.();
+  }
+
+  // --- Create Form & Edit Form (Create + Edit + Add/Remove Fields + Delete) ---
+  function buildFormFieldFromInput(input, fallbackIndex = 0) {
+    const label = String(input?.label || "").trim();
+    if (!label) return null;
+    const key = toKey(label) || `form_field_${fallbackIndex + 1}`;
+    const opts = normalizeOptionsList(input?.optionsText);
+    return {
+      key,
+      label,
+      field_type: input?.field_type || "text",
+      options: ["select", "radio"].includes(input?.field_type) ? opts : [],
+    };
   }
 
   function handleAddFieldToFormDraft(e) {
     e.preventDefault();
-    if (!newFormField.label.trim()) return;
-    const label = newFormField.label.trim();
-    const key = toKey(label) || `form_field_${Date.now()}`;
-    const opts = newFormField.optionsText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    setDraftFormFields((prev) => [
-      ...prev,
-      {
-        key,
-        label,
-        field_type: newFormField.field_type,
-        options: ["select", "radio"].includes(newFormField.field_type) ? opts : [],
-      },
-    ]);
+    const built = buildFormFieldFromInput(newFormField, draftFormFields.length);
+    if (!built) return;
+    setDraftFormFields((prev) => [...prev, built]);
     setNewFormField({
       label: "",
-      field_type: "select",
-      optionsText: "Mumbai, Pune, Bangalore",
+      field_type: "text",
+      optionsText: "",
     });
+  }
+
+  function handleQuickAddToIntoDraftForm() {
+    setDraftFormFields((prev) => [
+      ...prev,
+      { key: "to", label: "To", field_type: "text", options: [] },
+    ]);
+  }
+
+  function handleRemoveFieldFromDraftForm(idx) {
+    setDraftFormFields((prev) => prev.filter((_, i) => i !== idx));
   }
 
   function toggleLinkedDisposition(dispName) {
@@ -461,13 +705,16 @@ export default function CampaignSettingsTab({
 
   async function handleSaveCreatedForm(e) {
     e.preventDefault();
-    if (!formName.trim()) return;
+    if (!effectiveCanManage || !formName.trim()) return;
+
+    const extraDraft = buildFormFieldFromInput(newFormField, draftFormFields.length);
+    const finalFields = extraDraft ? [...draftFormFields, extraDraft] : [...draftFormFields];
 
     let createdForm = {
       id: `form-${Date.now()}`,
       name: formName.trim(),
       linked_dispositions: [...linkedDispositions],
-      fields: [...draftFormFields],
+      fields: finalFields,
       campaign_id: campaign.id,
       project_id: campaign.id,
     };
@@ -475,10 +722,7 @@ export default function CampaignSettingsTab({
     if (session?.access_token) {
       const res = await safeJsonFetch("/api/call-config", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({
           kind: "form",
           name: createdForm.name,
@@ -486,8 +730,7 @@ export default function CampaignSettingsTab({
           fields: createdForm.fields,
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          ...tenantPayloadExtra(),
         }),
       });
       if (!res.ok) {
@@ -507,8 +750,145 @@ export default function CampaignSettingsTab({
     setFormName("");
     setLinkedDispositions([]);
     setDraftFormFields([]);
+    setNewFormField({ label: "", field_type: "text", optionsText: "" });
     setActiveSection("forms");
     onNotify?.(`Saved form "${createdForm.name}" with ${createdForm.fields.length} field(s).`);
+    await onReloadAll?.();
+  }
+
+  function startEditForm(fm) {
+    setEditingFormId(fm.id);
+    setEditFormName(fm.name || "");
+    setEditFormLinkedDisps(
+      Array.isArray(fm.linked_dispositions) ? [...fm.linked_dispositions] : []
+    );
+    setEditFormFields(normalizeFormFields(fm.fields));
+    setEditAddField({ label: "", field_type: "text", optionsText: "" });
+  }
+
+  function toggleEditFormLinkedDisp(dispName) {
+    setEditFormLinkedDisps((prev) =>
+      prev.includes(dispName) ? prev.filter((d) => d !== dispName) : [...prev, dispName]
+    );
+  }
+
+  function handleUpdateEditFormField(idx, patch) {
+    setEditFormFields((prev) =>
+      prev.map((f, i) => {
+        if (i !== idx) return f;
+        const next = { ...f, ...patch };
+        if (patch.label !== undefined) {
+          next.key = toKey(patch.label) || f.key || `field_${i + 1}`;
+        }
+        return next;
+      })
+    );
+  }
+
+  function handleRemoveEditFormField(idx) {
+    setEditFormFields((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  function handleAddFieldIntoEditedForm() {
+    const built = buildFormFieldFromInput(editAddField, editFormFields.length);
+    if (!built) return;
+    setEditFormFields((prev) => [...prev, built]);
+    setEditAddField({ label: "", field_type: "text", optionsText: "" });
+  }
+
+  function handleQuickAddToIntoEditedForm() {
+    setEditFormFields((prev) => [
+      ...prev,
+      { key: "to", label: "To", field_type: "text", options: [] },
+    ]);
+  }
+
+  async function handleSaveEditedForm(e, fm) {
+    e.preventDefault();
+    if (!effectiveCanManage || !fm?.id || !editFormName.trim()) return;
+
+    const extraField = buildFormFieldFromInput(editAddField, editFormFields.length);
+    const mergedFields = normalizeFormFields(
+      extraField ? [...editFormFields, extraField] : editFormFields
+    );
+
+    const updatedPayload = {
+      kind: "form",
+      id: fm.id,
+      name: editFormName.trim(),
+      linked_dispositions: [...editFormLinkedDisps],
+      fields: mergedFields,
+      campaign_id: campaign.id,
+      project_id: campaign.id,
+      ...tenantPayloadExtra(),
+    };
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch("/api/call-config", {
+        method: "PATCH",
+        headers: buildAuthHeaders(),
+        body: JSON.stringify(updatedPayload),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to update form.");
+        return;
+      }
+    }
+
+    onUpdateCampaignConfig?.((cur) => ({
+      ...cur,
+      forms: (cur.forms || forms || []).map((item) =>
+        item.id === fm.id
+          ? {
+              ...item,
+              name: updatedPayload.name,
+              linked_dispositions: updatedPayload.linked_dispositions,
+              fields: updatedPayload.fields,
+            }
+          : item
+      ),
+    }));
+
+    setEditingFormId(null);
+    setEditAddField({ label: "", field_type: "text", optionsText: "" });
+    onNotify?.(`Updated form "${updatedPayload.name}".`);
+    await onReloadAll?.();
+  }
+
+  async function handleDeleteForm(fm) {
+    if (!effectiveCanManage || !fm?.id) return;
+    const confirmed =
+      typeof window === "undefined"
+        ? true
+        : window.confirm(`Delete form "${fm.name}"?`);
+    if (!confirmed) return;
+
+    if (session?.access_token) {
+      const params = new URLSearchParams({
+        kind: "form",
+        id: fm.id,
+        campaign_id: campaign.id,
+        project_id: campaign.id,
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete form.");
+        return;
+      }
+    }
+
+    onUpdateCampaignConfig?.((cur) => ({
+      ...cur,
+      forms: (cur.forms || forms || []).filter((item) => item.id !== fm.id),
+    }));
+    if (editingFormId === fm.id) setEditingFormId(null);
+    onNotify?.(`Deleted form "${fm.name}".`);
     await onReloadAll?.();
   }
 
@@ -525,10 +905,7 @@ export default function CampaignSettingsTab({
     if (session?.access_token) {
       await safeJsonFetch("/api/leads", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
+        headers: buildAuthHeaders(),
         body: JSON.stringify({
           name: formValues.customer_name,
           phone: formValues.phone,
@@ -542,8 +919,7 @@ export default function CampaignSettingsTab({
           source: "linked_campaign_form",
           campaign_id: campaign.id,
           project_id: campaign.id,
-          tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          ...tenantPayloadExtra(),
         }),
       });
     }
@@ -617,6 +993,7 @@ export default function CampaignSettingsTab({
         })}
       </div>
 
+      {/* DETAILS SECTION */}
       {activeSection === "details" && (
         <div
           style={{
@@ -639,7 +1016,7 @@ export default function CampaignSettingsTab({
             }}
           >
             <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>Details</h3>
-            {canManageCampaign && !editingDetails && (
+            {effectiveCanManage && !editingDetails && (
               <button
                 type="button"
                 onClick={() => {
@@ -793,6 +1170,7 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
+      {/* DISPOSITIONS SECTION (Create, Edit, Delete) */}
       {activeSection === "disposition" && (
         <div
           style={{
@@ -806,7 +1184,7 @@ export default function CampaignSettingsTab({
             Disposition (Primary &amp; Secondary — {dispositions.length})
           </h4>
 
-          {canManageCampaign && (
+          {effectiveCanManage && (
             <form
               onSubmit={handleAddDisposition}
               style={{
@@ -878,7 +1256,7 @@ export default function CampaignSettingsTab({
                 <th>Primary Disposition</th>
                 <th>Secondary Dispositions</th>
                 <th>Follow-Up</th>
-                {canManageCampaign && <th>Modify</th>}
+                {effectiveCanManage && <th>Modify</th>}
               </tr>
             </thead>
             <tbody>
@@ -943,7 +1321,7 @@ export default function CampaignSettingsTab({
                         "Standard"
                       )}
                     </td>
-                    {canManageCampaign && (
+                    {effectiveCanManage && (
                       <td>
                         {isEditing ? (
                           <div style={{ display: "flex", gap: 6 }}>
@@ -963,20 +1341,36 @@ export default function CampaignSettingsTab({
                             </button>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingDispId(d.id);
-                              setEditingDispForm({
-                                name: d.name || "",
-                                secondaryText: secList.join(", "),
-                                requires_followup: Boolean(d.requires_followup),
-                              });
-                            }}
-                            style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
-                          >
-                            Edit
-                          </button>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDispId(d.id);
+                                setEditingDispForm({
+                                  name: d.name || "",
+                                  secondaryText: secList.join(", "),
+                                  requires_followup: Boolean(d.requires_followup),
+                                });
+                              }}
+                              style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDisposition(d)}
+                              style={{
+                                padding: "4px 9px",
+                                borderRadius: 6,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#991b1b",
+                                cursor: "pointer",
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         )}
                       </td>
                     )}
@@ -985,7 +1379,7 @@ export default function CampaignSettingsTab({
               })}
               {(dispositions || []).length === 0 && (
                 <tr>
-                  <td colSpan={canManageCampaign ? 4 : 3} style={{ color: "#64748b" }}>
+                  <td colSpan={effectiveCanManage ? 4 : 3} style={{ color: "#64748b" }}>
                     No dispositions added yet.
                   </td>
                 </tr>
@@ -995,6 +1389,7 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
+      {/* CAMPAIGN CUSTOM FIELDS SECTION (Create + "To" Field + Edit + Delete) */}
       {activeSection === "fields" && (
         <div
           style={{
@@ -1018,27 +1413,47 @@ export default function CampaignSettingsTab({
             <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
               Campaign Field ({callFields.length})
             </h4>
-            {canManageCampaign && (callFields || []).length > 0 && (
-              <button
-                type="button"
-                onClick={handleApplyFieldFlags}
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: 7,
-                  border: "1px solid #1d4ed8",
-                  background: "#2563eb",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                Apply Field Settings
-              </button>
-            )}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {effectiveCanManage && !hasToFieldInCampaign && (
+                <button
+                  type="button"
+                  onClick={handleQuickAddToField}
+                  style={{
+                    padding: "7px 12px",
+                    borderRadius: 7,
+                    border: "1px solid #047857",
+                    background: "#ecfdf5",
+                    color: "#065f46",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add &ldquo;To&rdquo; Field
+                </button>
+              )}
+              {effectiveCanManage && (callFields || []).length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleApplyFieldFlags}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: 7,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  Apply Field Settings
+                </button>
+              )}
+            </div>
           </div>
 
-          {canManageCampaign && (
+          {effectiveCanManage && (
             <form
               onSubmit={handleAddCampaignField}
               style={{
@@ -1049,7 +1464,7 @@ export default function CampaignSettingsTab({
               }}
             >
               <input
-                placeholder="Field label"
+                placeholder="Field label (e.g. To, City, Budget)"
                 value={fieldForm.label}
                 onChange={(e) => setFieldForm((f) => ({ ...f, label: e.target.value }))}
                 required
@@ -1057,7 +1472,7 @@ export default function CampaignSettingsTab({
                   padding: "7px 10px",
                   borderRadius: 7,
                   border: "1px solid #cbd5e1",
-                  minWidth: 180,
+                  minWidth: 190,
                   fontSize: 13,
                 }}
               />
@@ -1131,11 +1546,12 @@ export default function CampaignSettingsTab({
                 <th>Type</th>
                 <th>Editable</th>
                 <th>Display</th>
-                {canManageCampaign && <th>Delete</th>}
+                {effectiveCanManage && <th>Actions</th>}
               </tr>
             </thead>
             <tbody>
               {(callFields || []).map((cf) => {
+                const isEditingThis = editingFieldId === cf.id;
                 const draft = fieldDraftFlags[cf.id] || {
                   is_editable: cf.is_editable !== false,
                   is_displayed: cf.is_displayed !== false,
@@ -1143,59 +1559,169 @@ export default function CampaignSettingsTab({
                 return (
                   <tr key={cf.id}>
                     <td>
-                      <strong>{cf.label}</strong>
-                    </td>
-                    <td>
-                      <code>{cf.field_type || "text"}</code>
-                    </td>
-                    <td>
-                      <label style={{ fontSize: 12, cursor: "pointer" }}>
+                      {isEditingThis ? (
                         <input
-                          type="checkbox"
-                          disabled={!canManageCampaign}
-                          checked={Boolean(draft.is_editable)}
+                          value={editingFieldForm.label}
                           onChange={(e) =>
-                            setFieldDraftFlags((prev) => ({
-                              ...prev,
-                              [cf.id]: { ...draft, is_editable: e.target.checked },
-                            }))
+                            setEditingFieldForm((f) => ({ ...f, label: e.target.value }))
                           }
-                        />{" "}
-                        {draft.is_editable ? "Editable" : "Read-Only"}
-                      </label>
-                    </td>
-                    <td>
-                      <label style={{ fontSize: 12, cursor: "pointer" }}>
-                        <input
-                          type="checkbox"
-                          disabled={!canManageCampaign}
-                          checked={Boolean(draft.is_displayed)}
-                          onChange={(e) =>
-                            setFieldDraftFlags((prev) => ({
-                              ...prev,
-                              [cf.id]: { ...draft, is_displayed: e.target.checked },
-                            }))
-                          }
-                        />{" "}
-                        {draft.is_displayed ? "Display" : "Hidden"}
-                      </label>
-                    </td>
-                    {canManageCampaign && (
-                      <td>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCampaignField(cf)}
                           style={{
-                            padding: "4px 9px",
+                            padding: "5px 8px",
                             borderRadius: 6,
-                            border: "1px solid #fecaca",
-                            background: "#fef2f2",
-                            color: "#991b1b",
-                            cursor: "pointer",
+                            border: "1px solid #cbd5e1",
                           }}
-                        >
-                          Delete
-                        </button>
+                        />
+                      ) : (
+                        <>
+                          <strong>{cf.label}</strong>{" "}
+                          {cf.field_key && (
+                            <span style={{ fontSize: 11, color: "#64748b" }}>
+                              ({cf.field_key})
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </td>
+                    <td>
+                      {isEditingThis ? (
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <select
+                            value={editingFieldForm.field_type}
+                            onChange={(e) =>
+                              setEditingFieldForm((f) => ({ ...f, field_type: e.target.value }))
+                            }
+                            style={{ padding: "5px 7px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          >
+                            <option value="text">Text</option>
+                            <option value="number">Number</option>
+                            <option value="select">Dropdown</option>
+                            <option value="radio">Radio</option>
+                            <option value="date">Date</option>
+                          </select>
+                          {["select", "radio"].includes(editingFieldForm.field_type) && (
+                            <input
+                              placeholder="Options (comma separated)"
+                              value={editingFieldForm.optionsText}
+                              onChange={(e) =>
+                                setEditingFieldForm((f) => ({
+                                  ...f,
+                                  optionsText: e.target.value,
+                                }))
+                              }
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                              }}
+                            />
+                          )}
+                        </div>
+                      ) : (
+                        <code>{cf.field_type || "text"}</code>
+                      )}
+                    </td>
+                    <td>
+                      <label style={{ fontSize: 12, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          disabled={!effectiveCanManage}
+                          checked={
+                            isEditingThis
+                              ? Boolean(editingFieldForm.is_editable)
+                              : Boolean(draft.is_editable)
+                          }
+                          onChange={(e) => {
+                            if (isEditingThis) {
+                              setEditingFieldForm((f) => ({
+                                ...f,
+                                is_editable: e.target.checked,
+                              }));
+                            } else {
+                              setFieldDraftFlags((prev) => ({
+                                ...prev,
+                                [cf.id]: { ...draft, is_editable: e.target.checked },
+                              }));
+                            }
+                          }}
+                        />{" "}
+                        {(isEditingThis ? editingFieldForm.is_editable : draft.is_editable)
+                          ? "Editable"
+                          : "Read-Only"}
+                      </label>
+                    </td>
+                    <td>
+                      <label style={{ fontSize: 12, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          disabled={!effectiveCanManage}
+                          checked={
+                            isEditingThis
+                              ? Boolean(editingFieldForm.is_displayed)
+                              : Boolean(draft.is_displayed)
+                          }
+                          onChange={(e) => {
+                            if (isEditingThis) {
+                              setEditingFieldForm((f) => ({
+                                ...f,
+                                is_displayed: e.target.checked,
+                              }));
+                            } else {
+                              setFieldDraftFlags((prev) => ({
+                                ...prev,
+                                [cf.id]: { ...draft, is_displayed: e.target.checked },
+                              }));
+                            }
+                          }}
+                        />{" "}
+                        {(isEditingThis ? editingFieldForm.is_displayed : draft.is_displayed)
+                          ? "Display"
+                          : "Hidden"}
+                      </label>
+                    </td>
+                    {effectiveCanManage && (
+                      <td>
+                        {isEditingThis ? (
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={(e) => handleSaveCampaignFieldEdit(e, cf)}
+                              style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingFieldId(null)}
+                              style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => startEditCampaignField(cf)}
+                              style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCampaignField(cf)}
+                              style={{
+                                padding: "4px 9px",
+                                borderRadius: 6,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#991b1b",
+                                cursor: "pointer",
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        )}
                       </td>
                     )}
                   </tr>
@@ -1203,7 +1729,7 @@ export default function CampaignSettingsTab({
               })}
               {(callFields || []).length === 0 && (
                 <tr>
-                  <td colSpan={canManageCampaign ? 5 : 4} style={{ color: "#64748b" }}>
+                  <td colSpan={effectiveCanManage ? 5 : 4} style={{ color: "#64748b" }}>
                     No campaign fields added yet.
                   </td>
                 </tr>
@@ -1213,6 +1739,7 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
+      {/* DISPOSITION FORMS SECTION (Create + Edit Fields/Links + Delete) */}
       {activeSection === "forms" && (
         <div
           style={{
@@ -1225,16 +1752,16 @@ export default function CampaignSettingsTab({
           }}
         >
           <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
-            Create Form ({forms.length})
+            Disposition Forms ({forms.length})
           </h4>
 
-          {canManageCampaign && (
+          {effectiveCanManage && (
             <form onSubmit={handleSaveCreatedForm} style={{ display: "grid", gap: 12 }}>
               <label style={{ fontSize: 12, fontWeight: 700, maxWidth: 360, color: "#334155" }}>
                 Form Name *
                 <input
                   required
-                  placeholder="e.g. Inventory Detail"
+                  placeholder="e.g. Customer info"
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
                   style={{
@@ -1250,7 +1777,7 @@ export default function CampaignSettingsTab({
 
               <div style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
-                  Link Form to Disposition(s) (form shows only when a linked disposition is selected):
+                  Link Form to Disposition(s):
                 </span>
                 <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12.5 }}>
                   {(dispositions || []).map((d) => (
@@ -1266,11 +1793,6 @@ export default function CampaignSettingsTab({
                       {d.name}
                     </label>
                   ))}
-                  {(dispositions || []).length === 0 && (
-                    <span style={{ color: "#64748b" }}>
-                      Add dispositions first to link them to this form.
-                    </span>
-                  )}
                 </div>
               </div>
 
@@ -1284,12 +1806,31 @@ export default function CampaignSettingsTab({
                   gap: 8,
                 }}
               >
-                <strong style={{ fontSize: 12 }}>
-                  Add Field to &ldquo;{formName || "Form"}&rdquo;
-                </strong>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <strong style={{ fontSize: 12 }}>
+                    Add Field to &ldquo;{formName || "Form"}&rdquo;
+                  </strong>
+                  <button
+                    type="button"
+                    onClick={handleQuickAddToIntoDraftForm}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #86efac",
+                      background: "#f0fdf4",
+                      color: "#166534",
+                      fontWeight: 700,
+                      fontSize: 11.5,
+                      cursor: "pointer",
+                    }}
+                  >
+                    + Add &ldquo;To&rdquo; Field
+                  </button>
+                </div>
+
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
-                    placeholder="Field label (e.g. Quantity, City)"
+                    placeholder="Field label (e.g. To, Remark, City)"
                     value={newFormField.label}
                     onChange={(e) =>
                       setNewFormField((f) => ({ ...f, label: e.target.value }))
@@ -1313,15 +1854,15 @@ export default function CampaignSettingsTab({
                       background: "#ffffff",
                     }}
                   >
+                    <option value="text">Text</option>
                     <option value="number">Number</option>
                     <option value="select">Dropdown</option>
                     <option value="radio">Radio</option>
-                    <option value="text">Text</option>
                     <option value="date">Date</option>
                   </select>
                   {["select", "radio"].includes(newFormField.field_type) && (
                     <input
-                      placeholder="Options (e.g. Mumbai, Pune, Bangalore)"
+                      placeholder="Options (comma separated)"
                       value={newFormField.optionsText}
                       onChange={(e) =>
                         setNewFormField((f) => ({ ...f, optionsText: e.target.value }))
@@ -1348,7 +1889,7 @@ export default function CampaignSettingsTab({
                       cursor: "pointer",
                     }}
                   >
-                    + Add Form Field
+                    + Add Field
                   </button>
                 </div>
 
@@ -1358,6 +1899,9 @@ export default function CampaignSettingsTab({
                       <span
                         key={`${df.key}-${i}`}
                         style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
                           padding: "3px 8px",
                           borderRadius: 6,
                           background: "#ffffff",
@@ -1366,6 +1910,20 @@ export default function CampaignSettingsTab({
                       >
                         <strong>{df.label}</strong> ({df.field_type}
                         {df.options?.length ? `: ${df.options.join(", ")}` : ""})
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFieldFromDraftForm(i)}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "#dc2626",
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            padding: 0,
+                          }}
+                        >
+                          ×
+                        </button>
                       </span>
                     ))}
                   </div>
@@ -1392,6 +1950,289 @@ export default function CampaignSettingsTab({
             </form>
           )}
 
+          {/* Existing Forms List with Full Edit & Delete */}
+          <div style={{ display: "grid", gap: 10 }}>
+            {(forms || []).map((fm) => {
+              const isEditingThisForm = editingFormId === fm.id;
+              const linkedList = Array.isArray(fm.linked_dispositions)
+                ? fm.linked_dispositions
+                : [];
+              const fieldsList = normalizeFormFields(fm.fields);
+
+              return (
+                <div
+                  key={fm.id}
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    background: "#ffffff",
+                  }}
+                >
+                  {isEditingThisForm ? (
+                    <form onSubmit={(e) => handleSaveEditedForm(e, fm)} style={{ display: "grid", gap: 10 }}>
+                      <label style={{ fontSize: 12, fontWeight: 700, color: "#334155", maxWidth: 340 }}>
+                        Form Name *
+                        <input
+                          required
+                          value={editFormName}
+                          onChange={(e) => setEditFormName(e.target.value)}
+                          style={{
+                            width: "100%",
+                            padding: "6px 9px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            marginTop: 4,
+                            boxSizing: "border-box",
+                          }}
+                        />
+                      </label>
+
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", fontSize: 12.5 }}>
+                        <strong style={{ color: "#334155" }}>Linked Dispositions:</strong>
+                        {(dispositions || []).map((d) => (
+                          <label key={d.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={editFormLinkedDisps.includes(d.name)}
+                              onChange={() => toggleEditFormLinkedDisp(d.name)}
+                            />
+                            {d.name}
+                          </label>
+                        ))}
+                      </div>
+
+                      <div style={{ display: "grid", gap: 6 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                          <strong style={{ fontSize: 12.5, color: "#334155" }}>
+                            Form Fields ({editFormFields.length})
+                          </strong>
+                          <button
+                            type="button"
+                            onClick={handleQuickAddToIntoEditedForm}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #86efac",
+                              background: "#f0fdf4",
+                              color: "#166534",
+                              fontWeight: 700,
+                              fontSize: 11.5,
+                              cursor: "pointer",
+                            }}
+                          >
+                            + Add &ldquo;To&rdquo; Field
+                          </button>
+                        </div>
+
+                        {editFormFields.map((ff, idx) => (
+                          <div
+                            key={`${ff.key}-${idx}`}
+                            style={{
+                              display: "flex",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                              padding: 8,
+                              borderRadius: 6,
+                              background: "#f8fafc",
+                              border: "1px solid #e2e8f0",
+                            }}
+                          >
+                            <input
+                              value={ff.label}
+                              onChange={(e) =>
+                                handleUpdateEditFormField(idx, { label: e.target.value })
+                              }
+                              placeholder="Field label"
+                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                            />
+                            <select
+                              value={ff.field_type}
+                              onChange={(e) =>
+                                handleUpdateEditFormField(idx, { field_type: e.target.value })
+                              }
+                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                            >
+                              <option value="text">Text</option>
+                              <option value="number">Number</option>
+                              <option value="select">Dropdown</option>
+                              <option value="radio">Radio</option>
+                              <option value="date">Date</option>
+                            </select>
+                            {["select", "radio"].includes(ff.field_type) && (
+                              <input
+                                value={(ff.options || []).join(", ")}
+                                onChange={(e) =>
+                                  handleUpdateEditFormField(idx, {
+                                    options: normalizeOptionsList(e.target.value),
+                                  })
+                                }
+                                placeholder="Options (comma separated)"
+                                style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                              />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveEditFormField(idx)}
+                              style={{
+                                padding: "4px 9px",
+                                borderRadius: 6,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#991b1b",
+                                cursor: "pointer",
+                                fontSize: 12,
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        ))}
+
+                        {/* Add New Field Row Inside Edit Mode */}
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+                          <input
+                            placeholder="New field label..."
+                            value={editAddField.label}
+                            onChange={(e) =>
+                              setEditAddField((f) => ({ ...f, label: e.target.value }))
+                            }
+                            style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <select
+                            value={editAddField.field_type}
+                            onChange={(e) =>
+                              setEditAddField((f) => ({ ...f, field_type: e.target.value }))
+                            }
+                            style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          >
+                            <option value="text">Text</option>
+                            <option value="number">Number</option>
+                            <option value="select">Dropdown</option>
+                            <option value="radio">Radio</option>
+                            <option value="date">Date</option>
+                          </select>
+                          {["select", "radio"].includes(editAddField.field_type) && (
+                            <input
+                              placeholder="Options (comma separated)"
+                              value={editAddField.optionsText}
+                              onChange={(e) =>
+                                setEditAddField((f) => ({ ...f, optionsText: e.target.value }))
+                              }
+                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleAddFieldIntoEditedForm}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              background: "#f8fafc",
+                              fontWeight: 600,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            + Add Field
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          type="submit"
+                          style={{
+                            padding: "6px 13px",
+                            borderRadius: 6,
+                            border: "1px solid #15803d",
+                            background: "#16a34a",
+                            color: "#ffffff",
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Save Form
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingFormId(null)}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            background: "#ffffff",
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13.5, color: "#0f172a" }}>{fm.name}</strong>
+                          {linkedList.length > 0 && (
+                            <span style={{ fontSize: 12, color: "#64748b" }}>
+                              → {linkedList.join(", ")}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12, color: "#475569" }}>
+                          Fields:{" "}
+                          {fieldsList.length > 0
+                            ? fieldsList.map((f) => `${f.label} (${f.field_type})`).join(", ")
+                            : "None"}
+                        </div>
+                      </div>
+
+                      {effectiveCanManage && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => startEditForm(fm)}
+                            style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteForm(fm)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#991b1b",
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Preview / Fill Linked Form */}
           <div
             style={{
               paddingTop: 12,
