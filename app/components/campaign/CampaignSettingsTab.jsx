@@ -57,7 +57,7 @@ function normalizeFormFields(fields = []) {
 }
 
 const SETTINGS_SECTIONS = [
-  { id: "details", label: "Details" },
+  { id: "all", label: "All Settings" },
   { id: "disposition", label: "Disposition" },
   { id: "fields", label: "Campaign Field" },
   { id: "forms", label: "Create Form" },
@@ -91,16 +91,51 @@ export default function CampaignSettingsTab({
     [profile, campaign, teamUsers, campaignUsers, canManageCampaign]
   );
 
-  const [activeSection, setActiveSection] = useState("details");
+  const [activeSection, setActiveSection] = useState("all");
+  const [savingHidePhone, setSavingHidePhone] = useState(false);
 
-  const [editingDetails, setEditingDetails] = useState(false);
-  const [detailsForm, setDetailsForm] = useState({
-    name: campaign?.name || "",
-    description: campaign?.description || "",
-    hide_phone_numbers: Boolean(campaign?.hide_phone_numbers),
-    auto_dial: Boolean(campaign?.auto_dial),
-  });
-  const [savingDetails, setSavingDetails] = useState(false);
+  const [fetchedCallFields, setFetchedCallFields] = useState([]);
+  const resolvedCallFields = useMemo(() => {
+    if (Array.isArray(callFields) && callFields.length > 0) return callFields;
+    return fetchedCallFields;
+  }, [callFields, fetchedCallFields]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function syncMissingCallFields() {
+      if (!campaign?.id || !session?.access_token) return;
+      if (Array.isArray(callFields) && callFields.length > 0) return;
+
+      const params = new URLSearchParams({
+        campaign_id: campaign.id,
+        project_id: campaign.id,
+      });
+      if (profile?.role === "super_admin" && selectedTenantScope) {
+        params.set("tenant_id", selectedTenantScope);
+      }
+      const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (cancelled || !res.ok) return;
+      const list = Array.isArray(res.data?.call_fields)
+        ? res.data.call_fields
+        : Array.isArray(res.data?.fields)
+        ? res.data.fields
+        : [];
+      setFetchedCallFields(list);
+      if (list.length > 0) {
+        onUpdateCampaignConfig?.((cur) => ({
+          ...cur,
+          fields: list,
+          call_fields: list,
+        }));
+      }
+    }
+    syncMissingCallFields();
+    return () => {
+      cancelled = true;
+    };
+  }, [campaign?.id, session?.access_token, profile?.role, selectedTenantScope, callFields]);
 
   // Dispositions state
   const [primaryDispName, setPrimaryDispName] = useState("");
@@ -113,7 +148,7 @@ export default function CampaignSettingsTab({
     requires_followup: false,
   });
 
-  // Campaign custom fields state (Create + Edit + Delete)
+  // Campaign custom fields state
   const [fieldForm, setFieldForm] = useState({
     label: "",
     field_key: "",
@@ -143,7 +178,7 @@ export default function CampaignSettingsTab({
   });
   const [draftFormFields, setDraftFormFields] = useState([]);
 
-  // Edit Existing Form state (preserves fields, edits name/linked dispositions/fields, adds/removes fields)
+  // Edit Existing Form state
   const [editingFormId, setEditingFormId] = useState(null);
   const [editFormName, setEditFormName] = useState("");
   const [editFormLinkedDisps, setEditFormLinkedDisps] = useState([]);
@@ -162,46 +197,27 @@ export default function CampaignSettingsTab({
   });
 
   useEffect(() => {
-    setDetailsForm({
-      name: campaign?.name || "",
-      description: campaign?.description || "",
-      hide_phone_numbers: Boolean(campaign?.hide_phone_numbers),
-      auto_dial: Boolean(campaign?.auto_dial),
-    });
-    setEditingDetails(false);
-  }, [
-    campaign?.id,
-    campaign?.name,
-    campaign?.description,
-    campaign?.hide_phone_numbers,
-    campaign?.auto_dial,
-  ]);
-
-  useEffect(() => {
     const nextFlags = {};
-    for (const cf of callFields || []) {
+    for (const cf of resolvedCallFields || []) {
       nextFlags[cf.id] = {
         is_editable: cf.is_editable !== false,
         is_displayed: cf.is_displayed !== false,
       };
     }
     setFieldDraftFlags(nextFlags);
-  }, [callFields]);
+  }, [resolvedCallFields]);
 
   const hasToFieldInCampaign = useMemo(() => {
-    return (callFields || []).some(
+    return (resolvedCallFields || []).some(
       (cf) =>
         String(cf?.field_key || "").trim().toLowerCase() === "to" ||
         String(cf?.label || "").trim().toLowerCase() === "to"
     );
-  }, [callFields]);
-
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const ingestEndpoint = campaign?.id ? `${origin}/api/campaigns/${campaign.id}/ingest` : "—";
+  }, [resolvedCallFields]);
 
   const sectionCounts = {
     disposition: dispositions.length,
-    fields: callFields.length,
+    fields: resolvedCallFields.length,
     forms: forms.length,
   };
 
@@ -226,19 +242,12 @@ export default function CampaignSettingsTab({
       : {};
   }
 
-  async function handleSaveDetails(e) {
-    e.preventDefault();
+  async function handleToggleHidePhone(nextChecked) {
     if (!campaign?.id || !effectiveCanManage) return;
-    setSavingDetails(true);
+    setSavingHidePhone(true);
     try {
-      const nextPatch = {
-        name: detailsForm.name.trim() || campaign.name,
-        description: detailsForm.description,
-        hide_phone_numbers: Boolean(detailsForm.hide_phone_numbers),
-        auto_dial: Boolean(detailsForm.auto_dial),
-      };
-
-      onPatchCampaign?.(nextPatch);
+      const checkedVal = Boolean(nextChecked);
+      onPatchCampaign?.({ hide_phone_numbers: checkedVal });
 
       if (session?.access_token) {
         await safeJsonFetch("/api/projects", {
@@ -248,21 +257,16 @@ export default function CampaignSettingsTab({
             id: campaign.id,
             campaign_id: campaign.id,
             project_id: campaign.id,
-            ...nextPatch,
+            hide_phone_numbers: checkedVal,
             ...tenantPayloadExtra(),
           }),
         });
       }
 
-      setEditingDetails(false);
-      onNotify?.(
-        `Updated campaign settings (Hide phone numbers: ${
-          nextPatch.hide_phone_numbers ? "Enabled" : "Disabled"
-        }).`
-      );
+      onNotify?.(`Hide phone numbers ${checkedVal ? "Enabled" : "Disabled"}.`);
       await onReloadAll?.();
     } finally {
-      setSavingDetails(false);
+      setSavingHidePhone(false);
     }
   }
 
@@ -322,7 +326,6 @@ export default function CampaignSettingsTab({
     setPrimaryDispName("");
     setSecondaryDispInput("");
     setRequiresFollowup(false);
-    setActiveSection("disposition");
     onNotify?.(`Added primary disposition "${cleanPrimary}".`);
     await onReloadAll?.();
   }
@@ -373,7 +376,6 @@ export default function CampaignSettingsTab({
       ),
     }));
     setEditingDispId(null);
-    setActiveSection("disposition");
     onNotify?.("Disposition updated.");
     await onReloadAll?.();
   }
@@ -472,11 +474,13 @@ export default function CampaignSettingsTab({
       }
     }
 
+    const nextList = [...(resolvedCallFields || []), createdField];
+    setFetchedCallFields(nextList);
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
-      fields: [...(cur.fields || callFields || []), createdField],
+      fields: nextList,
+      call_fields: nextList,
     }));
-    setActiveSection("fields");
     onNotify?.(`Added campaign field "${cleanLabel}".`);
     await onReloadAll?.();
   }
@@ -561,21 +565,24 @@ export default function CampaignSettingsTab({
       }
     }
 
+    const nextList = (resolvedCallFields || []).map((item) =>
+      item.id === cf.id
+        ? {
+            ...item,
+            label: cleanLabel,
+            field_key: cleanKey,
+            field_type: editingFieldForm.field_type,
+            options: parsedOptions,
+            is_editable: Boolean(editingFieldForm.is_editable),
+            is_displayed: Boolean(editingFieldForm.is_displayed),
+          }
+        : item
+    );
+    setFetchedCallFields(nextList);
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
-      fields: (cur.fields || callFields || []).map((item) =>
-        item.id === cf.id
-          ? {
-              ...item,
-              label: cleanLabel,
-              field_key: cleanKey,
-              field_type: editingFieldForm.field_type,
-              options: parsedOptions,
-              is_editable: Boolean(editingFieldForm.is_editable),
-              is_displayed: Boolean(editingFieldForm.is_displayed),
-            }
-          : item
-      ),
+      fields: nextList,
+      call_fields: nextList,
     }));
     setEditingFieldId(null);
     onNotify?.(`Updated campaign field "${cleanLabel}".`);
@@ -584,7 +591,7 @@ export default function CampaignSettingsTab({
 
   async function handleApplyFieldFlags() {
     if (!effectiveCanManage) return;
-    const updatedFields = (callFields || []).map((cf) => {
+    const updatedFields = (resolvedCallFields || []).map((cf) => {
       const draft = fieldDraftFlags[cf.id] || {
         is_editable: cf.is_editable !== false,
         is_displayed: cf.is_displayed !== false,
@@ -596,9 +603,11 @@ export default function CampaignSettingsTab({
       };
     });
 
+    setFetchedCallFields(updatedFields);
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
       fields: updatedFields,
+      call_fields: updatedFields,
     }));
 
     if (session?.access_token) {
@@ -619,7 +628,6 @@ export default function CampaignSettingsTab({
       }
     }
 
-    setActiveSection("fields");
     onNotify?.("Applied Editable & Display field settings.");
   }
 
@@ -650,17 +658,19 @@ export default function CampaignSettingsTab({
         return;
       }
     }
+    const nextList = (resolvedCallFields || []).filter((f) => f.id !== field.id);
+    setFetchedCallFields(nextList);
     onUpdateCampaignConfig?.((cur) => ({
       ...cur,
-      fields: (cur.fields || callFields || []).filter((f) => f.id !== field.id),
+      fields: nextList,
+      call_fields: nextList,
     }));
     if (editingFieldId === field.id) setEditingFieldId(null);
-    setActiveSection("fields");
     onNotify?.(`Deleted field "${field.label}".`);
     await onReloadAll?.();
   }
 
-  // --- Create Form & Edit Form (Create + Edit + Add/Remove Fields + Delete) ---
+  // --- Create Form & Edit Form ---
   function buildFormFieldFromInput(input, fallbackIndex = 0) {
     const label = String(input?.label || "").trim();
     if (!label) return null;
@@ -751,7 +761,6 @@ export default function CampaignSettingsTab({
     setLinkedDispositions([]);
     setDraftFormFields([]);
     setNewFormField({ label: "", field_type: "text", optionsText: "" });
-    setActiveSection("forms");
     onNotify?.(`Saved form "${createdForm.name}" with ${createdForm.fields.length} field(s).`);
     await onReloadAll?.();
   }
@@ -925,15 +934,58 @@ export default function CampaignSettingsTab({
     }
 
     setFormValues({ customer_name: "", phone: "", dynamic: {} });
-    setActiveSection("forms");
     onNotify?.(
       `Saved "${activeForm.name}" submission under disposition "${selectedTestDisposition}".`
     );
     await onReloadAll?.();
   }
 
+  const showDispositions = activeSection === "all" || activeSection === "disposition";
+  const showFields = activeSection === "all" || activeSection === "fields";
+  const showForms = activeSection === "all" || activeSection === "forms";
+
   return (
-    <div style={{ display: "grid", gap: 16 }}>
+    <div style={{ display: "grid", gap: 14 }}>
+      {/* Compact Hide Phone Number Bar */}
+      <div
+        style={{
+          padding: "12px 16px",
+          border: "1px solid #cbd5e1",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 12,
+        }}
+      >
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 13.5,
+            fontWeight: 700,
+            color: "#0f172a",
+            cursor: effectiveCanManage && !savingHidePhone ? "pointer" : "default",
+          }}
+        >
+          <input
+            type="checkbox"
+            disabled={!effectiveCanManage || savingHidePhone}
+            checked={Boolean(campaign?.hide_phone_numbers)}
+            onChange={(e) => handleToggleHidePhone(e.target.checked)}
+          />
+          <span>Hide phone number</span>
+        </label>
+        <span style={{ fontSize: 12.5, fontWeight: 600, color: "#475569" }}>
+          {campaign?.hide_phone_numbers ? "Enabled" : "Disabled"}
+          {savingHidePhone ? " (Saving...)" : ""}
+        </span>
+      </div>
+
+      {/* Section Filter Tabs (Single Details concept — no duplicate Details tab) */}
       <div
         role="tablist"
         aria-label="Campaign Settings Sections"
@@ -993,185 +1045,8 @@ export default function CampaignSettingsTab({
         })}
       </div>
 
-      {/* DETAILS SECTION */}
-      {activeSection === "details" && (
-        <div
-          style={{
-            padding: 18,
-            border: "1px solid #cbd5e1",
-            borderRadius: 10,
-            background: "#ffffff",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 10,
-              marginBottom: 14,
-              paddingBottom: 10,
-              borderBottom: "1px solid #f1f5f9",
-            }}
-          >
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>Details</h3>
-            {effectiveCanManage && !editingDetails && (
-              <button
-                type="button"
-                onClick={() => {
-                  setDetailsForm({
-                    name: campaign?.name || "",
-                    description: campaign?.description || "",
-                    hide_phone_numbers: Boolean(campaign?.hide_phone_numbers),
-                    auto_dial: Boolean(campaign?.auto_dial),
-                  });
-                  setEditingDetails(true);
-                }}
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: 7,
-                  border: "1px solid #047857",
-                  background: "#059669",
-                  color: "#ffffff",
-                  fontWeight: 600,
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                Edit
-              </button>
-            )}
-          </div>
-
-          {!editingDetails ? (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "180px 1fr",
-                rowGap: 12,
-                columnGap: 16,
-                fontSize: 13,
-              }}
-            >
-              <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>
-                Hide phone numbers
-              </div>
-              <div>
-                <strong>{campaign?.hide_phone_numbers ? "Enabled" : "Disabled"}</strong>
-              </div>
-
-              <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>
-                API Endpoint
-              </div>
-              <div>
-                <code>{ingestEndpoint}</code>
-              </div>
-
-              <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>Auto Dial</div>
-              <div>{campaign?.auto_dial ? "Enabled" : "Disabled"}</div>
-
-              <div style={{ fontWeight: 700, textAlign: "right", color: "#334155" }}>Started At</div>
-              <div>
-                {campaign?.created_at
-                  ? new Date(campaign.created_at).toLocaleString()
-                  : "Active Campaign"}
-              </div>
-            </div>
-          ) : (
-            <form onSubmit={handleSaveDetails} style={{ display: "grid", gap: 12, maxWidth: 540 }}>
-              <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
-                Campaign Name
-                <input
-                  value={detailsForm.name}
-                  onChange={(e) => setDetailsForm((f) => ({ ...f, name: e.target.value }))}
-                  required
-                  style={{
-                    width: "100%",
-                    padding: "8px 10px",
-                    marginTop: 4,
-                    borderRadius: 7,
-                    border: "1px solid #cbd5e1",
-                    boxSizing: "border-box",
-                  }}
-                />
-              </label>
-              <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
-                Description
-                <input
-                  value={detailsForm.description}
-                  onChange={(e) => setDetailsForm((f) => ({ ...f, description: e.target.value }))}
-                  style={{
-                    width: "100%",
-                    padding: "8px 10px",
-                    marginTop: 4,
-                    borderRadius: 7,
-                    border: "1px solid #cbd5e1",
-                    boxSizing: "border-box",
-                  }}
-                />
-              </label>
-              <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
-                <label style={{ fontWeight: 600, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(detailsForm.hide_phone_numbers)}
-                    onChange={(e) =>
-                      setDetailsForm((f) => ({ ...f, hide_phone_numbers: e.target.checked }))
-                    }
-                  />{" "}
-                  Hide phone numbers (mask customer numbers)
-                </label>
-                <label style={{ cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(detailsForm.auto_dial)}
-                    onChange={(e) =>
-                      setDetailsForm((f) => ({ ...f, auto_dial: e.target.checked }))
-                    }
-                  />{" "}
-                  Auto Dial
-                </label>
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="submit"
-                  disabled={savingDetails}
-                  style={{
-                    padding: "7px 14px",
-                    borderRadius: 7,
-                    border: "1px solid #1d4ed8",
-                    background: "#2563eb",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  {savingDetails ? "Saving..." : "Save Details"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingDetails(false)}
-                  style={{
-                    padding: "7px 12px",
-                    borderRadius: 7,
-                    border: "1px solid #cbd5e1",
-                    background: "#ffffff",
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      )}
-
-      {/* DISPOSITIONS SECTION (Create, Edit, Delete) */}
-      {activeSection === "disposition" && (
+      {/* DISPOSITIONS SECTION */}
+      {showDispositions && (
         <div
           style={{
             padding: 18,
@@ -1389,8 +1264,8 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
-      {/* CAMPAIGN CUSTOM FIELDS SECTION (Create + "To" Field + Edit + Delete) */}
-      {activeSection === "fields" && (
+      {/* CAMPAIGN CUSTOM FIELDS SECTION */}
+      {showFields && (
         <div
           style={{
             padding: 18,
@@ -1410,9 +1285,14 @@ export default function CampaignSettingsTab({
               gap: 8,
             }}
           >
-            <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
-              Campaign Field ({callFields.length})
-            </h4>
+            <div>
+              <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
+                Campaign Field — Custom Call Capture ({resolvedCallFields.length})
+              </h4>
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                Custom fields displayed while talking on a call to capture customer details.
+              </div>
+            </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               {effectiveCanManage && !hasToFieldInCampaign && (
                 <button
@@ -1432,7 +1312,7 @@ export default function CampaignSettingsTab({
                   + Add &ldquo;To&rdquo; Field
                 </button>
               )}
-              {effectiveCanManage && (callFields || []).length > 0 && (
+              {effectiveCanManage && (resolvedCallFields || []).length > 0 && (
                 <button
                   type="button"
                   onClick={handleApplyFieldFlags}
@@ -1550,7 +1430,7 @@ export default function CampaignSettingsTab({
               </tr>
             </thead>
             <tbody>
-              {(callFields || []).map((cf) => {
+              {(resolvedCallFields || []).map((cf) => {
                 const isEditingThis = editingFieldId === cf.id;
                 const draft = fieldDraftFlags[cf.id] || {
                   is_editable: cf.is_editable !== false,
@@ -1727,7 +1607,7 @@ export default function CampaignSettingsTab({
                   </tr>
                 );
               })}
-              {(callFields || []).length === 0 && (
+              {(resolvedCallFields || []).length === 0 && (
                 <tr>
                   <td colSpan={effectiveCanManage ? 5 : 4} style={{ color: "#64748b" }}>
                     No campaign fields added yet.
@@ -1739,8 +1619,8 @@ export default function CampaignSettingsTab({
         </div>
       )}
 
-      {/* DISPOSITION FORMS SECTION (Create + Edit Fields/Links + Delete) */}
-      {activeSection === "forms" && (
+      {/* DISPOSITION FORMS SECTION */}
+      {showForms && (
         <div
           style={{
             padding: 18,
@@ -1806,7 +1686,15 @@ export default function CampaignSettingsTab({
                   gap: 8,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
                   <strong style={{ fontSize: 12 }}>
                     Add Field to &ldquo;{formName || "Form"}&rdquo;
                   </strong>
@@ -1970,8 +1858,13 @@ export default function CampaignSettingsTab({
                   }}
                 >
                   {isEditingThisForm ? (
-                    <form onSubmit={(e) => handleSaveEditedForm(e, fm)} style={{ display: "grid", gap: 10 }}>
-                      <label style={{ fontSize: 12, fontWeight: 700, color: "#334155", maxWidth: 340 }}>
+                    <form
+                      onSubmit={(e) => handleSaveEditedForm(e, fm)}
+                      style={{ display: "grid", gap: 10 }}
+                    >
+                      <label
+                        style={{ fontSize: 12, fontWeight: 700, color: "#334155", maxWidth: 340 }}
+                      >
                         Form Name *
                         <input
                           required
@@ -1988,10 +1881,26 @@ export default function CampaignSettingsTab({
                         />
                       </label>
 
-                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", fontSize: 12.5 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: 10,
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          fontSize: 12.5,
+                        }}
+                      >
                         <strong style={{ color: "#334155" }}>Linked Dispositions:</strong>
                         {(dispositions || []).map((d) => (
-                          <label key={d.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                          <label
+                            key={d.id}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              cursor: "pointer",
+                            }}
+                          >
                             <input
                               type="checkbox"
                               checked={editFormLinkedDisps.includes(d.name)}
@@ -2003,7 +1912,15 @@ export default function CampaignSettingsTab({
                       </div>
 
                       <div style={{ display: "grid", gap: 6 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 8,
+                          }}
+                        >
                           <strong style={{ fontSize: 12.5, color: "#334155" }}>
                             Form Fields ({editFormFields.length})
                           </strong>
@@ -2045,14 +1962,22 @@ export default function CampaignSettingsTab({
                                 handleUpdateEditFormField(idx, { label: e.target.value })
                               }
                               placeholder="Field label"
-                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                              }}
                             />
                             <select
                               value={ff.field_type}
                               onChange={(e) =>
                                 handleUpdateEditFormField(idx, { field_type: e.target.value })
                               }
-                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                              }}
                             >
                               <option value="text">Text</option>
                               <option value="number">Number</option>
@@ -2069,7 +1994,11 @@ export default function CampaignSettingsTab({
                                   })
                                 }
                                 placeholder="Options (comma separated)"
-                                style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                                style={{
+                                  padding: "5px 8px",
+                                  borderRadius: 6,
+                                  border: "1px solid #cbd5e1",
+                                }}
                               />
                             )}
                             <button
@@ -2090,8 +2019,15 @@ export default function CampaignSettingsTab({
                           </div>
                         ))}
 
-                        {/* Add New Field Row Inside Edit Mode */}
-                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            marginTop: 4,
+                          }}
+                        >
                           <input
                             placeholder="New field label..."
                             value={editAddField.label}
@@ -2120,7 +2056,11 @@ export default function CampaignSettingsTab({
                               onChange={(e) =>
                                 setEditAddField((f) => ({ ...f, optionsText: e.target.value }))
                               }
-                              style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                              }}
                             />
                           )}
                           <button
@@ -2184,7 +2124,14 @@ export default function CampaignSettingsTab({
                       }}
                     >
                       <div style={{ display: "grid", gap: 4 }}>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                          }}
+                        >
                           <strong style={{ fontSize: 13.5, color: "#0f172a" }}>{fm.name}</strong>
                           {linkedList.length > 0 && (
                             <span style={{ fontSize: 12, color: "#64748b" }}>
