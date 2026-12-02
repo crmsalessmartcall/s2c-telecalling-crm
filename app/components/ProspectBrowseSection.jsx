@@ -3,6 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { exportLeadsWithFormDataToCsv } from "@/lib/leadSampleHelpers";
+import {
+  canRoleBeAllocatedLeads,
+  canRoleMakeCalls,
+  canRoleTransferLeads,
+  isTenantAdminRole,
+} from "@/lib/hierarchy";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -286,9 +292,17 @@ export default function ProspectBrowseSection({
   onDownloadCsv,
 }) {
   const isAgent = profile?.role === "agent";
+  const isTenantAdmin = isTenantAdminRole(profile?.role);
+  const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
+  const canTransfer = useMemo(
+    () => canRoleTransferLeads(profile?.role),
+    [profile?.role]
+  );
+
   const canEditPrimaryPhoneBase =
     !isAgent &&
-    ["admin", "super_admin", "manager", "tenant_admin"].includes(
+    !isTenantAdmin &&
+    ["admin", "super_admin", "manager"].includes(
       String(profile?.role || "").toLowerCase()
     );
 
@@ -335,7 +349,9 @@ export default function ProspectBrowseSection({
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState([]);
 
-  const [bulkAction, setBulkAction] = useState("assign");
+  const [bulkAction, setBulkAction] = useState(
+    canTransfer ? "assign" : "disposition"
+  );
   const [bulkAssigneeId, setBulkAssigneeId] = useState("");
   const [bulkDisposition, setBulkDisposition] = useState("");
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
@@ -358,7 +374,7 @@ export default function ProspectBrowseSection({
   const [editValidationError, setEditValidationError] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // Direct single-lead calling workspace inside Prospect Browse
+  // Direct single-lead calling workspace inside Prospect Browse (only for calling roles)
   const [callingLeadId, setCallingLeadId] = useState(null);
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -383,6 +399,18 @@ export default function ProspectBrowseSection({
   const hydratedCallLeadKeyRef = useRef("");
 
   useEffect(() => {
+    if (!canTransfer && bulkAction === "assign") {
+      setBulkAction("disposition");
+    }
+  }, [canTransfer, bulkAction]);
+
+  useEffect(() => {
+    if (!canCall && callingLeadId) {
+      setCallingLeadId(null);
+    }
+  }, [canCall, callingLeadId]);
+
+  useEffect(() => {
     const timer = setInterval(() => {
       setNowTick(Date.now());
     }, 5000);
@@ -391,14 +419,15 @@ export default function ProspectBrowseSection({
 
   useEffect(() => {
     if (!initialCallLead?.id) return;
+    onClearInitialCallLead?.();
+    if (!canCall) return;
     hydratedCallLeadKeyRef.current = "";
     setEditingLead(null);
     setCallingLeadId(initialCallLead.id);
     if (typeof onStartProspectCall === "function") {
       onStartProspectCall(initialCallLead);
     }
-    onClearInitialCallLead?.();
-  }, [initialCallLead, onClearInitialCallLead, onStartProspectCall]);
+  }, [initialCallLead, onClearInitialCallLead, onStartProspectCall, canCall]);
 
   const minAllowedFollowUpInput = useMemo(
     () => toLocalDateTimeInputValue(nowTick),
@@ -441,12 +470,12 @@ export default function ProspectBrowseSection({
   }, [callFields]);
 
   const activeCallingLead = useMemo(() => {
-    if (!callingLeadId) return null;
+    if (!callingLeadId || !canCall) return null;
     const found = (leads || []).find((l) => l.id === callingLeadId) || null;
     if (found) return found;
     if (initialCallLead?.id === callingLeadId) return initialCallLead;
     return null;
-  }, [leads, callingLeadId, initialCallLead]);
+  }, [leads, callingLeadId, initialCallLead, canCall]);
 
   useEffect(() => {
     const leadId = activeCallingLead?.id || "";
@@ -586,11 +615,12 @@ export default function ProspectBrowseSection({
     return map;
   }, [teamUsers]);
 
+  // Never allocate leads to tenant_admin
   const allocationUsers = useMemo(() => {
-    if (Array.isArray(eligibleAssignees)) {
-      return eligibleAssignees;
-    }
-    return teamUsers || [];
+    const sourceList = Array.isArray(eligibleAssignees)
+      ? eligibleAssignees
+      : teamUsers || [];
+    return sourceList.filter((u) => canRoleBeAllocatedLeads(u?.role));
   }, [eligibleAssignees, teamUsers]);
 
   const otherFieldOptions = useMemo(() => {
@@ -897,7 +927,7 @@ export default function ProspectBrowseSection({
   }
 
   function handleCallRowClick(lead) {
-    if (!lead) return;
+    if (!lead || !canCall) return;
     hydratedCallLeadKeyRef.current = "";
     setEditingLead(null);
     setCallingLeadId(lead.id);
@@ -919,14 +949,14 @@ export default function ProspectBrowseSection({
   }
 
   function handlePlaceCall(phoneToDial) {
-    if (!activeCallingLead || !phoneToDial) return;
+    if (!activeCallingLead || !phoneToDial || !canCall) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
     onDialLead?.({ ...activeCallingLead, phone: phoneToDial });
   }
 
   async function handleSaveSingleLeadCall() {
-    if (!activeCallingLead) return;
+    if (!activeCallingLead || !canCall) return;
 
     const activeCallingHidePhone = Boolean(
       projectById[activeCallingLead.project_id || activeCallingLead.campaign_id]
@@ -1178,6 +1208,15 @@ export default function ProspectBrowseSection({
     setBulkSubmitting(true);
     try {
       if (bulkAction === "assign") {
+        if (!canTransfer) {
+          onNotify?.("Tenant Admin cannot transfer or assign leads.");
+          return;
+        }
+        const chosenUser = bulkAssigneeId ? userById[bulkAssigneeId] : null;
+        if (chosenUser && !canRoleBeAllocatedLeads(chosenUser.role)) {
+          onNotify?.("Leads cannot be allocated to Tenant Admin.");
+          return;
+        }
         if (onBulkAssign) {
           await onBulkAssign(selectedIds, bulkAssigneeId || null);
         } else {
@@ -1259,7 +1298,7 @@ export default function ProspectBrowseSection({
     onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
   }
 
-  if (activeCallingLead) {
+  if (activeCallingLead && canCall) {
     const activeCallingHidePhone = Boolean(
       projectById[activeCallingLead.project_id || activeCallingLead.campaign_id]
         ?.hide_phone_numbers
@@ -3559,22 +3598,24 @@ export default function ProspectBrowseSection({
                         Edit
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleCallRowClick(lead)}
-                        style={{
-                          padding: "5px 11px",
-                          borderRadius: 6,
-                          border: "1px solid #15803d",
-                          background: "#16a34a",
-                          color: "#ffffff",
-                          fontWeight: 700,
-                          fontSize: 12,
-                          cursor: "pointer",
-                        }}
-                      >
-                        Call
-                      </button>
+                      {canCall && (
+                        <button
+                          type="button"
+                          onClick={() => handleCallRowClick(lead)}
+                          style={{
+                            padding: "5px 11px",
+                            borderRadius: 6,
+                            border: "1px solid #15803d",
+                            background: "#16a34a",
+                            color: "#ffffff",
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Call
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -3681,12 +3722,14 @@ export default function ProspectBrowseSection({
                 fontWeight: 600,
               }}
             >
-              <option value="assign">Assign / Change Handler</option>
+              {canTransfer && (
+                <option value="assign">Transfer / Assign Handler</option>
+              )}
               <option value="disposition">Update Disposition</option>
               <option value="delete">Delete Selected (Permanent)</option>
             </select>
 
-            {bulkAction === "assign" && (
+            {bulkAction === "assign" && canTransfer && (
               <select
                 value={bulkAssigneeId}
                 onChange={(e) => setBulkAssigneeId(e.target.value)}
@@ -3747,7 +3790,7 @@ export default function ProspectBrowseSection({
               </button>
             )}
 
-            {bulkAction === "assign" && allocationUsers.length === 0 && (
+            {bulkAction === "assign" && canTransfer && allocationUsers.length === 0 && (
               <span style={{ fontSize: 12, color: "#b45309" }}>
                 Add users in the <strong>Members</strong> tab first to allocate leads.
               </span>
