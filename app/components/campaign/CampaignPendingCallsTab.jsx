@@ -1,15 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-
-function maskPhoneNumber(phone) {
-  const raw = String(phone || "").trim();
-  if (!raw) return "—";
-  const digits = raw.replace(/\D/g, "");
-  if (digits.length <= 4) return "****";
-  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
-}
+import { canRoleMakeCalls } from "@/lib/hierarchy";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -17,16 +10,39 @@ function getCustomFields(lead) {
     : {};
 }
 
-function getLeadFieldValue(lead, key) {
-  if (!lead || !key) return "";
-  if (key in lead && lead[key] !== undefined && lead[key] !== null) {
-    return lead[key];
-  }
+function getSecondaryDisposition(lead) {
   const cf = getCustomFields(lead);
-  if (key in cf && cf[key] !== undefined && cf[key] !== null) {
-    return cf[key];
+  return (
+    lead?.secondary_disposition ||
+    lead?.sub_disposition ||
+    cf?.secondary_disposition ||
+    cf?.sub_disposition ||
+    ""
+  );
+}
+
+function extractSecondaryOptions(disp) {
+  const raw = Array.isArray(disp?.secondary_options)
+    ? disp.secondary_options
+    : Array.isArray(disp?.sub_dispositions)
+    ? disp.sub_dispositions
+    : typeof disp?.secondary_options === "string"
+    ? disp.secondary_options.split(",")
+    : typeof disp?.sub_dispositions === "string"
+    ? disp.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
+function getSavedFormDataMap(lead) {
+  const cf = getCustomFields(lead);
+  if (cf.call_form_data && typeof cf.call_form_data === "object") {
+    return cf.call_form_data;
   }
-  return "";
+  if (cf.form_responses && typeof cf.form_responses === "object") {
+    return cf.form_responses;
+  }
+  return {};
 }
 
 function getUploadTypeLabel(lead) {
@@ -81,6 +97,34 @@ function formatCreatedDateTime(lead) {
   return parsed.toLocaleString();
 }
 
+function formatFollowUpLabel(lead) {
+  if (!lead?.follow_up_at) return "";
+  const d = new Date(lead.follow_up_at);
+  if (Number.isNaN(d.getTime())) return String(lead.follow_up_at);
+  return d.toLocaleString();
+}
+
+function toLocalDateTimeInputValue(dateOrMs = Date.now()) {
+  const d = new Date(dateOrMs);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
+function dispositionNeedsFollowUp(dispObj, dispName) {
+  if (dispObj && typeof dispObj.requires_followup === "boolean") {
+    return dispObj.requires_followup;
+  }
+  const lower = String(dispName || "").toLowerCase();
+  return (
+    lower.includes("follow") ||
+    lower.includes("call back") ||
+    lower.includes("callback")
+  );
+}
+
 function getInteractionHistory(lead) {
   const cf = getCustomFields(lead);
   const rawList = Array.isArray(lead?.call_history)
@@ -110,15 +154,10 @@ function getInteractionHistory(lead) {
         id: `hist-latest-${lead?.id || "0"}`,
         timestamp: lead.last_called_at || lead.updated_at || "",
         disposition: lead.disposition || "—",
-        secondaryDisposition:
-          lead.secondary_disposition ||
-          lead.sub_disposition ||
-          cf.secondary_disposition ||
-          cf.sub_disposition ||
-          "",
-        comment: lead.notes || getLeadFieldValue(lead, "remark") || "—",
-        duration: lead.call_duration || cf.call_duration || "—",
-        details: cf.call_details || "",
+        secondaryDisposition: getSecondaryDisposition(lead),
+        comment: lead.notes || cf?.remark || "—",
+        duration: lead.call_duration || cf?.call_duration || "—",
+        details: cf?.call_details || "",
       },
     ];
   }
@@ -126,185 +165,74 @@ function getInteractionHistory(lead) {
   return [];
 }
 
-function getFollowUpTimeMs(lead) {
-  if (!lead?.follow_up_at) return null;
-  const ms = new Date(lead.follow_up_at).getTime();
-  return Number.isNaN(ms) ? null : ms;
+function maskPhone(phone) {
+  const raw = String(phone || "");
+  if (!raw) return "—";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
 }
 
 function isFollowUpLead(lead) {
-  const st = String(lead?.status || "").toLowerCase();
-  const disp = String(lead?.disposition || "").toLowerCase();
-  return Boolean(lead?.follow_up_at) || st === "follow_up" || disp.includes("call back");
+  if (!lead) return false;
+  return Boolean(lead.follow_up_at) || lead.status === "follow_up";
 }
 
-function isDueOrOverdueFollowUp(lead, nowMs = Date.now()) {
-  const fuMs = getFollowUpTimeMs(lead);
-  if (fuMs !== null) {
-    return fuMs <= nowMs;
-  }
-  const st = String(lead?.status || "").toLowerCase();
-  return st === "follow_up";
-}
-
-function isFutureFollowUp(lead, nowMs = Date.now()) {
-  const fuMs = getFollowUpTimeMs(lead);
-  return fuMs !== null && fuMs > nowMs;
-}
-
-function isFreshLead(lead) {
+function isFreshUnattendedLead(lead) {
+  if (!lead) return false;
   if (isFollowUpLead(lead)) return false;
-  const st = String(lead?.status || "new").toLowerCase();
-  return !lead?.last_called_at && !lead?.disposition && st === "new";
+  const st = String(lead.status || "new").toLowerCase();
+  const hasCalledAt = Boolean(lead.last_called_at);
+  return !hasCalledAt && st === "new";
 }
 
-function isCallableNow(lead, nowMs = Date.now()) {
-  if (isFutureFollowUp(lead, nowMs)) return false;
-  return true;
-}
-
-function isDueToday(lead) {
-  const fuMs = getFollowUpTimeMs(lead);
-  if (fuMs === null) return false;
-  const parsed = new Date(fuMs);
-  const now = new Date();
-  return (
-    parsed.getFullYear() === now.getFullYear() &&
-    parsed.getMonth() === now.getMonth() &&
-    parsed.getDate() === now.getDate()
-  );
-}
-
-function formatAvailableAfter(targetDate, nowMs = Date.now()) {
-  if (!targetDate) return "";
-  const diffMs = targetDate.getTime() - nowMs;
-  const formattedTime = targetDate.toLocaleString();
-  if (diffMs <= 0) return formattedTime;
-
-  const totalMinutes = Math.ceil(diffMs / 60000);
-  if (totalMinutes < 60) {
-    return `${totalMinutes} minute(s) (${formattedTime})`;
-  }
-  const hours = Math.floor(totalMinutes / 60);
-  const mins = totalMinutes % 60;
-  if (hours < 24) {
-    return mins > 0
-      ? `${hours} hour(s) ${mins} minute(s) (${formattedTime})`
-      : `${hours} hour(s) (${formattedTime})`;
-  }
-  const days = Math.floor(hours / 24);
-  const remHours = hours % 24;
-  return remHours > 0
-    ? `${days} day(s) ${remHours} hour(s) (${formattedTime})`
-    : `${days} day(s) (${formattedTime})`;
-}
-
-function toEndOfDayMs(dateStr) {
-  if (!dateStr) return null;
-  const d = new Date(`${dateStr}T23:59:59.999`);
-  return Number.isNaN(d.getTime()) ? null : d.getTime();
-}
-
-function dispositionNeedsFollowUp(dispObj, dispName) {
-  if (dispObj && typeof dispObj.requires_followup === "boolean") {
-    return dispObj.requires_followup;
-  }
-  const lower = String(dispName || "").toLowerCase();
-  return lower.includes("follow") || lower.includes("call back") || lower.includes("callback");
-}
-
-function extractSecondaryOptions(disp) {
-  const raw = Array.isArray(disp?.secondary_options)
-    ? disp.secondary_options
-    : Array.isArray(disp?.sub_dispositions)
-    ? disp.sub_dispositions
-    : typeof disp?.secondary_options === "string"
-    ? disp.secondary_options.split(",")
-    : typeof disp?.sub_dispositions === "string"
-    ? disp.sub_dispositions.split(",")
-    : [];
-  return raw.map((s) => String(s || "").trim()).filter(Boolean);
-}
-
-function formatLocalDateTimeInput(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, "0");
-  const yyyy = date.getFullYear();
-  const mm = pad(date.getMonth() + 1);
-  const dd = pad(date.getDate());
-  const hh = pad(date.getHours());
-  const min = pad(date.getMinutes());
-  return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
-}
-
-function isPastDateTimeInput(dateTimeLocalStr) {
-  if (!dateTimeLocalStr) return false;
-  const chosen = new Date(dateTimeLocalStr);
-  if (Number.isNaN(chosen.getTime())) return true;
-  const currentMinute = new Date();
-  currentMinute.setSeconds(0, 0);
-  chosen.setSeconds(0, 0);
-  return chosen.getTime() < currentMinute.getTime();
+function isPendingCallLead(lead) {
+  if (!lead) return false;
+  if (isFollowUpLead(lead)) return true;
+  if (isFreshUnattendedLead(lead)) return true;
+  const st = String(lead.status || "").toLowerCase();
+  return st === "pending" || st === "in_progress";
 }
 
 export default function CampaignPendingCallsTab({
   session,
   profile,
+  selectedTenantScope,
   campaign,
+  teamUsers = [],
   callFields = [],
   dispositions = [],
   forms = [],
-  pendingCallLeads = [],
-  unassignedOpenLeads = [],
-  onAllocateNextUnassignedLead,
+  campaignLeads = [],
   isAgent,
-  mode = "pending",
-  initialLead = null,
-  onExitSingleCall,
+  hidePhoneNumbers = false,
   onReloadAll,
   onNotify,
   onDialLead,
+  onPatchLeads,
 }) {
-  const hidePhone = Boolean(campaign?.hide_phone_numbers);
+  const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
+
   const canEditPrimaryPhone =
     !isAgent &&
-    !hidePhone &&
-    ["admin", "super_admin", "manager", "tenant_admin"].includes(
+    !hidePhoneNumbers &&
+    ["admin", "super_admin", "manager"].includes(
       String(profile?.role || "").toLowerCase()
     );
 
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [notifiedFollowUpIds, setNotifiedFollowUpIds] = useState([]);
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
-
-  const [callType, setCallType] = useState("all");
-  const [dueByDate, setDueByDate] = useState("");
-  const [selectedDispositions, setSelectedDispositions] = useState([]);
-  const [fieldKey, setFieldKey] = useState("");
-  const [fieldValue, setFieldValue] = useState("");
-
-  const [appliedFilters, setAppliedFilters] = useState({
-    callType: "all",
-    dueByDate: "",
-    dispositions: [],
-    fieldKey: "",
-    fieldValue: "",
-  });
+  const [queueFilter, setQueueFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedAssigneeFilter, setSelectedAssigneeFilter] = useState("all");
+  const [selectedDispositionFilter, setSelectedDispositionFilter] = useState("all");
+  const [selectedUploadTypeFilter, setSelectedUploadTypeFilter] = useState("all");
 
   const [callingActive, setCallingActive] = useState(false);
-  const [queueIndex, setQueueIndex] = useState(0);
-  const [completedLeadIds, setCompletedLeadIds] = useState([]);
-  const [claimedFromUnassigned, setClaimedFromUnassigned] = useState([]);
-  const [emptyReason, setEmptyReason] = useState("");
+  const [activeCallLeadId, setActiveCallLeadId] = useState(null);
+  const [hydratedLeadId, setHydratedLeadId] = useState(null);
 
-  const [callTargetPhone, setCallTargetPhone] = useState("");
-  const [callPlacedForLead, setCallPlacedForLead] = useState(false);
-  const [selectedDisposition, setSelectedDisposition] = useState("");
-  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
-  const [followUpDateTime, setFollowUpDateTime] = useState("");
-  const [formValidationError, setFormValidationError] = useState("");
-  const [remark, setRemark] = useState("");
-  const [dynamicFormValues, setDynamicFormValues] = useState({});
+  // Collapsed by default so large field sets never block the calling workspace on initial load
+  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
 
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -313,13 +241,20 @@ export default function CampaignPendingCallsTab({
   const [secondaryNumbers, setSecondaryNumbers] = useState([]);
   const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
+  const [callTargetPhone, setCallTargetPhone] = useState("");
+  const [callPlacedForLead, setCallPlacedForLead] = useState(false);
 
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
-  const [savingCallResult, setSavingCallResult] = useState(false);
 
-  const hydratedLeadKeyRef = useRef("");
+  const [selectedDisposition, setSelectedDisposition] = useState("");
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
+  const [followUpDateTime, setFollowUpDateTime] = useState("");
+  const [remark, setRemark] = useState("");
+  const [dynamicFormValues, setDynamicFormValues] = useState({});
+  const [validationError, setValidationError] = useState("");
+  const [savingCall, setSavingCall] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -328,11 +263,25 @@ export default function CampaignPendingCallsTab({
     return () => clearInterval(timer);
   }, []);
 
+  const minAllowedFollowUpInput = useMemo(
+    () => toLocalDateTimeInputValue(nowTick),
+    [nowTick]
+  );
+
+  const userById = useMemo(() => {
+    const map = {};
+    for (const u of teamUsers || []) {
+      map[u.id] = u;
+    }
+    return map;
+  }, [teamUsers]);
+
   const campaignDispositions = useMemo(() => {
     const list = [];
     const seen = new Set();
     for (const d of dispositions || []) {
-      const name = typeof d === "string" ? d.trim() : String(d?.name || "").trim();
+      const name =
+        typeof d === "string" ? d.trim() : String(d?.name || "").trim();
       if (name && !seen.has(name.toLowerCase())) {
         seen.add(name.toLowerCase());
         list.push({
@@ -345,10 +294,243 @@ export default function CampaignPendingCallsTab({
     return list;
   }, [dispositions]);
 
+  const displayedCustomFields = useMemo(() => {
+    return (callFields || []).filter((cf) => cf?.is_displayed !== false);
+  }, [callFields]);
+
+  const allPendingLeads = useMemo(() => {
+    return (campaignLeads || []).filter((lead) => {
+      if (lead.is_deleted) return false;
+      if (isAgent && profile?.id && lead.assigned_to !== profile.id) return false;
+      return isPendingCallLead(lead);
+    });
+  }, [campaignLeads, isAgent, profile?.id]);
+
+  const counts = useMemo(() => {
+    let followUps = 0;
+    let overdue = 0;
+    let fresh = 0;
+
+    for (const l of allPendingLeads) {
+      if (isFollowUpLead(l)) {
+        followUps += 1;
+        if (l.follow_up_at && new Date(l.follow_up_at).getTime() <= nowTick) {
+          overdue += 1;
+        }
+      } else if (isFreshUnattendedLead(l)) {
+        fresh += 1;
+      }
+    }
+
+    return {
+      total: allPendingLeads.length,
+      followUps,
+      overdue,
+      fresh,
+    };
+  }, [allPendingLeads, nowTick]);
+
+  const filteredPendingLeads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = allPendingLeads.filter((lead) => {
+      if (queueFilter === "follow_up" && !isFollowUpLead(lead)) return false;
+      if (queueFilter === "fresh" && !isFreshUnattendedLead(lead)) return false;
+      if (queueFilter === "overdue") {
+        if (!lead.follow_up_at || new Date(lead.follow_up_at).getTime() > nowTick) {
+          return false;
+        }
+      }
+      if (selectedAssigneeFilter !== "all") {
+        if (selectedAssigneeFilter === "__unassigned__" && lead.assigned_to) {
+          return false;
+        }
+        if (
+          selectedAssigneeFilter !== "__unassigned__" &&
+          lead.assigned_to !== selectedAssigneeFilter
+        ) {
+          return false;
+        }
+      }
+      if (selectedDispositionFilter !== "all") {
+        if (
+          selectedDispositionFilter === "__none__" &&
+          String(lead.disposition || "").trim()
+        ) {
+          return false;
+        }
+        if (
+          selectedDispositionFilter !== "__none__" &&
+          String(lead.disposition || "").toLowerCase() !==
+            selectedDispositionFilter.toLowerCase()
+        ) {
+          return false;
+        }
+      }
+      if (selectedUploadTypeFilter !== "all") {
+        if (getUploadTypeLabel(lead) !== selectedUploadTypeFilter) return false;
+      }
+      if (q) {
+        const nameMatch = String(lead.name || "").toLowerCase().includes(q);
+        const phoneMatch = hidePhoneNumbers
+          ? false
+          : String(lead.phone || "").toLowerCase().includes(q);
+        const dispMatch = String(lead.disposition || "").toLowerCase().includes(q);
+        const secDispMatch = String(getSecondaryDisposition(lead) || "")
+          .toLowerCase()
+          .includes(q);
+        const handlerName = String(
+          userById[lead.assigned_to]?.full_name ||
+            userById[lead.assigned_to]?.email ||
+            ""
+        ).toLowerCase();
+        if (
+          !nameMatch &&
+          !phoneMatch &&
+          !dispMatch &&
+          !secDispMatch &&
+          !handlerName.includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      const aTime = a.follow_up_at
+        ? new Date(a.follow_up_at).getTime()
+        : Number.POSITIVE_INFINITY;
+      const bTime = b.follow_up_at
+        ? new Date(b.follow_up_at).getTime()
+        : Number.POSITIVE_INFINITY;
+      if (aTime !== bTime) return aTime - bTime;
+      const aCreated = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bCreated = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return aCreated - bCreated;
+    });
+  }, [
+    allPendingLeads,
+    queueFilter,
+    nowTick,
+    selectedAssigneeFilter,
+    selectedDispositionFilter,
+    selectedUploadTypeFilter,
+    searchQuery,
+    hidePhoneNumbers,
+    userById,
+  ]);
+
+  const activeCallLead = useMemo(() => {
+    if (!activeCallLeadId) return null;
+    return (
+      filteredPendingLeads.find((l) => l.id === activeCallLeadId) ||
+      allPendingLeads.find((l) => l.id === activeCallLeadId) ||
+      null
+    );
+  }, [activeCallLeadId, filteredPendingLeads, allPendingLeads]);
+
+  const hydrateLeadWorkspace = useCallback(
+    (lead) => {
+      if (!lead) return;
+      const cf = getCustomFields(lead);
+      const savedFormData = getSavedFormDataMap(lead);
+      const nextEdits = {};
+      for (const item of displayedCustomFields) {
+        const key = item.field_key;
+        if (key) {
+          nextEdits[key] =
+            key in lead && lead[key] !== undefined && lead[key] !== null
+              ? lead[key]
+              : cf[key] ?? "";
+        }
+      }
+      const existingSecondary = Array.isArray(lead.secondary_phones)
+        ? lead.secondary_phones
+        : Array.isArray(cf.secondary_phones)
+        ? cf.secondary_phones
+        : [];
+
+      setProspectDetailsOpen(false);
+      setActiveCallLeadId(lead.id);
+      setHydratedLeadId(lead.id);
+      setLeadNameVal(lead.name || "");
+      setEditingName(false);
+      setPrimaryPhoneVal(lead.phone || "");
+      setEditingPrimaryPhone(false);
+      setSecondaryNumbers(existingSecondary);
+      setAddingSecondaryPhone(false);
+      setNewSecondaryPhoneInput("");
+      setCallTargetPhone(lead.phone || "");
+      setCallPlacedForLead(false);
+      setCustomFieldEdits(nextEdits);
+      setEditingFieldKeys({});
+      setExpandedHistoryIds({});
+
+      const matchedDispObj =
+        campaignDispositions.find(
+          (d) =>
+            d.name.toLowerCase() === String(lead.disposition || "").toLowerCase()
+        ) || null;
+      const initialDisp = matchedDispObj ? matchedDispObj.name : "";
+      setSelectedDisposition(initialDisp);
+
+      const savedSec = String(getSecondaryDisposition(lead) || "");
+      const availableSec = extractSecondaryOptions(matchedDispObj);
+      setSelectedSecondaryDisposition(
+        availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
+      );
+
+      const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
+      const existingFuInput = lead.follow_up_at
+        ? toLocalDateTimeInputValue(lead.follow_up_at)
+        : "";
+      const nowInput = toLocalDateTimeInputValue(Date.now());
+      if (needsFu) {
+        setFollowUpDateTime(
+          existingFuInput && existingFuInput >= nowInput
+            ? existingFuInput
+            : nowInput
+        );
+      } else {
+        setFollowUpDateTime(existingFuInput || "");
+      }
+
+      setRemark(String(cf.remark || lead.notes || ""));
+      setDynamicFormValues(savedFormData);
+      setValidationError("");
+    },
+    [displayedCustomFields, campaignDispositions]
+  );
+
+  useEffect(() => {
+    if (!callingActive) return;
+    if (filteredPendingLeads.length === 0) {
+      setCallingActive(false);
+      setActiveCallLeadId(null);
+      setHydratedLeadId(null);
+      return;
+    }
+    if (!activeCallLead) {
+      hydrateLeadWorkspace(filteredPendingLeads[0]);
+      return;
+    }
+    if (hydratedLeadId !== activeCallLead.id) {
+      hydrateLeadWorkspace(activeCallLead);
+    }
+  }, [
+    callingActive,
+    filteredPendingLeads,
+    activeCallLead,
+    hydratedLeadId,
+    hydrateLeadWorkspace,
+  ]);
+
   const selectedDispositionObj = useMemo(() => {
     return (
       campaignDispositions.find(
-        (d) => d.name.toLowerCase() === String(selectedDisposition || "").toLowerCase()
+        (d) =>
+          d.name.toLowerCase() ===
+          String(selectedDisposition || "").toLowerCase()
       ) || null
     );
   }, [campaignDispositions, selectedDisposition]);
@@ -359,395 +541,42 @@ export default function CampaignPendingCallsTab({
 
   const showFollowUpField = useMemo(() => {
     if (!selectedDisposition) return false;
-    return dispositionNeedsFollowUp(selectedDispositionObj, selectedDisposition);
+    return dispositionNeedsFollowUp(
+      selectedDispositionObj,
+      selectedDisposition
+    );
   }, [selectedDisposition, selectedDispositionObj]);
-
-  const displayedCustomFields = useMemo(() => {
-    return (callFields || []).filter((cf) => cf?.is_displayed !== false);
-  }, [callFields]);
-
-  const filterableFieldOptions = useMemo(() => {
-    const base = [
-      { key: "name", label: "Customer Name (name)" },
-      { key: "phone", label: "Phone (phone)" },
-      { key: "email", label: "Email (email)" },
-      { key: "serial_number", label: "Serial Number (serial_number)" },
-      { key: "amount", label: "Amount (amount)" },
-      { key: "remark", label: "Remark (remark)" },
-    ];
-    const seen = new Set(base.map((item) => item.key));
-    for (const cf of callFields || []) {
-      if (cf?.field_key && !seen.has(cf.field_key)) {
-        seen.add(cf.field_key);
-        base.push({
-          key: cf.field_key,
-          label: `${cf.label || cf.field_key} (${cf.field_key})`,
-        });
-      }
-    }
-    return base;
-  }, [callFields]);
-
-  const userAllocatedLeads = useMemo(() => {
-    const allocatedList = Array.isArray(pendingCallLeads) ? pendingCallLeads : [];
-    const claimedList = Array.isArray(claimedFromUnassigned) ? claimedFromUnassigned : [];
-    const mergedMap = new Map();
-
-    for (const l of allocatedList) {
-      if (l?.id) mergedMap.set(l.id, l);
-    }
-    for (const l of claimedList) {
-      if (l?.id) {
-        mergedMap.set(l.id, {
-          ...(mergedMap.get(l.id) || {}),
-          ...l,
-          assigned_to: profile?.id || l.assigned_to,
-        });
-      }
-    }
-
-    return Array.from(mergedMap.values()).filter((lead) => {
-      if (!lead || lead.is_deleted) return false;
-      const leadCampaignId = lead.campaign_id || lead.project_id;
-      if (campaign?.id && leadCampaignId && leadCampaignId !== campaign.id) {
-        return false;
-      }
-      if (completedLeadIds.includes(lead.id)) {
-        return false;
-      }
-      if (!profile?.id) return false;
-      if (isAgent) {
-        return lead.assigned_to === profile.id;
-      }
-      const hasAnyPersonalAssignments = Array.from(mergedMap.values()).some(
-        (item) => item.assigned_to === profile.id
-      );
-      return hasAnyPersonalAssignments ? lead.assigned_to === profile.id : true;
-    });
-  }, [pendingCallLeads, claimedFromUnassigned, campaign?.id, completedLeadIds, profile?.id, isAgent]);
-
-  useEffect(() => {
-    if (!profile?.id) return;
-    const dueNow = userAllocatedLeads.filter((lead) => {
-      if (!lead?.id || !lead?.follow_up_at) return false;
-      const fuMs = getFollowUpTimeMs(lead);
-      return fuMs !== null && fuMs <= nowTick && !notifiedFollowUpIds.includes(lead.id);
-    });
-
-    if (dueNow.length > 0) {
-      const newIds = dueNow.map((l) => l.id);
-      setNotifiedFollowUpIds((prev) => Array.from(new Set([...prev, ...newIds])));
-      const campaignName = campaign?.name || "this campaign";
-      if (dueNow.length === 1) {
-        const one = dueNow[0];
-        onNotify?.(
-          `Follow-up due now for "${one.name || (hidePhone ? maskPhoneNumber(one.phone) : one.phone)}" in campaign "${campaignName}".`
-        );
-      } else {
-        onNotify?.(
-          `You have ${dueNow.length} follow-up call(s) due now in campaign "${campaignName}".`
-        );
-      }
-    }
-  }, [nowTick, userAllocatedLeads, notifiedFollowUpIds, campaign?.name, profile?.id, onNotify, hidePhone]);
-
-  const callableQueue = useMemo(() => {
-    const dueByMs = toEndOfDayMs(appliedFilters.dueByDate);
-    const dispSet = new Set(
-      (appliedFilters.dispositions || []).map((d) => String(d).toLowerCase())
-    );
-    const needle = String(appliedFilters.fieldValue || "").trim().toLowerCase();
-
-    const matching = userAllocatedLeads.filter((lead) => {
-      if (!isCallableNow(lead, nowTick)) {
-        return false;
-      }
-
-      if (appliedFilters.callType === "fresh" && !isFreshLead(lead)) {
-        return false;
-      }
-      if (appliedFilters.callType === "follow_up" && !isDueOrOverdueFollowUp(lead, nowTick)) {
-        return false;
-      }
-
-      if (dueByMs !== null) {
-        const fuMs = getFollowUpTimeMs(lead);
-        if (fuMs === null || fuMs > dueByMs) return false;
-      }
-
-      if (dispSet.size > 0) {
-        const leadDisp = String(lead.disposition || "").toLowerCase();
-        if (!leadDisp || !dispSet.has(leadDisp)) return false;
-      }
-
-      if (appliedFilters.fieldKey && needle) {
-        const val = String(getLeadFieldValue(lead, appliedFilters.fieldKey) || "").toLowerCase();
-        if (!val.includes(needle)) return false;
-      }
-
-      return true;
-    });
-
-    return matching.sort((a, b) => {
-      const aDue = isDueOrOverdueFollowUp(a, nowTick);
-      const bDue = isDueOrOverdueFollowUp(b, nowTick);
-      if (aDue && !bDue) return -1;
-      if (!aDue && bDue) return 1;
-
-      if (aDue && bDue) {
-        const aTime = getFollowUpTimeMs(a) ?? 0;
-        const bTime = getFollowUpTimeMs(b) ?? 0;
-        if (aTime !== bTime) return aTime - bTime;
-      }
-
-      const aFresh = isFreshLead(a);
-      const bFresh = isFreshLead(b);
-      if (aFresh && !bFresh) return -1;
-      if (!aFresh && bFresh) return 1;
-
-      return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
-    });
-  }, [userAllocatedLeads, appliedFilters, nowTick]);
-
-  const quickStats = useMemo(() => {
-    const callsAvailableNow = callableQueue.length;
-    const dueFollowUpsNow = userAllocatedLeads.filter((lead) =>
-      isDueOrOverdueFollowUp(lead, nowTick)
-    ).length;
-    const todayFollowUps = userAllocatedLeads.filter((lead) => isDueToday(lead)).length;
-    return {
-      callsAvailableNow,
-      dueFollowUpsNow,
-      todayFollowUps,
-      overallFollowUps: userAllocatedLeads.filter((lead) => isFollowUpLead(lead)).length,
-    };
-  }, [callableQueue.length, userAllocatedLeads, nowTick]);
-
-  const futureFollowUpMessage = useMemo(() => {
-    const upcoming = userAllocatedLeads
-      .filter((lead) => isFutureFollowUp(lead, nowTick))
-      .map((lead) => new Date(lead.follow_up_at))
-      .filter((d) => !Number.isNaN(d.getTime()))
-      .sort((a, b) => a.getTime() - b.getTime());
-
-    if (upcoming.length === 0) return "";
-    return `No current call available right now. Next follow-up call will be available after ${formatAvailableAfter(
-      upcoming[0],
-      nowTick
-    )}.`;
-  }, [userAllocatedLeads, nowTick]);
-
-  const isSingleProspectMode = mode === "single" && Boolean(initialLead);
-
-  const activeLead = isSingleProspectMode
-    ? initialLead
-    : callableQueue.length > 0
-    ? callableQueue[Math.min(queueIndex, callableQueue.length - 1)]
-    : null;
-
-  useEffect(() => {
-    const leadId = activeLead?.id || "";
-    const campId = activeLead?.project_id || activeLead?.campaign_id || "";
-    if (!leadId) {
-      hydratedLeadKeyRef.current = "";
-      return;
-    }
-    const leadSessionKey = `${leadId}:${campId}:${isSingleProspectMode ? "single" : "queue"}`;
-    if (hydratedLeadKeyRef.current === leadSessionKey) {
-      return;
-    }
-    hydratedLeadKeyRef.current = leadSessionKey;
-
-    const cf = getCustomFields(activeLead);
-    const savedFormData =
-      cf.call_form_data && typeof cf.call_form_data === "object"
-        ? cf.call_form_data
-        : cf.form_responses && typeof cf.form_responses === "object"
-        ? cf.form_responses
-        : {};
-
-    const nextEdits = {};
-    for (const item of displayedCustomFields) {
-      const key = item.field_key;
-      if (key) {
-        nextEdits[key] = getLeadFieldValue(activeLead, key);
-      }
-    }
-
-    const existingSecondary = Array.isArray(activeLead.secondary_phones)
-      ? activeLead.secondary_phones
-      : Array.isArray(cf.secondary_phones)
-      ? cf.secondary_phones
-      : [];
-
-    setProspectDetailsOpen(false);
-    setLeadNameVal(activeLead.name || "");
-    setEditingName(false);
-    setPrimaryPhoneVal(activeLead.phone || "");
-    setEditingPrimaryPhone(false);
-    setSecondaryNumbers(existingSecondary);
-    setAddingSecondaryPhone(false);
-    setNewSecondaryPhoneInput("");
-    setCallTargetPhone(activeLead.phone || "");
-
-    setCustomFieldEdits(nextEdits);
-    setEditingFieldKeys({});
-    setCallPlacedForLead(false);
-    setFormValidationError("");
-
-    const matchedDispObj = campaignDispositions.find(
-      (d) => d.name.toLowerCase() === String(activeLead.disposition || "").toLowerCase()
-    );
-    const activeDispName = matchedDispObj ? matchedDispObj.name : "";
-    setSelectedDisposition(activeDispName);
-
-    const savedSec = String(
-      activeLead.secondary_disposition ||
-        activeLead.sub_disposition ||
-        cf.secondary_disposition ||
-        cf.sub_disposition ||
-        ""
-    );
-    const availableSec = extractSecondaryOptions(matchedDispObj);
-    setSelectedSecondaryDisposition(
-      availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
-    );
-
-    setFollowUpDateTime(
-      activeLead.follow_up_at &&
-        !isPastDateTimeInput(formatLocalDateTimeInput(new Date(activeLead.follow_up_at)))
-        ? formatLocalDateTimeInput(new Date(activeLead.follow_up_at))
-        : ""
-    );
-    setRemark(String(getLeadFieldValue(activeLead, "remark") || activeLead.notes || ""));
-    setDynamicFormValues(savedFormData);
-    setExpandedHistoryIds({});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeLead?.id, activeLead?.project_id, activeLead?.campaign_id, isSingleProspectMode]);
-
-  useEffect(() => {
-    if (isSingleProspectMode || !callingActive) return;
-    if (callableQueue.length === 0) {
-      setCallingActive(false);
-      setEmptyReason(futureFollowUpMessage ? "future_followup" : "no_calls");
-    } else if (queueIndex >= callableQueue.length) {
-      setQueueIndex(callableQueue.length - 1);
-    }
-  }, [
-    isSingleProspectMode,
-    callingActive,
-    callableQueue.length,
-    queueIndex,
-    futureFollowUpMessage,
-  ]);
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
     const targetLower = String(selectedDisposition).trim().toLowerCase();
     return (forms || []).filter((fm) => {
-      const linked = Array.isArray(fm.linked_dispositions) ? fm.linked_dispositions : [];
-      return linked.some((item) => String(item || "").trim().toLowerCase() === targetLower);
+      const linked = Array.isArray(fm.linked_dispositions)
+        ? fm.linked_dispositions
+        : [];
+      return linked.some(
+        (item) => String(item || "").trim().toLowerCase() === targetLower
+      );
     });
   }, [forms, selectedDisposition]);
 
-  function applyQuickFollowUpOffset(hoursToAdd) {
-    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
-    setFollowUpDateTime(formatLocalDateTimeInput(target));
-    setFormValidationError("");
+  if (!canCall) {
+    return null;
   }
 
-  function toggleDispositionFilter(dispName) {
-    setSelectedDispositions((prev) =>
-      prev.includes(dispName) ? prev.filter((item) => item !== dispName) : [...prev, dispName]
-    );
-  }
-
-  function handleApplyFilters(e) {
-    e?.preventDefault?.();
-    const nextFilters = {
-      callType,
-      dueByDate,
-      dispositions: [...selectedDispositions],
-      fieldKey,
-      fieldValue,
-    };
-    setAppliedFilters(nextFilters);
-    setQueueIndex(0);
-    setEmptyReason("");
-    onNotify?.("Applied filter to your pending call queue.");
-  }
-
-  function handleResetFilters() {
-    const cleared = {
-      callType: "all",
-      dueByDate: "",
-      dispositions: [],
-      fieldKey: "",
-      fieldValue: "",
-    };
-    setCallType("all");
-    setDueByDate("");
-    setSelectedDispositions([]);
-    setFieldKey("");
-    setFieldValue("");
-    setAppliedFilters(cleared);
-    setQueueIndex(0);
-    setEmptyReason("");
-    onNotify?.("Cleared filters.");
-  }
-
-  async function tryClaimOneUnassignedLeadIfNeeded() {
-    if (!isAgent || !profile?.id) return null;
-    const alreadyClaimedIds = new Set(claimedFromUnassigned.map((l) => l.id));
-    const candidate = (unassignedOpenLeads || []).find(
-      (l) => l?.id && !alreadyClaimedIds.has(l.id) && !completedLeadIds.includes(l.id)
-    );
-    if (!candidate) return null;
-
-    const claimedLead = { ...candidate, assigned_to: profile.id };
-    setClaimedFromUnassigned((prev) => [...prev, claimedLead]);
-
-    if (typeof onAllocateNextUnassignedLead === "function") {
-      await onAllocateNextUnassignedLead(claimedLead);
-    } else if (session?.access_token) {
-      await safeJsonFetch("/api/leads", {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          lead_ids: [candidate.id],
-          assigned_to: profile.id,
-        }),
-      });
-      onNotify?.(
-        `Unassigned lead "${candidate.name || (hidePhone ? maskPhoneNumber(candidate.phone) : candidate.phone)}" allocated to you.`
-      );
-      await onReloadAll?.();
-    }
-    return claimedLead;
-  }
-
-  async function handleStartCalling() {
-    hydratedLeadKeyRef.current = "";
-    let pool = callableQueue;
-    if (pool.length === 0 && isAgent) {
-      const claimed = await tryClaimOneUnassignedLeadIfNeeded();
-      if (claimed && isCallableNow(claimed, Date.now())) {
-        pool = [claimed];
-      }
-    }
-
-    if (pool.length === 0) {
-      setCallingActive(false);
-      setEmptyReason(futureFollowUpMessage ? "future_followup" : "no_calls");
+  function handleStartCallingQueue(startLead = null) {
+    if (!canCall) return;
+    if (startLead) {
+      setCallingActive(true);
+      hydrateLeadWorkspace(startLead);
       return;
     }
-
-    setEmptyReason("");
-    setQueueIndex(0);
+    if (filteredPendingLeads.length === 0) {
+      onNotify?.("No pending calls in the selected queue filter.");
+      return;
+    }
     setCallingActive(true);
+    hydrateLeadWorkspace(filteredPendingLeads[0]);
   }
 
   function handleAddSecondaryPhone(e) {
@@ -763,78 +592,121 @@ export default function CampaignPendingCallsTab({
   }
 
   function handlePlaceCall(phoneToDial) {
-    if (!activeLead || !phoneToDial) return;
+    if (!activeCallLead || !phoneToDial || !canCall) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    if (!isSingleProspectMode) {
-      onDialLead?.({ ...activeLead, phone: phoneToDial });
-    } else {
-      onNotify?.(`Dialing ${hidePhone ? maskPhoneNumber(phoneToDial) : phoneToDial}...`);
-    }
+    onDialLead?.({ ...activeCallLead, phone: phoneToDial });
   }
 
-  function toggleHistoryItem(historyId) {
-    setExpandedHistoryIds((prev) => ({
-      ...prev,
-      [historyId]: !prev[historyId],
-    }));
+  function applyQuickFollowUpOffset(hoursToAdd) {
+    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
+    setFollowUpDateTime(toLocalDateTimeInputValue(target));
+    setValidationError("");
   }
 
-  async function persistLeadCallOutcome(lead, options = { advanceToNext: false, closeAfter: false }) {
-    if (!lead) return;
+  async function persistLeadCallUpdate(lead, mode) {
+    if (!lead || !canCall) return false;
 
-    if (showFollowUpField) {
-      if (!followUpDateTime) {
-        setFormValidationError(
+    if (mode === "save") {
+      if (showFollowUpField && !followUpDateTime) {
+        setValidationError(
           `Disposition "${selectedDisposition}" requires a follow-up date and time.`
         );
-        return;
+        return false;
       }
-      if (isPastDateTimeInput(followUpDateTime)) {
-        setFormValidationError(
-          "Backdated follow-up date and time cannot be set. Choose a current or future time."
-        );
-        return;
+
+      if (showFollowUpField && followUpDateTime) {
+        const selectedFuMs = new Date(followUpDateTime).getTime();
+        const earliestAllowedMs = new Date(
+          toLocalDateTimeInputValue(Date.now())
+        ).getTime();
+        if (Number.isNaN(selectedFuMs) || selectedFuMs < earliestAllowedMs) {
+          setValidationError(
+            "Backdated follow-ups are not allowed. Select current time or a future time."
+          );
+          return false;
+        }
       }
     }
-    setFormValidationError("");
 
-    setSavingCallResult(true);
+    setValidationError("");
+    setSavingCall(true);
     try {
       const effectiveFollowUpIso =
-        showFollowUpField && followUpDateTime
+        mode === "save" && showFollowUpField && followUpDateTime
           ? new Date(followUpDateTime).toISOString()
-          : null;
+          : lead.follow_up_at || null;
 
-      const existingCustom = { ...getCustomFields(lead) };
-      delete existingCustom.secondary_disposition;
-      delete existingCustom.sub_disposition;
+      const isCloseDisp =
+        mode === "save" &&
+        String(selectedDisposition || "").trim().toLowerCase() === "close";
 
+      const isFollowUpDisp =
+        mode === "save" &&
+        (Boolean(effectiveFollowUpIso) ||
+          String(selectedDisposition || "").toLowerCase().includes("follow") ||
+          String(selectedDisposition || "").toLowerCase().includes("call back") ||
+          String(selectedDisposition || "").toLowerCase().includes("callback"));
+
+      const nextStatus =
+        mode === "skip"
+          ? lead.status || "new"
+          : isCloseDisp
+          ? "closed"
+          : isFollowUpDisp
+          ? "follow_up"
+          : selectedDisposition
+          ? "contacted"
+          : "contacted";
+
+      const existingCustom = getCustomFields(lead);
       const existingHistory = getInteractionHistory(lead);
       const cleanedFormData = Object.fromEntries(
         Object.entries(dynamicFormValues || {}).filter(
-          ([k, v]) => Boolean(k) && v !== undefined && v !== null && String(v).trim() !== ""
+          ([k, v]) =>
+            Boolean(k) &&
+            v !== undefined &&
+            v !== null &&
+            String(v).trim() !== ""
         )
       );
       const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
 
-      const newInteractionEntry = {
+      const newHistoryEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
-        disposition: selectedDisposition || lead.disposition || "—",
-        secondary_disposition: selectedSecondaryDisposition || "",
-        comment: remark.trim() || "—",
+        disposition:
+          mode === "skip"
+            ? "Skipped"
+            : selectedDisposition || lead.disposition || "—",
+        secondary_disposition:
+          mode === "skip" ? "" : selectedSecondaryDisposition || "",
+        sub_disposition:
+          mode === "skip" ? "" : selectedSecondaryDisposition || "",
+        comment:
+          mode === "skip"
+            ? remark.trim() || "Skipped in calling queue"
+            : remark.trim() || "—",
         duration: existingCustom.call_duration || "—",
         phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
-        form_data: Object.keys(cleanedFormData).length > 0 ? cleanedFormData : undefined,
+        form_data:
+          mode === "save" && Object.keys(cleanedFormData).length > 0
+            ? cleanedFormData
+            : undefined,
       };
 
-      const mergedCustomFields = {
+      const mergedCustom = {
         ...existingCustom,
         ...customFieldEdits,
         secondary_phones: secondaryNumbers,
+        ...(mode === "save"
+          ? {
+              secondary_disposition: selectedSecondaryDisposition || "",
+              sub_disposition: selectedSecondaryDisposition || "",
+            }
+          : {}),
         ...(remark.trim() ? { remark: remark.trim() } : {}),
-        ...(Object.keys(cleanedFormData).length > 0
+        ...(mode === "save" && Object.keys(cleanedFormData).length > 0
           ? {
               call_form_data: {
                 ...(existingCustom.call_form_data || {}),
@@ -844,24 +716,43 @@ export default function CampaignPendingCallsTab({
                 ...(existingCustom.form_responses || {}),
                 ...cleanedFormData,
               },
-              ...(activeFormNames.length > 0 ? { form_name: activeFormNames.join(", ") } : {}),
+              ...(activeFormNames.length > 0
+                ? { form_name: activeFormNames.join(", ") }
+                : {}),
+              ...cleanedFormData,
             }
           : {}),
-        call_history: [newInteractionEntry, ...existingHistory],
+        call_history: [newHistoryEntry, ...existingHistory],
       };
-      delete mergedCustomFields.secondary_disposition;
-      delete mergedCustomFields.sub_disposition;
 
-      const isFollowUpDisp =
-        Boolean(effectiveFollowUpIso) ||
-        String(selectedDisposition || "").toLowerCase().includes("follow") ||
-        String(selectedDisposition || "").toLowerCase().includes("call back");
-
-      const nextStatus = isFollowUpDisp
-        ? "follow_up"
-        : selectedDisposition
-        ? "contacted"
-        : lead.status || "contacted";
+      const patchPayload = {
+        name: leadNameVal.trim() || lead.name,
+        phone: canEditPrimaryPhone
+          ? primaryPhoneVal.trim() || lead.phone
+          : lead.phone,
+        status: nextStatus,
+        disposition:
+          mode === "save"
+            ? selectedDisposition || lead.disposition || null
+            : lead.disposition || null,
+        secondary_disposition:
+          mode === "save"
+            ? selectedSecondaryDisposition || null
+            : getSecondaryDisposition(lead) || null,
+        sub_disposition:
+          mode === "save"
+            ? selectedSecondaryDisposition || null
+            : getSecondaryDisposition(lead) || null,
+        follow_up_at:
+          mode === "save"
+            ? showFollowUpField
+              ? effectiveFollowUpIso
+              : null
+            : lead.follow_up_at || null,
+        last_called_at: new Date().toISOString(),
+        notes: remark.trim() || lead.notes || null,
+        custom_fields: mergedCustom,
+      };
 
       if (session?.access_token) {
         await safeJsonFetch("/api/leads", {
@@ -873,103 +764,70 @@ export default function CampaignPendingCallsTab({
           body: JSON.stringify({
             id: lead.id,
             lead_ids: [lead.id],
-            name: leadNameVal.trim() || lead.name,
-            phone: canEditPrimaryPhone ? primaryPhoneVal.trim() || lead.phone : lead.phone,
-            status: nextStatus,
-            disposition: selectedDisposition || lead.disposition || null,
-            secondary_disposition: selectedSecondaryDisposition || null,
-            sub_disposition: selectedSecondaryDisposition || null,
-            follow_up_at: effectiveFollowUpIso,
-            last_called_at: new Date().toISOString(),
-            notes: remark.trim() || lead.notes || null,
-            ...(mergedCustomFields.amount !== undefined ? { amount: mergedCustomFields.amount } : {}),
-            ...(mergedCustomFields.serial_number !== undefined
-              ? { serial_number: mergedCustomFields.serial_number }
+            ...patchPayload,
+            ...(profile?.role === "super_admin" && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
               : {}),
-            custom_fields: mergedCustomFields,
           }),
         });
       }
 
-      hydratedLeadKeyRef.current = "";
-      const displayLabel =
-        leadNameVal.trim() ||
-        lead.name ||
-        (hidePhone ? maskPhoneNumber(lead.phone) : lead.phone);
+      onPatchLeads?.([lead.id], patchPayload);
 
-      if (isSingleProspectMode) {
-        onNotify?.(`Saved call details for ${displayLabel}.`);
-        await onReloadAll?.();
-        onExitSingleCall?.();
-        return;
-      }
+      const currentIdx = filteredPendingLeads.findIndex((l) => l.id === lead.id);
+      const remaining = filteredPendingLeads.filter((l) => l.id !== lead.id);
 
-      const nextCompletedIds = [...completedLeadIds, lead.id];
-      setCompletedLeadIds(nextCompletedIds);
-
-      const remainingAfterThis = callableQueue.filter((item) => item.id !== lead.id);
-
-      if (options.closeAfter || !options.advanceToNext) {
-        setCallingActive(false);
-        setEmptyReason(remainingAfterThis.length === 0 ? "no_calls" : "");
-        onNotify?.(`Saved call details for ${displayLabel}.`);
-        await onReloadAll?.();
-        return;
-      }
-
-      if (remainingAfterThis.length === 0 && isAgent) {
-        const claimed = await tryClaimOneUnassignedLeadIfNeeded();
-        if (claimed && isCallableNow(claimed, Date.now())) {
-          setQueueIndex(0);
-          setEmptyReason("");
-          onNotify?.("Allocated next unassigned lead and continued calling.");
-          return;
+      if (mode === "save") {
+        onNotify?.(
+          `Saved call for ${
+            patchPayload.name ||
+            (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone)
+          }.`
+        );
+        if (remaining.length > 0) {
+          const nextLead =
+            remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
+          hydrateLeadWorkspace(nextLead);
+        } else {
+          setCallingActive(false);
+          setActiveCallLeadId(null);
+          setHydratedLeadId(null);
+        }
+      } else {
+        onNotify?.(
+          `Skipped ${
+            patchPayload.name ||
+            (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone)
+          }.`
+        );
+        if (filteredPendingLeads.length > 1) {
+          const nextIdx = (currentIdx + 1) % filteredPendingLeads.length;
+          hydrateLeadWorkspace(filteredPendingLeads[nextIdx]);
         }
       }
 
-      if (remainingAfterThis.length === 0) {
-        setCallingActive(false);
-        const allRemainingFuture = userAllocatedLeads
-          .filter((item) => !nextCompletedIds.includes(item.id))
-          .some((item) => isFutureFollowUp(item, Date.now()));
-        setEmptyReason(allRemainingFuture ? "future_followup" : "no_calls");
-        onNotify?.("Completed calling for available leads.");
-      } else {
-        setQueueIndex((prev) => Math.min(prev, remainingAfterThis.length - 1));
-        onNotify?.("Saved and moved to next lead.");
-      }
-
       await onReloadAll?.();
+      return true;
     } finally {
-      setSavingCallResult(false);
+      setSavingCall(false);
     }
   }
 
-  function handleCancelCall() {
-    hydratedLeadKeyRef.current = "";
-    setCallPlacedForLead(false);
-    setFormValidationError("");
-    if (isSingleProspectMode) {
-      onExitSingleCall?.();
-      return;
-    }
-    setCallingActive(false);
-    onNotify?.("Closed active call view.");
-  }
-
-  if ((isSingleProspectMode || callingActive) && activeLead) {
-    const existingCustom = getCustomFields(activeLead);
-    const savedFormData =
-      existingCustom.call_form_data && typeof existingCustom.call_form_data === "object"
-        ? existingCustom.call_form_data
-        : existingCustom.form_responses && typeof existingCustom.form_responses === "object"
-        ? existingCustom.form_responses
-        : {};
-    const allHistory = getInteractionHistory(activeLead);
+  if (callingActive && activeCallLead) {
+    const currentIndex = filteredPendingLeads.findIndex(
+      (l) => l.id === activeCallLead.id
+    );
+    const positionLabel =
+      currentIndex >= 0
+        ? `Lead ${currentIndex + 1} of ${filteredPendingLeads.length}`
+        : `Active Lead`;
+    const existingCustom = getCustomFields(activeCallLead);
+    const savedFormData = getSavedFormDataMap(activeCallLead);
+    const allHistory = getInteractionHistory(activeCallLead);
     const latestThreeHistory = allHistory.slice(0, 3);
-    const uploadTypeText = getUploadTypeLabel(activeLead);
-    const createdAtText = formatCreatedDateTime(activeLead);
-    const isCurrentDueFollowUp = isDueOrOverdueFollowUp(activeLead, nowTick);
+    const uploadTypeText = getUploadTypeLabel(activeCallLead);
+    const createdAtText = formatCreatedDateTime(activeCallLead);
+    const activeFollowUpLabel = formatFollowUpLabel(activeCallLead);
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -987,41 +845,17 @@ export default function CampaignPendingCallsTab({
             fontSize: 12.5,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {isSingleProspectMode ? (
-              <span>
-                Prospect Calling ·{" "}
-                <strong>
-                  {leadNameVal ||
-                    activeLead.name ||
-                    (hidePhone ? maskPhoneNumber(activeLead.phone) : activeLead.phone)}
-                </strong>
-              </span>
-            ) : (
-              <span>
-                Active Calling Session · Lead <strong>{queueIndex + 1}</strong> of{" "}
-                <strong>{callableQueue.length}</strong> in queue
-              </span>
-            )}
-            {isCurrentDueFollowUp && (
-              <span
-                style={{
-                  padding: "2px 8px",
-                  borderRadius: 999,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  background: "#fef3c7",
-                  color: "#92400e",
-                  border: "1px solid #fde68a",
-                }}
-              >
-                Due Follow-Up
-              </span>
-            )}
+          <div>
+            Calling Queue · <strong>{positionLabel}</strong> (
+            {filteredPendingLeads.length} pending in view)
           </div>
           <button
             type="button"
-            onClick={handleCancelCall}
+            onClick={() => {
+              setCallingActive(false);
+              setActiveCallLeadId(null);
+              setHydratedLeadId(null);
+            }}
             style={{
               padding: "5px 11px",
               borderRadius: 7,
@@ -1032,7 +866,7 @@ export default function CampaignPendingCallsTab({
               cursor: "pointer",
             }}
           >
-            {isSingleProspectMode ? "Back to Prospects" : "Back to Pending Calls"}
+            ← Back to Pending Calls List
           </button>
         </div>
 
@@ -1050,14 +884,34 @@ export default function CampaignPendingCallsTab({
             style={{
               display: "flex",
               justifyContent: "space-between",
-              alignItems: "center",
+              alignItems: "flex-start",
               flexWrap: "wrap",
               gap: 10,
             }}
           >
-            <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
-              {leadNameVal || activeLead.name || "Unnamed Prospect"}
-            </h3>
+            <div style={{ display: "grid", gap: 4 }}>
+              <h3
+                style={{
+                  margin: 0,
+                  fontSize: 20,
+                  fontWeight: 700,
+                  color: "#0f172a",
+                }}
+              >
+                {leadNameVal || activeCallLead.name || "Unnamed Prospect"}
+              </h3>
+              {activeFollowUpLabel && (
+                <div
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    color: "#b45309",
+                  }}
+                >
+                  Follow-up scheduled for: {activeFollowUpLabel}
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -1073,7 +927,9 @@ export default function CampaignPendingCallsTab({
                 cursor: "pointer",
               }}
             >
-              {prospectDetailsOpen ? "Hide Prospect Details ▲" : "Show Prospect Details ▼"}
+              {prospectDetailsOpen
+                ? "Hide Prospect Details ▲"
+                : "Show Prospect Details ▼"}
             </button>
           </div>
 
@@ -1098,7 +954,14 @@ export default function CampaignPendingCallsTab({
                 Prospect details
               </div>
 
-              <div style={{ padding: 14, display: "grid", gap: 10, fontSize: 13 }}>
+              <div
+                style={{
+                  padding: 14,
+                  display: "grid",
+                  gap: 10,
+                  fontSize: 13,
+                }}
+              >
                 <div
                   style={{
                     display: "grid",
@@ -1109,7 +972,14 @@ export default function CampaignPendingCallsTab({
                 >
                   <strong style={{ color: "#334155" }}>Name</strong>
                   {editingName ? (
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      }}
+                    >
                       <input
                         type="text"
                         value={leadNameVal}
@@ -1137,7 +1007,14 @@ export default function CampaignPendingCallsTab({
                       </button>
                     </div>
                   ) : (
-                    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 10,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      }}
+                    >
                       <span>{leadNameVal || "—"}</span>
                       <button
                         type="button"
@@ -1159,30 +1036,59 @@ export default function CampaignPendingCallsTab({
                   )}
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                  <strong style={{ color: "#334155" }}>Phone</strong>
-                  <span>
-                    {primaryPhoneVal
-                      ? hidePhone
-                        ? maskPhoneNumber(primaryPhoneVal)
-                        : primaryPhoneVal
-                      : "—"}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ color: "#334155" }}>Source</strong>
+                  <span>{activeCallLead.source || "—"}</span>
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ color: "#334155" }}>Upload Type</strong>
+                  <span style={{ color: "#0f172a", fontWeight: 600 }}>
+                    {uploadTypeText}
                   </span>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                  <strong style={{ color: "#334155" }}>Source</strong>
-                  <span>{activeLead.source || "—"}</span>
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
-                  <strong style={{ color: "#334155" }}>Upload Type</strong>
-                  <span style={{ color: "#0f172a", fontWeight: 600 }}>{uploadTypeText}</span>
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    gap: 10,
+                  }}
+                >
                   <strong style={{ color: "#334155" }}>Created At</strong>
                   <span>{createdAtText}</span>
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "150px 1fr",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ color: "#334155" }}>Follow-Up Detail</strong>
+                  <span
+                    style={{
+                      color: activeFollowUpLabel ? "#b45309" : "#64748b",
+                      fontWeight: activeFollowUpLabel ? 700 : 400,
+                    }}
+                  >
+                    {activeFollowUpLabel
+                      ? `Follow-up on ${activeFollowUpLabel}`
+                      : "No follow-up set"}
+                  </span>
                 </div>
 
                 <div
@@ -1194,7 +1100,13 @@ export default function CampaignPendingCallsTab({
                     gap: 10,
                   }}
                 >
-                  <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: "#475569",
+                    }}
+                  >
                     Custom Fields
                   </div>
 
@@ -1203,9 +1115,12 @@ export default function CampaignPendingCallsTab({
                     const editable = cf.is_editable !== false;
                     const isEditingThis = Boolean(editable && editingFieldKeys[key]);
                     const currentVal =
-                      key in customFieldEdits ? customFieldEdits[key] : existingCustom[key] ?? "";
+                      key in customFieldEdits
+                        ? customFieldEdits[key]
+                        : existingCustom[key] ?? "";
                     const isPhoneField =
-                      key === "phone" || String(cf.label || "").toLowerCase().includes("phone");
+                      key === "phone" ||
+                      String(cf.label || "").toLowerCase().includes("phone");
 
                     return (
                       <div
@@ -1217,15 +1132,27 @@ export default function CampaignPendingCallsTab({
                           gap: 10,
                         }}
                       >
-                        <strong style={{ color: "#334155" }}>{cf.label || key}</strong>
+                        <strong style={{ color: "#334155" }}>
+                          {cf.label || key}
+                        </strong>
 
-                        {isEditingThis && !(hidePhone && isPhoneField) ? (
-                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        {isEditingThis && !(hidePhoneNumbers && isPhoneField) ? (
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 8,
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
                             {cf.field_type === "select" ? (
                               <select
                                 value={currentVal}
                                 onChange={(e) =>
-                                  setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
+                                  setCustomFieldEdits((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
                                 }
                                 style={{
                                   padding: "5px 8px",
@@ -1251,7 +1178,10 @@ export default function CampaignPendingCallsTab({
                                 }
                                 value={currentVal}
                                 onChange={(e) =>
-                                  setCustomFieldEdits((prev) => ({ ...prev, [key]: e.target.value }))
+                                  setCustomFieldEdits((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
                                 }
                                 style={{
                                   padding: "5px 8px",
@@ -1264,7 +1194,10 @@ export default function CampaignPendingCallsTab({
                             <button
                               type="button"
                               onClick={() =>
-                                setEditingFieldKeys((prev) => ({ ...prev, [key]: false }))
+                                setEditingFieldKeys((prev) => ({
+                                  ...prev,
+                                  [key]: false,
+                                }))
                               }
                               style={{
                                 padding: "4px 10px",
@@ -1279,19 +1212,29 @@ export default function CampaignPendingCallsTab({
                             </button>
                           </div>
                         ) : (
-                          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 10,
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
                             <span>
                               {currentVal !== ""
-                                ? hidePhone && isPhoneField
-                                  ? maskPhoneNumber(currentVal)
+                                ? hidePhoneNumbers && isPhoneField
+                                  ? maskPhone(currentVal)
                                   : String(currentVal)
                                 : "N/A"}
                             </span>
-                            {editable && !(hidePhone && isPhoneField) && (
+                            {editable && !(hidePhoneNumbers && isPhoneField) && (
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setEditingFieldKeys((prev) => ({ ...prev, [key]: true }))
+                                  setEditingFieldKeys((prev) => ({
+                                    ...prev,
+                                    [key]: true,
+                                  }))
                                 }
                                 style={{
                                   padding: "2px 8px",
@@ -1329,19 +1272,32 @@ export default function CampaignPendingCallsTab({
                         gap: 6,
                       }}
                     >
-                      <div style={{ fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 700,
+                          color: "#0f766e",
+                        }}
+                      >
                         Saved Form Data
-                        {existingCustom.form_name ? ` (${existingCustom.form_name})` : ""}
+                        {existingCustom.form_name
+                          ? ` (${existingCustom.form_name})`
+                          : ""}
                       </div>
                       {Object.entries(savedFormData).map(([fk, fv]) => (
                         <div
                           key={fk}
-                          style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "150px 1fr",
+                            gap: 10,
+                          }}
                         >
                           <strong style={{ color: "#334155" }}>{fk}</strong>
                           <span>
-                            {hidePhone && fk.toLowerCase().includes("phone")
-                              ? maskPhoneNumber(fv)
+                            {hidePhoneNumbers &&
+                            fk.toLowerCase().includes("phone")
+                              ? maskPhone(fv)
                               : String(fv)}
                           </span>
                         </div>
@@ -1389,7 +1345,12 @@ export default function CampaignPendingCallsTab({
                     >
                       <button
                         type="button"
-                        onClick={() => toggleHistoryItem(item.id)}
+                        onClick={() =>
+                          setExpandedHistoryIds((prev) => ({
+                            ...prev,
+                            [item.id]: !prev[item.id],
+                          }))
+                        }
                         style={{
                           width: "100%",
                           padding: "8px 12px",
@@ -1408,9 +1369,13 @@ export default function CampaignPendingCallsTab({
                       >
                         <span>
                           {formattedDate} · <strong>{item.disposition}</strong>
-                          {item.secondaryDisposition ? ` (${item.secondaryDisposition})` : ""}
+                          {item.secondaryDisposition
+                            ? ` (${item.secondaryDisposition})`
+                            : ""}
                         </span>
-                        <span>{isOpen ? "Hide details ▲" : "View details ▼"}</span>
+                        <span>
+                          {isOpen ? "Hide details ▲" : "View details ▼"}
+                        </span>
                       </button>
 
                       {isOpen && (
@@ -1426,18 +1391,22 @@ export default function CampaignPendingCallsTab({
                           }}
                         >
                           <div>
-                            <strong>Disposition:</strong> {item.disposition || "—"}
+                            <strong>Disposition:</strong>{" "}
+                            {item.disposition || "—"}
                           </div>
                           {item.secondaryDisposition && (
                             <div>
-                              <strong>Secondary Disposition:</strong> {item.secondaryDisposition}
+                              <strong>Secondary Disposition:</strong>{" "}
+                              {item.secondaryDisposition}
                             </div>
                           )}
                           <div>
-                            <strong>Comment / Remark:</strong> {item.comment || "—"}
+                            <strong>Comment / Remark:</strong>{" "}
+                            {item.comment || "—"}
                           </div>
                           <div>
-                            <strong>Call Duration:</strong> {item.duration || "—"}
+                            <strong>Call Duration:</strong>{" "}
+                            {item.duration || "—"}
                           </div>
                           {item.details && (
                             <div>
@@ -1491,11 +1460,21 @@ export default function CampaignPendingCallsTab({
                   cursor: "pointer",
                 }}
               >
-                {addingSecondaryPhone ? "Close Secondary Number" : "+ Add Another Number"}
+                {addingSecondaryPhone
+                  ? "Close Secondary Number"
+                  : "+ Add Another Number"}
               </button>
             </div>
 
-            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+            <div
+              style={{
+                display: "flex",
+                gap: 10,
+                alignItems: "center",
+                flexWrap: "wrap",
+                fontSize: 13,
+              }}
+            >
               {canEditPrimaryPhone && editingPrimaryPhone ? (
                 <>
                   <input
@@ -1531,8 +1510,8 @@ export default function CampaignPendingCallsTab({
                 <>
                   <span>
                     {primaryPhoneVal
-                      ? hidePhone
-                        ? maskPhoneNumber(primaryPhoneVal)
+                      ? hidePhoneNumbers
+                        ? maskPhone(primaryPhoneVal)
                         : primaryPhoneVal
                       : "No primary number"}
                   </span>
@@ -1552,8 +1531,16 @@ export default function CampaignPendingCallsTab({
                       }}
                     >
                       {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Calling ${hidePhone ? maskPhoneNumber(primaryPhoneVal) : primaryPhoneVal}...`
-                        : `Call ${hidePhone ? maskPhoneNumber(primaryPhoneVal) : primaryPhoneVal}`}
+                        ? `Dialing ${
+                            hidePhoneNumbers
+                              ? maskPhone(primaryPhoneVal)
+                              : primaryPhoneVal
+                          } (Ready)`
+                        : `Call ${
+                            hidePhoneNumbers
+                              ? maskPhone(primaryPhoneVal)
+                              : primaryPhoneVal
+                          }`}
                     </button>
                   )}
                   {canEditPrimaryPhone && (
@@ -1581,11 +1568,19 @@ export default function CampaignPendingCallsTab({
             {secondaryNumbers.map((secNum, idx) => (
               <div
                 key={`${secNum}-${idx}`}
-                style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}
+                style={{
+                  display: "flex",
+                  gap: 10,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  fontSize: 13,
+                }}
               >
                 <span>
-                  {hidePhone ? maskPhoneNumber(secNum) : secNum}{" "}
-                  <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
+                  {hidePhoneNumbers ? maskPhone(secNum) : secNum}{" "}
+                  <span style={{ fontSize: 11.5, color: "#64748b" }}>
+                    (Secondary)
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -1602,14 +1597,26 @@ export default function CampaignPendingCallsTab({
                   }}
                 >
                   {callPlacedForLead && callTargetPhone === secNum
-                    ? `Calling ${hidePhone ? maskPhoneNumber(secNum) : secNum}...`
-                    : `Call ${hidePhone ? maskPhoneNumber(secNum) : secNum}`}
+                    ? `Dialing ${
+                        hidePhoneNumbers ? maskPhone(secNum) : secNum
+                      } (Ready)`
+                    : `Call ${
+                        hidePhoneNumbers ? maskPhone(secNum) : secNum
+                      }`}
                 </button>
               </div>
             ))}
 
             {addingSecondaryPhone && (
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 2 }}>
+              <div
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  marginTop: 2,
+                }}
+              >
                 <input
                   type="tel"
                   placeholder="Enter additional phone number..."
@@ -1644,28 +1651,46 @@ export default function CampaignPendingCallsTab({
           </div>
 
           <div style={{ display: "grid", gap: 8 }}>
-            <strong style={{ fontSize: 13, color: "#0f172a" }}>Disposition</strong>
+            <strong style={{ fontSize: 13, color: "#0f172a" }}>
+              Disposition
+            </strong>
             {campaignDispositions.length > 0 ? (
               <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
                 {campaignDispositions.map((disp) => (
                   <label
                     key={disp.name}
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
                   >
                     <input
                       type="radio"
-                      name="call_disposition_choice"
+                      name="queue_disposition"
                       value={disp.name}
                       checked={selectedDisposition === disp.name}
                       onChange={(e) => {
                         const nextDisp = e.target.value;
                         setSelectedDisposition(nextDisp);
                         const nextObj = campaignDispositions.find(
-                          (item) => item.name.toLowerCase() === nextDisp.toLowerCase()
+                          (d) =>
+                            d.name.toLowerCase() === nextDisp.toLowerCase()
                         );
                         const nextSecList = extractSecondaryOptions(nextObj);
                         setSelectedSecondaryDisposition(nextSecList[0] || "");
-                        setFormValidationError("");
+                        setValidationError("");
+                        const needsFu = dispositionNeedsFollowUp(
+                          nextObj,
+                          nextDisp
+                        );
+                        if (needsFu) {
+                          const nowStr = toLocalDateTimeInputValue(Date.now());
+                          setFollowUpDateTime((prev) =>
+                            prev && prev >= nowStr ? prev : nowStr
+                          );
+                        }
                       }}
                     />
                     <span>{disp.name}</span>
@@ -1683,8 +1708,7 @@ export default function CampaignPendingCallsTab({
                   fontSize: 12.5,
                 }}
               >
-                No disposition configured for this campaign. Please add dispositions in the campaign{" "}
-                <strong>Setting</strong> tab first.
+                No disposition configured for this campaign.
               </div>
             )}
 
@@ -1703,7 +1727,9 @@ export default function CampaignPendingCallsTab({
                 <span>Secondary Disposition ({selectedDisposition})</span>
                 <select
                   value={selectedSecondaryDisposition}
-                  onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                  onChange={(e) =>
+                    setSelectedSecondaryDisposition(e.target.value)
+                  }
                   style={{
                     padding: "6px 10px",
                     borderRadius: 6,
@@ -1736,13 +1762,20 @@ export default function CampaignPendingCallsTab({
               <strong style={{ fontSize: 13, color: "#0f172a" }}>Form</strong>
               {matchedForms.map((fm) => (
                 <div key={fm.id} style={{ display: "grid", gap: 8 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+                  <div
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      color: "#334155",
+                    }}
+                  >
                     {fm.name}
                   </div>
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                      gridTemplateColumns:
+                        "repeat(auto-fit, minmax(190px, 1fr))",
                       gap: 10,
                     }}
                   >
@@ -1750,7 +1783,10 @@ export default function CampaignPendingCallsTab({
                       const val = dynamicFormValues[ff.key] ?? "";
                       if (ff.field_type === "select") {
                         return (
-                          <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
+                          <label
+                            key={ff.key}
+                            style={{ fontSize: 12, fontWeight: 600 }}
+                          >
                             {ff.label}
                             <select
                               value={val}
@@ -1781,14 +1817,27 @@ export default function CampaignPendingCallsTab({
                       }
                       if (ff.field_type === "radio") {
                         return (
-                          <div key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
+                          <div
+                            key={ff.key}
+                            style={{ fontSize: 12, fontWeight: 600 }}
+                          >
                             <div>{ff.label}</div>
-                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                marginTop: 4,
+                              }}
+                            >
                               {(ff.options || []).map((opt) => (
-                                <label key={opt} style={{ fontWeight: 400, cursor: "pointer" }}>
+                                <label
+                                  key={opt}
+                                  style={{ fontWeight: 400, cursor: "pointer" }}
+                                >
                                   <input
                                     type="radio"
-                                    name={`call_form_${fm.id}_${ff.key}`}
+                                    name={`queue_form_${fm.id}_${ff.key}`}
                                     checked={val === opt}
                                     onChange={() =>
                                       setDynamicFormValues((prev) => ({
@@ -1805,7 +1854,10 @@ export default function CampaignPendingCallsTab({
                         );
                       }
                       return (
-                        <label key={ff.key} style={{ fontSize: 12, fontWeight: 600 }}>
+                        <label
+                          key={ff.key}
+                          style={{ fontSize: 12, fontWeight: 600 }}
+                        >
                           {ff.label}
                           <input
                             type={
@@ -1854,28 +1906,38 @@ export default function CampaignPendingCallsTab({
                 style={{
                   padding: "10px 12px",
                   borderRadius: 8,
-                  border: formValidationError ? "1px solid #dc2626" : "1px solid #fde68a",
+                  border: validationError
+                    ? "1px solid #dc2626"
+                    : "1px solid #fde68a",
                   background: "#fffbeb",
                   display: "grid",
                   gap: 6,
                 }}
               >
-                <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
-                  Future Follow-Up Date &amp; Time *
+                <label
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    color: "#334155",
+                  }}
+                >
+                  Future Follow-Up Date &amp; Time * (Current or Future Only)
                   <input
                     type="datetime-local"
-                    min={formatLocalDateTimeInput(new Date())}
+                    min={minAllowedFollowUpInput}
                     value={followUpDateTime}
                     onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (nextVal && isPastDateTimeInput(nextVal)) {
-                        setFormValidationError(
-                          "Backdated follow-up date and time cannot be set. Choose a current or future time."
+                      const picked = e.target.value;
+                      const earliest = toLocalDateTimeInputValue(Date.now());
+                      if (picked && picked < earliest) {
+                        setFollowUpDateTime(earliest);
+                        setValidationError(
+                          "Cannot pick a past date/time. Reset to current time."
                         );
                         return;
                       }
-                      setFollowUpDateTime(nextVal);
-                      setFormValidationError("");
+                      setFollowUpDateTime(picked);
+                      setValidationError("");
                     }}
                     style={{
                       width: "100%",
@@ -1917,7 +1979,9 @@ export default function CampaignPendingCallsTab({
               </div>
             )}
 
-            <label style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}>
+            <label
+              style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}
+            >
               Remark
               <input
                 type="text"
@@ -1936,7 +2000,7 @@ export default function CampaignPendingCallsTab({
             </label>
           </div>
 
-          {formValidationError && (
+          {validationError && (
             <div
               role="alert"
               style={{
@@ -1949,7 +2013,7 @@ export default function CampaignPendingCallsTab({
                 fontWeight: 700,
               }}
             >
-              {formValidationError}
+              {validationError}
             </div>
           )}
 
@@ -1962,106 +2026,41 @@ export default function CampaignPendingCallsTab({
               flexWrap: "wrap",
             }}
           >
-            {isSingleProspectMode ? (
-              <>
-                <button
-                  type="button"
-                  disabled={savingCallResult}
-                  onClick={() =>
-                    persistLeadCallOutcome(activeLead, { advanceToNext: false, closeAfter: true })
-                  }
-                  style={{
-                    padding: "7px 16px",
-                    borderRadius: 6,
-                    border: "1px solid #047857",
-                    background: "#059669",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  {savingCallResult ? "Saving..." : "Save"}
-                </button>
-                <button
-                  type="button"
-                  disabled={savingCallResult}
-                  onClick={handleCancelCall}
-                  style={{
-                    padding: "7px 14px",
-                    borderRadius: 6,
-                    border: "1px solid #ea580c",
-                    background: "#f97316",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={savingCallResult}
-                  onClick={() =>
-                    persistLeadCallOutcome(activeLead, { advanceToNext: true, closeAfter: false })
-                  }
-                  style={{
-                    padding: "7px 14px",
-                    borderRadius: 6,
-                    border: "1px solid #047857",
-                    background: "#059669",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  {savingCallResult ? "Saving..." : "Save & Next Call"}
-                </button>
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={() => persistLeadCallUpdate(activeCallLead, "save")}
+              style={{
+                padding: "7px 16px",
+                borderRadius: 6,
+                border: "1px solid #047857",
+                background: "#059669",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              {savingCall ? "Saving..." : "Save"}
+            </button>
 
-                <button
-                  type="button"
-                  disabled={savingCallResult}
-                  onClick={() =>
-                    persistLeadCallOutcome(activeLead, { advanceToNext: false, closeAfter: true })
-                  }
-                  style={{
-                    padding: "7px 14px",
-                    borderRadius: 6,
-                    border: "1px solid #0284c7",
-                    background: "#0ea5e9",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Save &amp; Stop
-                </button>
-
-                <button
-                  type="button"
-                  disabled={savingCallResult}
-                  onClick={handleCancelCall}
-                  style={{
-                    padding: "7px 14px",
-                    borderRadius: 6,
-                    border: "1px solid #ea580c",
-                    background: "#f97316",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Cancel
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              disabled={savingCall}
+              onClick={() => persistLeadCallUpdate(activeCallLead, "skip")}
+              style={{
+                padding: "7px 14px",
+                borderRadius: 6,
+                border: "1px solid #ea580c",
+                background: "#f97316",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              Skip
+            </button>
           </div>
         </div>
       </section>
@@ -2069,341 +2068,12 @@ export default function CampaignPendingCallsTab({
   }
 
   return (
-    <section style={{ display: "grid", gap: 16 }}>
+    <section style={{ display: "grid", gap: 14 }}>
       <div
         style={{
-          padding: "16px 18px",
-          border: "1px solid #cbd5e1",
+          padding: "14px 16px",
           borderRadius: 10,
-          background: "#ffffff",
-          display: "grid",
-          gap: 10,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 8,
-          }}
-        >
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
-            Quick Stats
-          </h3>
-          {onReloadAll && (
-            <button
-              type="button"
-              onClick={() => {
-                setEmptyReason("");
-                onReloadAll?.();
-              }}
-              style={{
-                padding: "5px 11px",
-                borderRadius: 7,
-                border: "1px solid #cbd5e1",
-                background: "#f8fafc",
-                color: "#334155",
-                fontWeight: 600,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              Refresh
-            </button>
-          )}
-        </div>
-
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "180px 1fr",
-            rowGap: 6,
-            columnGap: 14,
-            fontSize: 13,
-          }}
-        >
-          <div style={{ fontWeight: 700, color: "#334155" }}>Calls available</div>
-          <div>
-            <strong>{quickStats.callsAvailableNow}</strong>{" "}
-            <span style={{ color: "#64748b", fontSize: 12 }}>
-              ({quickStats.dueFollowUpsNow} due follow-up(s) first)
-            </span>
-          </div>
-
-          <div style={{ fontWeight: 700, color: "#334155" }}>Follow ups pending</div>
-          <div>
-            <strong>{quickStats.todayFollowUps}</strong> Today /{" "}
-            <strong>{quickStats.overallFollowUps}</strong> Overall
-          </div>
-        </div>
-
-        {(emptyReason || (callableQueue.length === 0 && futureFollowUpMessage)) && (
-          <div
-            style={{
-              marginTop: 4,
-              padding: "10px 12px",
-              borderRadius: 8,
-              border: "1px solid #fde68a",
-              background: "#fffbeb",
-              color: "#92400e",
-              fontSize: 12.5,
-              fontWeight: 600,
-            }}
-          >
-            {emptyReason === "future_followup" && futureFollowUpMessage
-              ? futureFollowUpMessage
-              : emptyReason === "no_calls"
-              ? "No call available for now."
-              : futureFollowUpMessage || "No call available for now."}
-          </div>
-        )}
-      </div>
-
-      <div
-        style={{
-          padding: "16px 18px",
           border: "1px solid #cbd5e1",
-          borderRadius: 10,
-          background: "#ffffff",
-          display: "grid",
-          gap: 12,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 8,
-          }}
-        >
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
-            Optional Filters
-          </h3>
-
-          <button
-            type="button"
-            onClick={() => setFiltersOpen((prev) => !prev)}
-            style={{
-              padding: "6px 12px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: filtersOpen ? "#eff6ff" : "#f8fafc",
-              color: filtersOpen ? "#1d4ed8" : "#0f172a",
-              fontWeight: 700,
-              fontSize: 12,
-              cursor: "pointer",
-            }}
-          >
-            {filtersOpen ? "Hide Filters" : "Show Filters"}
-          </button>
-        </div>
-
-        {filtersOpen && (
-          <form onSubmit={handleApplyFilters} style={{ display: "grid", gap: 14, paddingTop: 4 }}>
-            <fieldset style={{ border: "none", padding: 0, margin: 0, display: "grid", gap: 6 }}>
-              <legend style={{ fontSize: 13, fontWeight: 700, color: "#0f172a", marginBottom: 4 }}>
-                Call type
-              </legend>
-              <label style={{ fontSize: 13, cursor: "pointer", display: "inline-flex", gap: 8 }}>
-                <input
-                  type="radio"
-                  name="pending_call_type"
-                  value="all"
-                  checked={callType === "all"}
-                  onChange={(e) => setCallType(e.target.value)}
-                />
-                <span>Fresh and Due Follow up Calls</span>
-              </label>
-              <label style={{ fontSize: 13, cursor: "pointer", display: "inline-flex", gap: 8 }}>
-                <input
-                  type="radio"
-                  name="pending_call_type"
-                  value="fresh"
-                  checked={callType === "fresh"}
-                  onChange={(e) => setCallType(e.target.value)}
-                />
-                <span>Only Fresh Calls</span>
-              </label>
-              <label style={{ fontSize: 13, cursor: "pointer", display: "inline-flex", gap: 8 }}>
-                <input
-                  type="radio"
-                  name="pending_call_type"
-                  value="follow_up"
-                  checked={callType === "follow_up"}
-                  onChange={(e) => setCallType(e.target.value)}
-                />
-                <span>Only Due / Overdue Follow Up Calls</span>
-              </label>
-            </fieldset>
-
-            <div style={{ display: "grid", gap: 6, maxWidth: 280 }}>
-              <label
-                htmlFor="pending-due-by"
-                style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}
-              >
-                Due by
-              </label>
-              <input
-                id="pending-due-by"
-                type="date"
-                value={dueByDate}
-                onChange={(e) => setDueByDate(e.target.value)}
-                style={{
-                  padding: "7px 10px",
-                  borderRadius: 7,
-                  border: "1px solid #cbd5e1",
-                  fontSize: 13,
-                }}
-              />
-            </div>
-
-            <div style={{ display: "grid", gap: 8 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>Dispositions</div>
-              {campaignDispositions.length > 0 ? (
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
-                    gap: 8,
-                  }}
-                >
-                  {campaignDispositions.map((disp) => (
-                    <label
-                      key={disp.name}
-                      style={{
-                        fontSize: 13,
-                        cursor: "pointer",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedDispositions.includes(disp.name)}
-                        onChange={() => toggleDispositionFilter(disp.name)}
-                      />
-                      <span>{disp.name}</span>
-                    </label>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: 12, color: "#64748b" }}>
-                  No dispositions available in this campaign yet. Add dispositions in campaign{" "}
-                  <strong>Setting</strong> first.
-                </div>
-              )}
-            </div>
-
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
-                gap: 10,
-                maxWidth: 540,
-              }}
-            >
-              <label
-                style={{
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: "#334155",
-                  display: "grid",
-                  gap: 5,
-                }}
-              >
-                <span>Filter by Field</span>
-                <select
-                  value={fieldKey}
-                  onChange={(e) => setFieldKey(e.target.value)}
-                  style={{
-                    padding: "7px 10px",
-                    borderRadius: 7,
-                    border: "1px solid #cbd5e1",
-                    background: "#ffffff",
-                    fontSize: 13,
-                  }}
-                >
-                  <option value="">-- Any Field --</option>
-                  {filterableFieldOptions.map((opt) => (
-                    <option key={opt.key} value={opt.key}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label
-                style={{
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: "#334155",
-                  display: "grid",
-                  gap: 5,
-                }}
-              >
-                <span>Field Value</span>
-                <input
-                  type="text"
-                  placeholder="Enter value to filter..."
-                  value={fieldValue}
-                  onChange={(e) => setFieldValue(e.target.value)}
-                  style={{
-                    padding: "7px 10px",
-                    borderRadius: 7,
-                    border: "1px solid #cbd5e1",
-                    fontSize: 13,
-                  }}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="submit"
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: 7,
-                  border: "1px solid #1d4ed8",
-                  background: "#2563eb",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                Apply Filter
-              </button>
-              <button
-                type="button"
-                onClick={handleResetFilters}
-                style={{
-                  padding: "7px 12px",
-                  borderRadius: 7,
-                  border: "1px solid #cbd5e1",
-                  background: "#f8fafc",
-                  color: "#334155",
-                  fontWeight: 600,
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                Reset Filters
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-
-      <div
-        style={{
-          padding: "16px 18px",
-          border: "1px solid #cbd5e1",
-          borderRadius: 10,
           background: "#ffffff",
           display: "flex",
           justifyContent: "space-between",
@@ -2412,27 +2082,328 @@ export default function CampaignPendingCallsTab({
           gap: 12,
         }}
       >
-        <div style={{ fontSize: 13, color: "#334155" }}>
-          Ready to call <strong>{callableQueue.length}</strong> matching lead(s) in{" "}
-          <strong>{campaign?.name || "this campaign"}</strong>.
+        <div style={{ display: "grid", gap: 3 }}>
+          <h3
+            style={{
+              margin: 0,
+              fontSize: 16,
+              fontWeight: 700,
+              color: "#0f172a",
+            }}
+          >
+            Pending Calls Queue — {campaign?.name || "Campaign"}
+          </h3>
+          <div style={{ fontSize: 12, color: "#64748b" }}>
+            {counts.total} pending ({counts.followUps} follow-ups,{" "}
+            {counts.overdue} overdue, {counts.fresh} fresh).
+          </div>
         </div>
 
         <button
           type="button"
-          onClick={handleStartCalling}
+          onClick={() => handleStartCallingQueue(null)}
+          disabled={filteredPendingLeads.length === 0}
           style={{
-            padding: "9px 18px",
+            padding: "8px 16px",
             borderRadius: 8,
             border: "1px solid #15803d",
-            background: "#16a34a",
+            background: filteredPendingLeads.length === 0 ? "#94a3b8" : "#16a34a",
             color: "#ffffff",
             fontWeight: 700,
             fontSize: 13,
-            cursor: "pointer",
+            cursor: filteredPendingLeads.length === 0 ? "not-allowed" : "pointer",
           }}
         >
-          Start Calling
+          Start Calling ({filteredPendingLeads.length})
         </button>
+      </div>
+
+      <div
+        style={{
+          padding: "12px 14px",
+          borderRadius: 10,
+          border: "1px solid #e2e8f0",
+          background: "#f8fafc",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 10,
+        }}
+      >
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {[
+            { id: "all", label: `All (${counts.total})` },
+            { id: "follow_up", label: `Follow-Ups (${counts.followUps})` },
+            { id: "overdue", label: `Overdue (${counts.overdue})` },
+            { id: "fresh", label: `Fresh (${counts.fresh})` },
+          ].map((pill) => {
+            const active = queueFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setQueueFilter(pill.id)}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 999,
+                  border: active ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+                  background: active ? "#2563eb" : "#ffffff",
+                  color: active ? "#ffffff" : "#334155",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            flexWrap: "wrap",
+            alignItems: "center",
+          }}
+        >
+          {!isAgent && (
+            <select
+              aria-label="Filter by handler"
+              value={selectedAssigneeFilter}
+              onChange={(e) => setSelectedAssigneeFilter(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12,
+              }}
+            >
+              <option value="all">All Handlers</option>
+              <option value="__unassigned__">Unassigned</option>
+              {(teamUsers || []).map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.full_name || u.email}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <select
+            aria-label="Filter by disposition"
+            value={selectedDispositionFilter}
+            onChange={(e) => setSelectedDispositionFilter(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12,
+            }}
+          >
+            <option value="all">All Dispositions</option>
+            <option value="__none__">No Disposition</option>
+            {campaignDispositions.map((d) => (
+              <option key={d.name} value={d.name}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by upload type"
+            value={selectedUploadTypeFilter}
+            onChange={(e) => setSelectedUploadTypeFilter(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12,
+            }}
+          >
+            <option value="all">All Upload Types</option>
+            <option value="CSV">CSV</option>
+            <option value="API">API</option>
+            <option value="Manual">Manual</option>
+          </select>
+
+          <input
+            type="search"
+            placeholder="Search name, phone, disposition..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12,
+              minWidth: 190,
+            }}
+          />
+        </div>
+      </div>
+
+      <div
+        style={{
+          overflowX: "auto",
+          border: "1px solid #cbd5e1",
+          borderRadius: 10,
+          background: "#ffffff",
+        }}
+      >
+        <table
+          border="1"
+          cellPadding="8"
+          style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+        >
+          <thead>
+            <tr
+              style={{
+                background: "#f8fafc",
+                textAlign: "left",
+                color: "#0f172a",
+              }}
+            >
+              <th>Customer</th>
+              <th>Phone</th>
+              <th>Queue Type</th>
+              <th>Follow-Up Time</th>
+              <th>Disposition</th>
+              {!isAgent && <th>Assigned To</th>}
+              <th style={{ textAlign: "center" }}>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredPendingLeads.map((lead) => {
+              const followUp = isFollowUpLead(lead);
+              const isOverdue =
+                Boolean(lead.follow_up_at) &&
+                new Date(lead.follow_up_at).getTime() <= nowTick;
+              const handler = userById[lead.assigned_to];
+              const secDisp = getSecondaryDisposition(lead);
+
+              return (
+                <tr key={lead.id}>
+                  <td>
+                    <strong>{lead.name || "—"}</strong>
+                  </td>
+                  <td>
+                    <strong>
+                      {hidePhoneNumbers
+                        ? maskPhone(lead.phone)
+                        : lead.phone || "—"}
+                    </strong>
+                  </td>
+                  <td>
+                    <span
+                      style={{
+                        display: "inline-block",
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        background: followUp
+                          ? isOverdue
+                            ? "#fee2e2"
+                            : "#fef3c7"
+                          : "#e0f2fe",
+                        color: followUp
+                          ? isOverdue
+                            ? "#991b1b"
+                            : "#92400e"
+                          : "#075985",
+                      }}
+                    >
+                      {followUp
+                        ? isOverdue
+                          ? "Overdue Follow-Up"
+                          : "Follow-Up"
+                        : "Fresh Lead"}
+                    </span>
+                  </td>
+                  <td>
+                    {lead.follow_up_at ? (
+                      <span
+                        style={{
+                          color: isOverdue ? "#b91c1c" : "#0f172a",
+                          fontWeight: isOverdue ? 700 : 500,
+                        }}
+                      >
+                        {new Date(lead.follow_up_at).toLocaleString()}
+                      </span>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                  <td>
+                    <div>{lead.disposition || "—"}</div>
+                    {secDisp && (
+                      <div
+                        style={{
+                          marginTop: 2,
+                          display: "inline-block",
+                          padding: "1px 7px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: "#eef2ff",
+                          color: "#3730a3",
+                        }}
+                      >
+                        {secDisp}
+                      </div>
+                    )}
+                  </td>
+                  {!isAgent && (
+                    <td>
+                      {handler ? (
+                        <span>
+                          {handler.full_name || handler.email}
+                          {handler.user_id ? ` (${handler.user_id})` : ""}
+                        </span>
+                      ) : (
+                        <span style={{ color: "#64748b" }}>Unassigned</span>
+                      )}
+                    </td>
+                  )}
+                  <td style={{ textAlign: "center" }}>
+                    <button
+                      type="button"
+                      onClick={() => handleStartCallingQueue(lead)}
+                      style={{
+                        padding: "5px 12px",
+                        borderRadius: 6,
+                        border: "1px solid #15803d",
+                        background: "#16a34a",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Call
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {filteredPendingLeads.length === 0 && (
+              <tr>
+                <td
+                  colSpan={isAgent ? "6" : "7"}
+                  style={{ color: "#64748b", padding: 18, textAlign: "center" }}
+                >
+                  No pending calls match the selected filter.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
     </section>
   );
