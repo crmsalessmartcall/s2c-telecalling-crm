@@ -92,7 +92,10 @@ function CampaignSettingsPanel({
   campaign,
   dispositions = [],
   forms = [],
+  callFields = [],
+  assignedMemberCount = 0,
   canManageCampaign,
+  isProvisioningView,
   onPatchCampaign,
   onAddDisposition,
   onDeleteDisposition,
@@ -142,7 +145,9 @@ function CampaignSettingsPanel({
           project_id: campaign.id,
           hide_phone_numbers: targetVal,
           tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            profile?.role === "super_admin" || isProvisioningView
+              ? selectedTenantScope || undefined
+              : undefined,
         }),
       });
       if (!res.ok) {
@@ -269,6 +274,43 @@ function CampaignSettingsPanel({
 
   return (
     <div style={{ display: "grid", gap: 18 }}>
+      <div
+        style={{
+          padding: 16,
+          border: "1px solid #e2e8f0",
+          borderRadius: 10,
+          background: "#f8fafc",
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+          gap: 12,
+        }}
+      >
+        <div>
+          <div style={{ fontSize: 11.5, color: "#64748b", fontWeight: 600 }}>Campaign Status</div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
+            {String(campaign?.status || "active").toUpperCase()}
+          </div>
+        </div>
+        <div>
+          <div style={{ fontSize: 11.5, color: "#64748b", fontWeight: 600 }}>Assigned Members</div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
+            {assignedMemberCount}
+          </div>
+        </div>
+        <div>
+          <div style={{ fontSize: 11.5, color: "#64748b", fontWeight: 600 }}>Dispositions</div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
+            {dispositions.length}
+          </div>
+        </div>
+        <div>
+          <div style={{ fontSize: 11.5, color: "#64748b", fontWeight: 600 }}>Fields / Forms</div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
+            {callFields.length} fields · {forms.length} forms
+          </div>
+        </div>
+      </div>
+
       <div
         style={{
           padding: 16,
@@ -759,6 +801,11 @@ export default function CampaignsSection({
   buildIngestCurlSample,
 }) {
   const isAgent = profile?.role === "agent";
+  const isProvisioning = profile?.role === "provisioning";
+  const canSelectTenant =
+    profile?.role === "super_admin" ||
+    isProvisioning ||
+    Boolean(profile?.permissions?.manage_tenants);
 
   const canManageCampaign = [
     "super_admin",
@@ -812,11 +859,13 @@ export default function CampaignsSection({
       setActiveCampaignTab((prev) =>
         ["prospects", "pending_calls"].includes(prev) ? prev : "pending_calls"
       );
+    } else if (isProvisioning) {
+      setActiveCampaignTab("setting");
     }
-  }, [isAgent]);
+  }, [isAgent, isProvisioning]);
 
   useEffect(() => {
-    if (!initialCallLead?.id) return;
+    if (!initialCallLead?.id || isProvisioning) return;
     const leadProjId = initialCallLead.project_id || initialCallLead.campaign_id;
     if (leadProjId && String(leadProjId) !== String(selectedProjectId)) {
       onSelectProject?.(leadProjId);
@@ -824,7 +873,7 @@ export default function CampaignsSection({
     setProspectsSubView("browse");
     setActiveCampaignTab("prospects");
     setIsWorkspaceOpen(true);
-  }, [initialCallLead, selectedProjectId, onSelectProject]);
+  }, [initialCallLead, selectedProjectId, onSelectProject, isProvisioning]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -861,6 +910,7 @@ export default function CampaignsSection({
   }, [allProjects, activeProjects]);
 
   const effectiveAllLeads = useMemo(() => {
+    if (isProvisioning) return [];
     const deletedSet = new Set(localDeletedLeadIds);
     return (leads || [])
       .filter((l) => l && !l.is_deleted && !deletedSet.has(l.id))
@@ -868,9 +918,10 @@ export default function CampaignsSection({
         ...l,
         ...(localLeadPatches[l.id] || {}),
       }));
-  }, [leads, localLeadPatches, localDeletedLeadIds]);
+  }, [isProvisioning, leads, localLeadPatches, localDeletedLeadIds]);
 
   const pendingCountByProjectId = useMemo(() => {
+    if (isProvisioning) return {};
     const counts = {};
     for (const lead of effectiveAllLeads) {
       const pidRaw = lead?.project_id || lead?.campaign_id;
@@ -881,7 +932,7 @@ export default function CampaignsSection({
       counts[pid] = (counts[pid] || 0) + 1;
     }
     return counts;
-  }, [effectiveAllLeads, nowTick, isAgent, profile?.id]);
+  }, [isProvisioning, effectiveAllLeads, nowTick, isAgent, profile?.id]);
 
   const agentAllowedCampaignIds = useMemo(() => {
     if (!isAgent || !profile?.id) return null;
@@ -1060,11 +1111,11 @@ export default function CampaignsSection({
   ]);
 
   const campaignLeads = useMemo(() => {
-    if (!selectedProjectId) return [];
+    if (isProvisioning || !selectedProjectId) return [];
     return effectiveAllLeads.filter(
       (l) => String(l.project_id || l.campaign_id || "") === String(selectedProjectId)
     );
-  }, [effectiveAllLeads, selectedProjectId]);
+  }, [isProvisioning, effectiveAllLeads, selectedProjectId]);
 
   const agentAllocatedLeads = useMemo(() => {
     if (!isAgent || !profile?.id) return campaignLeads;
@@ -1072,16 +1123,18 @@ export default function CampaignsSection({
   }, [campaignLeads, isAgent, profile?.id]);
 
   const pendingCallLeads = useMemo(() => {
+    if (isProvisioning) return [];
     const openCandidates = campaignLeads.filter(
       (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
     );
     if (!isAgent || !profile?.id) return openCandidates;
     return openCandidates.filter((l) => l.assigned_to === profile.id);
-  }, [campaignLeads, isAgent, profile?.id, nowTick]);
+  }, [isProvisioning, campaignLeads, isAgent, profile?.id, nowTick]);
 
   const unassignedOpenLeads = useMemo(() => {
+    if (isProvisioning) return [];
     return campaignLeads.filter((l) => isPendingCallQueueItem(l) && !l.assigned_to);
-  }, [campaignLeads]);
+  }, [isProvisioning, campaignLeads]);
 
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
@@ -1126,6 +1179,7 @@ export default function CampaignsSection({
   }
 
   function patchLeadsLocal(leadIds, patch) {
+    if (isProvisioning) return;
     const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
     setLocalLeadPatches((prev) => {
       const next = { ...prev };
@@ -1138,12 +1192,13 @@ export default function CampaignsSection({
   }
 
   function deleteLeadsLocal(leadIds) {
+    if (isProvisioning) return;
     const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
     setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
   }
 
   async function allocateNextUnassignedLeadToCurrentUser() {
-    if (!profile?.id) return null;
+    if (!profile?.id || isProvisioning) return null;
     const nextUnassigned = unassignedOpenLeads[0];
     if (!nextUnassigned) return null;
 
@@ -1173,7 +1228,7 @@ export default function CampaignsSection({
   }
 
   async function handleDialWithAutoAssign(lead) {
-    if (!lead) return;
+    if (!lead || isProvisioning) return;
     let targetLead = lead;
 
     if (isAgent && profile?.id && !lead.assigned_to) {
@@ -1213,7 +1268,7 @@ export default function CampaignsSection({
         name: projectForm.name.trim(),
         description: projectForm.description.trim(),
         status: "active",
-        tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
       };
       const res = await safeJsonFetch("/api/projects", {
         method: "POST",
@@ -1264,7 +1319,7 @@ export default function CampaignsSection({
             id: project.id,
             project_id: project.id,
             status: nextStatus,
-            tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           }),
         });
         if (!res.ok) {
@@ -1299,7 +1354,7 @@ export default function CampaignsSection({
       const token = getAuthToken(session);
       if (token) {
         const params = new URLSearchParams({ id: project.id, project_id: project.id });
-        if (profile?.role === "super_admin" && selectedTenantScope) {
+        if (canSelectTenant && selectedTenantScope) {
           params.set("tenant_id", selectedTenantScope);
         }
         const res = await safeJsonFetch(`/api/projects?${params.toString()}`, {
@@ -1372,7 +1427,7 @@ export default function CampaignsSection({
             hide_phone_numbers: Boolean(sourceProject.hide_phone_numbers),
             auto_dial: Boolean(sourceProject.auto_dial),
             status: "active",
-            tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           }),
         });
         if (res.ok && res.data?.project?.id) {
@@ -1477,7 +1532,7 @@ export default function CampaignsSection({
           type: "disposition",
           project_id: projectId,
           campaign_id: projectId,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           disposition: normalizedDisp,
         }),
       });
@@ -1506,7 +1561,7 @@ export default function CampaignsSection({
         type: "disposition",
         id: String(dispIdOrName),
       });
-      if (profile?.role === "super_admin" && selectedTenantScope) {
+      if (canSelectTenant && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
       }
       const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
@@ -1568,7 +1623,7 @@ export default function CampaignsSection({
           fields: normalizedForm.fields,
           project_id: projectId,
           campaign_id: projectId,
-          tenant_id: profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           form: normalizedForm,
         }),
       });
@@ -1608,7 +1663,7 @@ export default function CampaignsSection({
         id: idStr,
         form_id: idStr,
       });
-      if (profile?.role === "super_admin" && selectedTenantScope) {
+      if (canSelectTenant && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
       }
       const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
@@ -1666,7 +1721,7 @@ export default function CampaignsSection({
             Campaigns ({activeList.length} active / {totalCount} total)
           </h3>
 
-          {profile?.role === "super_admin" && (tenants || []).length > 0 && (
+          {canSelectTenant && (tenants || []).length > 0 && (
             <label style={{ fontSize: 13, color: "#334155", fontWeight: 600 }}>
               Tenant:{" "}
               <select
@@ -1684,7 +1739,8 @@ export default function CampaignsSection({
               >
                 {tenants.map((t) => (
                   <option key={t.id} value={t.id}>
-                    #{t.numeric_id} {t.name}
+                    {t.numeric_id ? `#${t.numeric_id} ` : ""}
+                    {t.name}
                   </option>
                 ))}
               </select>
@@ -1834,7 +1890,9 @@ export default function CampaignsSection({
           {paginatedCampaigns.map((proj, idx) => {
             const isArchivedView = listTab === "archived";
             const isBusy = busyProjectId === proj.id;
-            const pendingCount = pendingCountByProjectId[String(proj.id)] || 0;
+            const pendingCount = isProvisioning
+              ? 0
+              : pendingCountByProjectId[String(proj.id)] || 0;
 
             return (
               <div
@@ -1868,7 +1926,7 @@ export default function CampaignsSection({
                     >
                       {proj.name}
                     </span>
-                    {!isArchivedView && pendingCount > 0 && (
+                    {!isProvisioning && !isArchivedView && pendingCount > 0 && (
                       <span
                         title="Pending calls available for you in this campaign"
                         style={{
@@ -2065,6 +2123,8 @@ export default function CampaignsSection({
         { id: "prospects", label: "Prospects", count: prospectTabCount },
         { id: "pending_calls", label: "Pending Calls", count: pendingCallLeads.length, badge: true },
       ]
+    : isProvisioning
+    ? [{ id: "setting", label: "Setting & Exposure" }]
     : [
         { id: "setting", label: "Setting" },
         { id: "members", label: "Members", count: assignedMemberIds.size },
@@ -2168,7 +2228,10 @@ export default function CampaignsSection({
           campaign={activeCampaign}
           dispositions={effectiveCampaignConfig.dispositions}
           forms={effectiveCampaignConfig.forms}
+          callFields={effectiveCampaignConfig.fields}
+          assignedMemberCount={assignedMemberIds.size}
           canManageCampaign={canManageCampaign}
+          isProvisioningView={isProvisioning}
           onPatchCampaign={(patch) => patchCampaignLocal(activeCampaign.id, patch)}
           onAddDisposition={(newDisp) => handleAddDispositionConfig(activeCampaign.id, newDisp)}
           onDeleteDisposition={(dispIdOrName) =>
@@ -2183,7 +2246,7 @@ export default function CampaignsSection({
         />
       )}
 
-      {activeCampaignTab === "members" && !isAgent && (
+      {activeCampaignTab === "members" && !isAgent && !isProvisioning && (
         <CampaignMembersTab
           session={session}
           profile={profile}
@@ -2203,7 +2266,7 @@ export default function CampaignsSection({
         />
       )}
 
-      {activeCampaignTab === "prospects" && (
+      {activeCampaignTab === "prospects" && !isProvisioning && (
         <div style={{ display: "grid", gap: 12 }}>
           {!isAgent && (
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -2290,7 +2353,7 @@ export default function CampaignsSection({
         </div>
       )}
 
-      {activeCampaignTab === "pending_calls" && (
+      {activeCampaignTab === "pending_calls" && !isProvisioning && (
         <CampaignPendingCallsTab
           session={session}
           profile={profile}
