@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, resolveAuthContext } from "@/lib/serverAuth";
 
+export const dynamic = "force-dynamic";
+
 const VIEW_ROLES = new Set([
   "super_admin",
   "tenant_admin",
@@ -24,6 +26,10 @@ const ARCHIVED_STATUSES = [
   "disabled",
 ];
 
+function normalizeRole(role) {
+  return String(role || "").trim().toLowerCase();
+}
+
 function isArchivedStatus(status) {
   return ARCHIVED_STATUSES.includes(
     String(status || "active").trim().toLowerCase()
@@ -31,13 +37,15 @@ function isArchivedStatus(status) {
 }
 
 function getDescendants(profiles, rootId) {
-  const allowed = new Set([rootId]);
+  const allowed = new Set([String(rootId)]);
   let added = true;
   while (added) {
     added = false;
-    for (const p of profiles) {
-      if (p.reports_to && allowed.has(p.reports_to) && !allowed.has(p.id)) {
-        allowed.add(p.id);
+    for (const p of profiles || []) {
+      const pid = p?.id ? String(p.id) : "";
+      const rep = p?.reports_to ? String(p.reports_to) : "";
+      if (pid && rep && allowed.has(rep) && !allowed.has(pid)) {
+        allowed.add(pid);
         added = true;
       }
     }
@@ -47,13 +55,15 @@ function getDescendants(profiles, rootId) {
 
 function resolveTargetTenantId(req, auth, explicitTenantId = "") {
   const url = new URL(req.url);
-  const queryTenantId = url.searchParams.get("tenant_id") || "";
+  const queryTenantId =
+    url.searchParams.get("tenant_id") || url.searchParams.get("tenantId") || "";
   const candidate = String(explicitTenantId || queryTenantId || "").trim();
+  const role = normalizeRole(auth?.profile?.role);
 
-  if (auth.profile.role === "super_admin" || auth.isGlobalStaff) {
-    return candidate || auth.profile.tenant_id || "";
+  if (role === "super_admin" || auth?.isGlobalStaff) {
+    return candidate || auth?.profile?.tenant_id || "";
   }
-  return auth.profile.tenant_id || "";
+  return auth?.profile?.tenant_id || "";
 }
 
 function normalizeProjectRow(row) {
@@ -63,22 +73,72 @@ function normalizeProjectRow(row) {
   };
 }
 
+async function fetchLeadProjectAssignments(svc, targetTenantId) {
+  let res = await svc
+    .from("leads")
+    .select("project_id, assigned_to")
+    .match(targetTenantId ? { tenant_id: targetTenantId } : {});
+
+  if (
+    res.error &&
+    String(res.error.message || "").toLowerCase().includes("project_id")
+  ) {
+    const fallback = await svc
+      .from("leads")
+      .select("campaign_id, assigned_to")
+      .match(targetTenantId ? { tenant_id: targetTenantId } : {});
+    if (!fallback.error && Array.isArray(fallback.data)) {
+      return fallback.data.map((r) => ({
+        project_id: r.campaign_id,
+        assigned_to: r.assigned_to,
+      }));
+    }
+  }
+
+  return Array.isArray(res.data) ? res.data : [];
+}
+
+async function deleteByProjectOrCampaign(svc, table, projectId) {
+  let delRes = await svc.from(table).delete().eq("project_id", projectId);
+  if (
+    delRes.error &&
+    String(delRes.error.message || "").toLowerCase().includes("project_id")
+  ) {
+    delRes = await svc.from(table).delete().eq("campaign_id", projectId);
+  }
+  return delRes;
+}
+
 export async function GET(req) {
   try {
     const auth = await resolveAuthContext(req);
-    if (auth.error) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    if (auth?.error) {
+      return NextResponse.json(
+        { error: auth.error },
+        { status: auth.status || 401 }
+      );
     }
-    if (!VIEW_ROLES.has(auth.profile.role)) {
+
+    const role = normalizeRole(auth?.profile?.role);
+    if (!VIEW_ROLES.has(role)) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
     const svc = getServiceSupabase();
+    if (!svc) {
+      return NextResponse.json(
+        { error: "Supabase service client not configured" },
+        { status: 500 }
+      );
+    }
+
     const targetTenantId = resolveTargetTenantId(req, auth);
 
     const url = new URL(req.url);
     const includeArchivedParam = url.searchParams.get("include_archived");
-    const statusFilter = (url.searchParams.get("status") || "").trim().toLowerCase();
+    const statusFilter = (url.searchParams.get("status") || "")
+      .trim()
+      .toLowerCase();
 
     let query = svc
       .from("projects")
@@ -97,14 +157,14 @@ export async function GET(req) {
     let projects = (allRows || []).map(normalizeProjectRow);
 
     if (
-      !MANAGE_ROLES.has(auth.profile.role) &&
+      !MANAGE_ROLES.has(role) &&
       !auth.isGlobalStaff &&
-      auth.profile.role !== "platform_ops"
+      role !== "platform_ops"
     ) {
       let tenantProfilesQuery = svc.from("profiles").select("id, reports_to");
       if (targetTenantId) {
         tenantProfilesQuery = tenantProfilesQuery.eq("tenant_id", targetTenantId);
-      } else if (auth.profile.tenant_id) {
+      } else if (auth.profile?.tenant_id) {
         tenantProfilesQuery = tenantProfilesQuery.eq(
           "tenant_id",
           auth.profile.tenant_id
@@ -139,23 +199,30 @@ export async function GET(req) {
 
       const allowedProjectIds = new Set(
         memberRows
-          .filter((m) => allowedUserIds.has(m.user_id))
-          .map((m) => m.project_id)
-          .filter(Boolean)
+          .filter(
+            (m) =>
+              m?.user_id &&
+              allowedUserIds.has(String(m.user_id)) &&
+              m?.project_id
+          )
+          .map((m) => String(m.project_id))
       );
 
-      let leadsQuery = svc.from("leads").select("project_id, assigned_to");
-      if (targetTenantId) {
-        leadsQuery = leadsQuery.eq("tenant_id", targetTenantId);
-      }
-      const { data: assignedLeads } = await leadsQuery;
-      for (const l of assignedLeads || []) {
-        if (l.assigned_to && allowedUserIds.has(l.assigned_to) && l.project_id) {
-          allowedProjectIds.add(l.project_id);
+      const assignedLeads = await fetchLeadProjectAssignments(
+        svc,
+        targetTenantId
+      );
+      for (const l of assignedLeads) {
+        if (
+          l?.assigned_to &&
+          allowedUserIds.has(String(l.assigned_to)) &&
+          l?.project_id
+        ) {
+          allowedProjectIds.add(String(l.project_id));
         }
       }
 
-      projects = projects.filter((p) => allowedProjectIds.has(p.id));
+      projects = projects.filter((p) => allowedProjectIds.has(String(p.id)));
     }
 
     const totalCountAll = projects.length;
@@ -183,10 +250,15 @@ export async function GET(req) {
 export async function POST(req) {
   try {
     const auth = await resolveAuthContext(req);
-    if (auth.error) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    if (auth?.error) {
+      return NextResponse.json(
+        { error: auth.error },
+        { status: auth.status || 401 }
+      );
     }
-    if (!MANAGE_ROLES.has(auth.profile.role)) {
+
+    const role = normalizeRole(auth?.profile?.role);
+    if (!MANAGE_ROLES.has(role)) {
       return NextResponse.json(
         { error: "Only Admin can create campaigns" },
         { status: 403 }
@@ -215,6 +287,13 @@ export async function POST(req) {
     }
 
     const svc = getServiceSupabase();
+    if (!svc) {
+      return NextResponse.json(
+        { error: "Supabase service client not configured" },
+        { status: 500 }
+      );
+    }
+
     const basePayload = {
       tenant_id: targetTenantId,
       name,
@@ -267,10 +346,15 @@ export async function POST(req) {
 export async function PATCH(req) {
   try {
     const auth = await resolveAuthContext(req);
-    if (auth.error) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    if (auth?.error) {
+      return NextResponse.json(
+        { error: auth.error },
+        { status: auth.status || 401 }
+      );
     }
-    if (!MANAGE_ROLES.has(auth.profile.role)) {
+
+    const role = normalizeRole(auth?.profile?.role);
+    if (!MANAGE_ROLES.has(role)) {
       return NextResponse.json(
         { error: "Only Admin can update campaigns" },
         { status: 403 }
@@ -287,6 +371,13 @@ export async function PATCH(req) {
     }
 
     const svc = getServiceSupabase();
+    if (!svc) {
+      return NextResponse.json(
+        { error: "Supabase service client not configured" },
+        { status: 500 }
+      );
+    }
+
     const { data: existing, error: fetchErr } = await svc
       .from("projects")
       .select("*")
@@ -301,7 +392,7 @@ export async function PATCH(req) {
     }
 
     if (
-      auth.profile.role !== "super_admin" &&
+      role !== "super_admin" &&
       !auth.isGlobalStaff &&
       existing.tenant_id !== auth.profile.tenant_id
     ) {
@@ -327,6 +418,13 @@ export async function PATCH(req) {
     }
     if (body?.hide_phone_numbers !== undefined) {
       updates.hide_phone_numbers = Boolean(body.hide_phone_numbers);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return NextResponse.json(
+        { error: "No valid fields provided to update" },
+        { status: 400 }
+      );
     }
 
     let updateRes = await svc
@@ -371,11 +469,15 @@ export async function PATCH(req) {
 export async function DELETE(req) {
   try {
     const auth = await resolveAuthContext(req);
-    if (auth.error) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    if (auth?.error) {
+      return NextResponse.json(
+        { error: auth.error },
+        { status: auth.status || 401 }
+      );
     }
 
-    if (!["super_admin", "tenant_admin"].includes(auth.profile.role)) {
+    const role = normalizeRole(auth?.profile?.role);
+    if (!["super_admin", "tenant_admin"].includes(role)) {
       return NextResponse.json(
         {
           error:
@@ -386,7 +488,9 @@ export async function DELETE(req) {
     }
 
     const url = new URL(req.url);
-    const id = String(url.searchParams.get("id") || "").trim();
+    const id = String(
+      url.searchParams.get("id") || url.searchParams.get("project_id") || ""
+    ).trim();
     if (!id) {
       return NextResponse.json(
         { error: "Campaign id is required" },
@@ -395,6 +499,13 @@ export async function DELETE(req) {
     }
 
     const svc = getServiceSupabase();
+    if (!svc) {
+      return NextResponse.json(
+        { error: "Supabase service client not configured" },
+        { status: 500 }
+      );
+    }
+
     const { data: existing, error: fetchErr } = await svc
       .from("projects")
       .select("id, tenant_id, name")
@@ -409,16 +520,31 @@ export async function DELETE(req) {
     }
 
     if (
-      auth.profile.role !== "super_admin" &&
+      role !== "super_admin" &&
       existing.tenant_id !== auth.profile.tenant_id
     ) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    await svc.from("leads").delete().eq("project_id", id);
-    await svc.from("call_fields").delete().eq("project_id", id);
-    await svc.from("dispositions").delete().eq("project_id", id);
-    await svc.from("campaign_members").delete().eq("project_id", id);
+    for (const childTable of [
+      "leads",
+      "call_fields",
+      "dispositions",
+      "campaign_members",
+    ]) {
+      const childDel = await deleteByProjectOrCampaign(svc, childTable, id);
+      if (childDel.error) {
+        const msg = String(childDel.error.message || "").toLowerCase();
+        const isMissingTableOrCol =
+          msg.includes("does not exist") || msg.includes("schema cache");
+        if (!isMissingTableOrCol) {
+          return NextResponse.json(
+            { error: `Failed cleaning ${childTable}: ${childDel.error.message}` },
+            { status: 400 }
+          );
+        }
+      }
+    }
 
     const { error: delErr } = await svc.from("projects").delete().eq("id", id);
     if (delErr) {
