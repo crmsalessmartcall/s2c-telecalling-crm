@@ -104,8 +104,10 @@ async function queryByCampaign(supabase, tableName, campaignId, tenantId) {
   let query = supabase.from(tableName).select("*");
   if (campaignId) {
     query = query.or(`campaign_id.eq.${campaignId},project_id.eq.${campaignId}`);
-  }
-  if (tenantId) {
+    if (tenantId) {
+      query = query.or(`tenant_id.eq.${tenantId},tenant_id.is.null`);
+    }
+  } else if (tenantId) {
     query = query.eq("tenant_id", tenantId);
   }
   return query;
@@ -154,6 +156,7 @@ export async function GET(req) {
     return NextResponse.json({
       ok: true,
       call_fields: callFieldsList,
+      fields: callFieldsList,
       dispositions: dispositionsList,
       forms: formsList,
     });
