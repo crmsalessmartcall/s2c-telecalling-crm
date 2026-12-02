@@ -238,7 +238,9 @@ export default function CampaignsSection({
       const pidRaw = lead?.project_id || lead?.campaign_id;
       if (!pidRaw) continue;
       if (!isPendingCallQueueItem(lead) || hasFutureFollowUp(lead, nowTick)) continue;
-      if (isAgent && profile?.id && lead.assigned_to !== profile.id) continue;
+      if (isAgent && profile?.id && lead.assigned_to && lead.assigned_to !== profile.id) {
+        continue;
+      }
       const pid = String(pidRaw);
       counts[pid] = (counts[pid] || 0) + 1;
     }
@@ -414,13 +416,17 @@ export default function CampaignsSection({
       (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
     );
     if (!isAgent || !profile?.id) return openCandidates;
-    return openCandidates.filter((l) => l.assigned_to === profile.id);
+    return openCandidates.filter(
+      (l) => !l.assigned_to || String(l.assigned_to) === String(profile.id)
+    );
   }, [isProvisioning, campaignLeads, isAgent, profile?.id, nowTick]);
 
   const unassignedOpenLeads = useMemo(() => {
     if (isProvisioning) return [];
-    return campaignLeads.filter((l) => isPendingCallQueueItem(l) && !l.assigned_to);
-  }, [isProvisioning, campaignLeads]);
+    return campaignLeads.filter(
+      (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick) && !l.assigned_to
+    );
+  }, [isProvisioning, campaignLeads, nowTick]);
 
   const assignedMemberIds = useMemo(() => {
     const set = new Set(
@@ -502,13 +508,14 @@ export default function CampaignsSection({
     setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
   }
 
-  async function allocateNextUnassignedLeadToCurrentUser() {
-    if (!profile?.id || isProvisioning) return null;
-    const nextUnassigned = unassignedOpenLeads[0];
-    if (!nextUnassigned) return null;
+  async function allocateLeadToCurrentUser(lead, { silentReload = false } = {}) {
+    if (!lead?.id || !profile?.id || isProvisioning) return lead;
+    if (lead.assigned_to && String(lead.assigned_to) === String(profile.id)) {
+      return lead;
+    }
 
-    const assignedLead = { ...nextUnassigned, assigned_to: profile.id };
-    patchLeadsLocal([nextUnassigned.id], { assigned_to: profile.id });
+    const assignedLead = { ...lead, assigned_to: profile.id };
+    patchLeadsLocal([lead.id], { assigned_to: profile.id });
 
     const token = getAuthToken(session);
     if (token) {
@@ -519,17 +526,30 @@ export default function CampaignsSection({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          lead_ids: [nextUnassigned.id],
+          id: lead.id,
+          lead_ids: [lead.id],
           assigned_to: profile.id,
+          ...(profile?.role === "super_admin" && selectedTenantScope
+            ? { tenant_id: selectedTenantScope }
+            : {}),
         }),
       });
     }
 
     onNotify?.(
-      `Unassigned lead "${nextUnassigned.name || nextUnassigned.phone}" has been allocated to you.`
+      `Lead "${lead.name || lead.phone}" allocated to you (${profile.full_name || profile.email}).`
     );
-    await onReloadAll?.();
+    if (!silentReload) {
+      await onReloadAll?.();
+    }
     return assignedLead;
+  }
+
+  async function allocateNextUnassignedLeadToCurrentUser() {
+    if (!profile?.id || isProvisioning) return null;
+    const nextUnassigned = unassignedOpenLeads[0];
+    if (!nextUnassigned) return null;
+    return allocateLeadToCurrentUser(nextUnassigned);
   }
 
   async function handleDialWithAutoAssign(lead) {
@@ -537,26 +557,7 @@ export default function CampaignsSection({
     let targetLead = lead;
 
     if (isAgent && profile?.id && !lead.assigned_to) {
-      targetLead = { ...lead, assigned_to: profile.id };
-      patchLeadsLocal([lead.id], { assigned_to: profile.id });
-
-      const token = getAuthToken(session);
-      if (token) {
-        await safeJsonFetch("/api/leads", {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            lead_ids: [lead.id],
-            assigned_to: profile.id,
-          }),
-        });
-      }
-      onNotify?.(
-        `Lead "${lead.name || lead.phone}" allocated to you (${profile.full_name || profile.email}).`
-      );
+      targetLead = await allocateLeadToCurrentUser(lead, { silentReload: true });
       onReloadAll?.();
     }
 
@@ -1463,17 +1464,14 @@ export default function CampaignsSection({
           campaignLeads={pendingCallLeads}
           pendingCallLeads={pendingCallLeads}
           unassignedOpenLeads={unassignedOpenLeads}
+          onAllocateLeadToUser={allocateLeadToCurrentUser}
           onAllocateNextUnassignedLead={allocateNextUnassignedLeadToCurrentUser}
           isAgent={isAgent}
           hidePhoneNumbers={Boolean(activeCampaign?.hide_phone_numbers)}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
           onPatchLeads={patchLeadsLocal}
-          onDialLead={async (lead) => {
-            setProspectsSubView("browse");
-            setActiveCampaignTab("prospects");
-            await handleDialWithAutoAssign(lead);
-          }}
+          onDialLead={handleDialWithAutoAssign}
         />
       )}
     </section>
