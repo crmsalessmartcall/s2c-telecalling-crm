@@ -13,6 +13,14 @@ const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const GLOBAL_STAFF_ROLES = new Set([
+  "billing",
+  "support",
+  "noc",
+  "provisioning",
+  "platform_ops",
+]);
+
 function getSupabaseServer() {
   const url =
     process.env.SUPABASE_URL ||
@@ -35,6 +43,7 @@ const STD_KEYS = new Set([
   "email",
   "notes",
   "follow_up_at",
+  "last_called_at",
   "assigned_to",
   "user_id",
   "status",
@@ -51,14 +60,20 @@ async function authenticateRequest(req, supabase) {
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   if (!token) {
     return {
-      error: NextResponse.json({ error: "Missing authorization token." }, { status: 401 }),
+      error: NextResponse.json(
+        { error: "Missing authorization token." },
+        { status: 401 }
+      ),
     };
   }
 
   const { data: authData, error: authErr } = await supabase.auth.getUser(token);
   if (authErr || !authData?.user) {
     return {
-      error: NextResponse.json({ error: "Invalid or expired session." }, { status: 401 }),
+      error: NextResponse.json(
+        { error: "Invalid or expired session." },
+        { status: 401 }
+      ),
     };
   }
 
@@ -70,41 +85,51 @@ async function authenticateRequest(req, supabase) {
 
   if (profErr || !profile) {
     return {
-      error: NextResponse.json({ error: "User profile not found." }, { status: 403 }),
+      error: NextResponse.json(
+        { error: "User profile not found." },
+        { status: 403 }
+      ),
     };
   }
 
   if (profile.is_active === false) {
     return {
-      error: NextResponse.json({ error: "User account is disabled." }, { status: 403 }),
+      error: NextResponse.json(
+        { error: "User account is disabled." },
+        { status: 403 }
+      ),
     };
   }
 
-  return { user: authData.user, profile };
+  const roleLower = String(profile.role || "").toLowerCase();
+  const isGlobalStaff = GLOBAL_STAFF_ROLES.has(roleLower);
+
+  return { user: authData.user, profile, isGlobalStaff };
 }
 
-function resolveTenantScope(profile, requestedTenantId) {
-  if (profile.role === "super_admin") {
+function resolveTenantScope(profile, requestedTenantId, isGlobalStaff = false) {
+  if (profile.role === "super_admin" || isGlobalStaff) {
     return requestedTenantId || profile.tenant_id || null;
   }
   return profile.tenant_id || null;
 }
 
-async function resolveAssigneeProfileId(supabase, tenantId, rawValue, actorProfileId = null) {
+async function resolveAssigneeProfileId(
+  supabase,
+  tenantId,
+  rawValue,
+  actorProfileId = null
+) {
   if (rawValue === undefined || rawValue === null) {
-    return { profileId: null, error: null };
+    return { profileId: null, role: null, error: null };
   }
 
   const trimmed = String(rawValue).trim();
   if (!trimmed) {
-    return { profileId: null, error: null };
+    return { profileId: null, role: null, error: null };
   }
 
-  if (UUID_REGEX.test(trimmed) && actorProfileId && trimmed === String(actorProfileId)) {
-    return { profileId: trimmed, error: null };
-  }
-
-  let profileQuery = supabase.from("profiles").select("id, user_id, email");
+  let profileQuery = supabase.from("profiles").select("id, user_id, email, role");
   if (tenantId) {
     profileQuery = profileQuery.eq("tenant_id", tenantId);
   }
@@ -112,32 +137,52 @@ async function resolveAssigneeProfileId(supabase, tenantId, rawValue, actorProfi
 
   const byUserId = {};
   const byEmail = {};
-  const validIds = new Set();
+  const byId = new Map();
 
   for (const p of profiles || []) {
-    if (p?.id) validIds.add(String(p.id));
+    if (p?.id) byId.set(String(p.id), p);
     if (p?.user_id) {
-      byUserId[String(p.user_id).trim().toLowerCase()] = p.id;
+      byUserId[String(p.user_id).trim().toLowerCase()] = p;
     }
     if (p?.email) {
-      byEmail[String(p.email).trim().toLowerCase()] = p.id;
+      byEmail[String(p.email).trim().toLowerCase()] = p;
     }
   }
 
   const lower = trimmed.toLowerCase();
   if (byUserId[lower]) {
-    return { profileId: byUserId[lower], error: null };
+    const match = byUserId[lower];
+    return { profileId: match.id, role: match.role || null, error: null };
   }
   if (byEmail[lower]) {
-    return { profileId: byEmail[lower], error: null };
+    const match = byEmail[lower];
+    return { profileId: match.id, role: match.role || null, error: null };
   }
-  if (UUID_REGEX.test(trimmed) && validIds.has(trimmed)) {
-    return { profileId: trimmed, error: null };
+  if (UUID_REGEX.test(trimmed)) {
+    const match = byId.get(trimmed);
+    if (match) {
+      return { profileId: match.id, role: match.role || null, error: null };
+    }
+    if (actorProfileId && trimmed === String(actorProfileId)) {
+      const { data: selfRow } = await supabase
+        .from("profiles")
+        .select("id, role")
+        .eq("id", trimmed)
+        .maybeSingle();
+      if (selfRow?.id) {
+        return {
+          profileId: selfRow.id,
+          role: selfRow.role || null,
+          error: null,
+        };
+      }
+    }
   }
 
   const available = Object.keys(byUserId);
   return {
     profileId: null,
+    role: null,
     error: `Unknown user_id "${trimmed}" in this tenant. Available user_ids: ${
       available.length ? available.join(", ") : "none"
     }`,
@@ -156,14 +201,14 @@ export async function GET(req) {
 
     const auth = await authenticateRequest(req, supabase);
     if (auth.error) return auth.error;
-    const { profile } = auth;
+    const { profile, isGlobalStaff } = auth;
 
     const { searchParams } = new URL(req.url);
     const projectId =
       searchParams.get("project_id") || searchParams.get("campaign_id") || "";
     const assignedTo = searchParams.get("assigned_to") || "";
     const requestedTenantId = searchParams.get("tenant_id") || "";
-    const tenantId = resolveTenantScope(profile, requestedTenantId);
+    const tenantId = resolveTenantScope(profile, requestedTenantId, isGlobalStaff);
 
     let query = supabase
       .from("leads")
@@ -186,26 +231,41 @@ export async function GET(req) {
     }
 
     const allLeads = data || [];
-    if (!tenantId || HIERARCHY_ADMIN_ROLES.has(profile.role)) {
+    if (
+      !tenantId ||
+      HIERARCHY_ADMIN_ROLES.has(profile.role) ||
+      isGlobalStaff
+    ) {
       return NextResponse.json({ ok: true, leads: allLeads });
     }
 
     const [{ data: profiles }, { data: members }] = await Promise.all([
-      supabase.from("profiles").select("id, reports_to").eq("tenant_id", tenantId),
+      supabase
+        .from("profiles")
+        .select("id, reports_to")
+        .eq("tenant_id", tenantId),
       supabase.from("campaign_members").select("project_id, user_id"),
     ]);
 
     const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
 
-    // Campaigns where the user OR any descendant is mapped as a campaign member
     const allowedProjectIds = new Set(
       (members || [])
-        .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
+        .filter(
+          (m) =>
+            m?.project_id &&
+            m?.user_id &&
+            allowedUserIds.has(String(m.user_id))
+        )
         .map((m) => String(m.project_id))
     );
 
     for (const l of allLeads) {
-      if (l?.project_id && l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
+      if (
+        l?.project_id &&
+        l?.assigned_to &&
+        allowedUserIds.has(String(l.assigned_to))
+      ) {
         allowedProjectIds.add(String(l.project_id));
       }
     }
@@ -214,8 +274,11 @@ export async function GET(req) {
       if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
         return true;
       }
-      // Unassigned leads in campaigns where caller or downline is a campaign member
-      if (!l?.assigned_to && l?.project_id && allowedProjectIds.has(String(l.project_id))) {
+      if (
+        !l?.assigned_to &&
+        l?.project_id &&
+        allowedProjectIds.has(String(l.project_id))
+      ) {
         return true;
       }
       return false;
@@ -242,11 +305,35 @@ export async function POST(req) {
 
     const auth = await authenticateRequest(req, supabase);
     if (auth.error) return auth.error;
-    const { profile } = auth;
+    const { profile, isGlobalStaff } = auth;
 
     const body = await req.json();
-    const tenantId = resolveTenantScope(profile, body?.tenant_id);
+    const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
     const projectId = body?.project_id || body?.campaign_id || null;
+
+    if (projectId) {
+      const { data: proj, error: projErr } = await supabase
+        .from("projects")
+        .select("id, tenant_id")
+        .eq("id", projectId)
+        .maybeSingle();
+
+      if (projErr || !proj) {
+        return NextResponse.json(
+          { error: "Campaign not found." },
+          { status: 404 }
+        );
+      }
+      if (
+        profile.role !== "super_admin" &&
+        !isGlobalStaff &&
+        proj.tenant_id &&
+        profile.tenant_id &&
+        proj.tenant_id !== profile.tenant_id
+      ) {
+        return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+      }
+    }
 
     const rawPhone = body?.phone ?? body?.customer_number ?? body?.mobile ?? "";
     const phoneCheck = normalizeAndValidatePhone(rawPhone);
@@ -273,8 +360,19 @@ export async function POST(req) {
 
     if (
       assigneeCheck.profileId &&
+      String(assigneeCheck.role || "").toLowerCase() === "tenant_admin"
+    ) {
+      return NextResponse.json(
+        { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+        { status: 400 }
+      );
+    }
+
+    if (
+      assigneeCheck.profileId &&
       tenantId &&
-      !HIERARCHY_ADMIN_ROLES.has(profile.role)
+      !HIERARCHY_ADMIN_ROLES.has(profile.role) &&
+      !isGlobalStaff
     ) {
       const { data: profiles } = await supabase
         .from("profiles")
@@ -283,7 +381,10 @@ export async function POST(req) {
       const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
       if (!allowedUserIds.has(String(assigneeCheck.profileId))) {
         return NextResponse.json(
-          { error: "You can only assign leads to yourself or users in your reporting team." },
+          {
+            error:
+              "You can only assign leads to yourself or users in your reporting team.",
+          },
           { status: 403 }
         );
       }
@@ -313,6 +414,7 @@ export async function POST(req) {
       source: body?.source || "manual",
       assigned_to: assigneeCheck.profileId,
       follow_up_at: body?.follow_up_at || null,
+      ...(body?.last_called_at ? { last_called_at: body.last_called_at } : {}),
       custom_fields: customFields,
       ...(projectId ? { project_id: projectId } : {}),
       ...(tenantId ? { tenant_id: tenantId } : {}),
@@ -349,16 +451,20 @@ export async function PATCH(req) {
 
     const auth = await authenticateRequest(req, supabase);
     if (auth.error) return auth.error;
-    const { profile } = auth;
+    const { profile, isGlobalStaff } = auth;
 
     const body = await req.json();
-    const tenantId = resolveTenantScope(profile, body?.tenant_id);
+    const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
+    const isTenantAdminUser =
+      String(profile.role || "").toLowerCase() === "tenant_admin";
 
     const targetIds =
       Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
         ? body.lead_ids.filter(Boolean)
         : body?.lead_id
         ? [body.lead_id]
+        : body?.id
+        ? [body.id]
         : [];
 
     if (targetIds.length === 0) {
@@ -370,12 +476,20 @@ export async function PATCH(req) {
 
     const patch = {};
     if ("user_id" in body || "assigned_to" in body) {
+      if (isTenantAdminUser) {
+        return NextResponse.json(
+          { error: "Tenant Admin cannot transfer or assign leads." },
+          { status: 403 }
+        );
+      }
+
       const rawAssigneeInput =
         body?.user_id !== undefined &&
         body?.user_id !== null &&
         String(body.user_id).trim() !== ""
           ? body.user_id
           : body?.assigned_to;
+
       const assigneeCheck = await resolveAssigneeProfileId(
         supabase,
         tenantId,
@@ -388,8 +502,19 @@ export async function PATCH(req) {
 
       if (
         assigneeCheck.profileId &&
+        String(assigneeCheck.role || "").toLowerCase() === "tenant_admin"
+      ) {
+        return NextResponse.json(
+          { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+          { status: 400 }
+        );
+      }
+
+      if (
+        assigneeCheck.profileId &&
         tenantId &&
-        !HIERARCHY_ADMIN_ROLES.has(profile.role)
+        !HIERARCHY_ADMIN_ROLES.has(profile.role) &&
+        !isGlobalStaff
       ) {
         const { data: profiles } = await supabase
           .from("profiles")
@@ -409,12 +534,23 @@ export async function PATCH(req) {
 
       patch.assigned_to = assigneeCheck.profileId;
     }
+
     if ("status" in body) patch.status = body.status;
     if ("disposition" in body) patch.disposition = body.disposition || null;
     if ("follow_up_at" in body) patch.follow_up_at = body.follow_up_at || null;
+    if ("last_called_at" in body)
+      patch.last_called_at = body.last_called_at || null;
     if ("notes" in body) patch.notes = body.notes;
     if ("name" in body && body.name) patch.name = String(body.name).trim();
-    if ("email" in body) patch.email = body.email ? String(body.email).trim() : null;
+    if ("phone" in body && body.phone) {
+      const phoneCheck = normalizeAndValidatePhone(body.phone);
+      if (!phoneCheck.valid) {
+        return NextResponse.json({ error: phoneCheck.reason }, { status: 400 });
+      }
+      patch.phone = phoneCheck.normalized;
+    }
+    if ("email" in body)
+      patch.email = body.email ? String(body.email).trim() : null;
     if ("project_id" in body || "campaign_id" in body) {
       patch.project_id = body.project_id ?? body.campaign_id ?? null;
     }
@@ -466,7 +602,7 @@ export async function DELETE(req) {
 
     const auth = await authenticateRequest(req, supabase);
     if (auth.error) return auth.error;
-    const { profile } = auth;
+    const { profile, isGlobalStaff } = auth;
 
     const { searchParams } = new URL(req.url);
     let body = {};
@@ -478,9 +614,15 @@ export async function DELETE(req) {
 
     const tenantId = resolveTenantScope(
       profile,
-      body?.tenant_id || searchParams.get("tenant_id") || ""
+      body?.tenant_id || searchParams.get("tenant_id") || "",
+      isGlobalStaff
     );
-    const singleId = body?.lead_id || searchParams.get("lead_id") || "";
+    const singleId =
+      body?.lead_id ||
+      body?.id ||
+      searchParams.get("lead_id") ||
+      searchParams.get("id") ||
+      "";
     const targetIds =
       Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
         ? body.lead_ids.filter(Boolean)
