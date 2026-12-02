@@ -100,14 +100,53 @@ function normalizeFieldRecord(row) {
   };
 }
 
+async function resolveTenantId(supabase, req, body, campaignId) {
+  const explicit =
+    body?.tenant_id ||
+    body?.disposition?.tenant_id ||
+    body?.form?.tenant_id ||
+    null;
+  if (explicit && isUuid(explicit)) return String(explicit).trim();
+
+  if (campaignId && isUuid(campaignId)) {
+    const { data: proj } = await supabase
+      .from("projects")
+      .select("tenant_id")
+      .eq("id", campaignId)
+      .maybeSingle();
+    if (proj?.tenant_id) return proj.tenant_id;
+
+    const { data: camp } = await supabase
+      .from("campaigns")
+      .select("tenant_id")
+      .eq("id", campaignId)
+      .maybeSingle();
+    if (camp?.tenant_id) return camp.tenant_id;
+  }
+
+  const authHeader = req.headers.get("authorization") || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (token) {
+    const { data: userData } = await supabase.auth.getUser(token);
+    const uid = userData?.user?.id;
+    if (uid) {
+      const { data: prof } = await supabase
+        .from("profiles")
+        .select("tenant_id")
+        .eq("id", uid)
+        .maybeSingle();
+      if (prof?.tenant_id) return prof.tenant_id;
+    }
+  }
+
+  return null;
+}
+
 async function queryByCampaign(supabase, tableName, campaignId, tenantId) {
   let query = supabase.from(tableName).select("*");
-  if (campaignId) {
+  if (campaignId && isUuid(campaignId)) {
     query = query.or(`campaign_id.eq.${campaignId},project_id.eq.${campaignId}`);
-    if (tenantId) {
-      query = query.or(`tenant_id.eq.${tenantId},tenant_id.is.null`);
-    }
-  } else if (tenantId) {
+  } else if (tenantId && isUuid(tenantId)) {
     query = query.eq("tenant_id", tenantId);
   }
   return query;
@@ -181,7 +220,14 @@ export async function POST(req) {
     const body = await req.json();
     const kind = body?.kind || body?.type || "disposition";
     const campaignId = body?.campaign_id || body?.project_id || null;
-    const tenantId = body?.tenant_id || null;
+    const tenantId = await resolveTenantId(supabase, req, body, campaignId);
+
+    if (!tenantId) {
+      return NextResponse.json(
+        { error: "Unable to resolve tenant_id for this campaign or user." },
+        { status: 400 }
+      );
+    }
 
     if (kind === "form") {
       const formObj = body?.form && typeof body.form === "object" ? body.form : body;
