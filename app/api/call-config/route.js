@@ -21,9 +21,102 @@ function getSupabaseServer() {
   });
 }
 
+function getBearerToken(req) {
+  const authHeader =
+    req.headers.get("authorization") || req.headers.get("Authorization") || "";
+  if (!authHeader.toLowerCase().startsWith("bearer ")) return "";
+  return authHeader.slice(7).trim();
+}
+
+async function resolveTenantId({
+  supabase,
+  req,
+  body,
+  projectId,
+}) {
+  const candidates = [
+    body?.tenant_id,
+    body?.tenantId,
+    body?.disposition?.tenant_id,
+    body?.field?.tenant_id,
+    body?.call_field?.tenant_id,
+    body?.form?.tenant_id,
+  ];
+
+  for (const cand of candidates) {
+    const trimmed = String(cand || "").trim();
+    if (isUuid(trimmed)) return trimmed;
+  }
+
+  // 1. Try resolving tenant_id from the campaign/project record if projectId is a UUID
+  if (projectId && isUuid(projectId)) {
+    for (const table of ["campaigns", "projects"]) {
+      const { data, error } = await supabase
+        .from(table)
+        .select("tenant_id")
+        .eq("id", projectId)
+        .maybeSingle();
+      if (!error && data?.tenant_id && isUuid(data.tenant_id)) {
+        return String(data.tenant_id).trim();
+      }
+    }
+  }
+
+  // 2. Try resolving tenant_id from Bearer token user's profile
+  const token = getBearerToken(req);
+  if (token) {
+    const { data: userData } = await supabase.auth.getUser(token);
+    const authUser = userData?.user;
+    if (authUser) {
+      const metaTenant =
+        authUser.user_metadata?.tenant_id || authUser.app_metadata?.tenant_id;
+      if (metaTenant && isUuid(metaTenant)) {
+        return String(metaTenant).trim();
+      }
+
+      const { data: profileById } = await supabase
+        .from("profiles")
+        .select("tenant_id")
+        .eq("id", authUser.id)
+        .maybeSingle();
+      if (profileById?.tenant_id && isUuid(profileById.tenant_id)) {
+        return String(profileById.tenant_id).trim();
+      }
+
+      if (authUser.email) {
+        const { data: profileByEmail } = await supabase
+          .from("profiles")
+          .select("tenant_id")
+          .eq("email", authUser.email)
+          .maybeSingle();
+        if (profileByEmail?.tenant_id && isUuid(profileByEmail.tenant_id)) {
+          return String(profileByEmail.tenant_id).trim();
+        }
+      }
+    }
+  }
+
+  // 3. Fallback to first existing tenant if single/default tenant exists in DB
+  const { data: fallbackTenant } = await supabase
+    .from("tenants")
+    .select("id")
+    .limit(1)
+    .maybeSingle();
+  if (fallbackTenant?.id && isUuid(fallbackTenant.id)) {
+    return String(fallbackTenant.id).trim();
+  }
+
+  return null;
+}
+
 function resolveKind(rawKind) {
   const k = String(rawKind || "disposition").trim().toLowerCase();
-  if (k === "form" || k === "forms" || k === "campaign_form" || k === "campaign_forms") {
+  if (
+    k === "form" ||
+    k === "forms" ||
+    k === "campaign_form" ||
+    k === "campaign_forms"
+  ) {
     return "form";
   }
   if (
@@ -46,7 +139,10 @@ function tableForKind(kind) {
 
 function isMissingColumnError(err, colName) {
   const msg = String(err?.message || "").toLowerCase();
-  return msg.includes(colName.toLowerCase()) && (msg.includes("column") || msg.includes("schema cache"));
+  return (
+    msg.includes(colName.toLowerCase()) &&
+    (msg.includes("column") || msg.includes("schema cache"))
+  );
 }
 
 async function queryByProjectOrCampaign(supabase, table, idVal) {
@@ -54,7 +150,6 @@ async function queryByProjectOrCampaign(supabase, table, idVal) {
     return await supabase.from(table).select("*");
   }
 
-  // Try matching project_id or campaign_id when both columns exist
   let res = await supabase
     .from(table)
     .select("*")
@@ -122,15 +217,23 @@ export async function POST(req) {
     const body = await req.json();
     const kind = resolveKind(body?.kind || body?.type);
     const table = tableForKind(kind);
-    const projectId = String(body?.project_id || body?.campaign_id || "").trim() || null;
-    const tenantId = String(body?.tenant_id || "").trim() || null;
+    const projectId =
+      String(body?.project_id || body?.campaign_id || "").trim() || null;
+    const tenantId = await resolveTenantId({
+      supabase,
+      req,
+      body,
+      projectId,
+    });
 
     let payload = {};
     if (kind === "disposition") {
       const d = body?.disposition || body;
       payload = {
         name: String(d?.name || "").trim(),
-        secondary_options: Array.isArray(d?.secondary_options) ? d.secondary_options : [],
+        secondary_options: Array.isArray(d?.secondary_options)
+          ? d.secondary_options
+          : [],
         requires_followup: Boolean(d?.requires_followup),
       };
       if (isUuid(d?.id)) payload.id = d.id;
@@ -174,15 +277,36 @@ export async function POST(req) {
       payload.tenant_id = tenantId;
     }
 
-    let { data, error } = await supabase.from(table).insert(payload).select().single();
+    let { data, error } = await supabase
+      .from(table)
+      .insert(payload)
+      .select()
+      .single();
 
     // Retry without campaign_id or project_id if one of those columns doesn't exist in the table
     if (error && isMissingColumnError(error, "campaign_id")) {
       const { campaign_id: _c, ...rest } = payload;
-      ({ data, error } = await supabase.from(table).insert(rest).select().single());
+      ({ data, error } = await supabase
+        .from(table)
+        .insert(rest)
+        .select()
+        .single());
     } else if (error && isMissingColumnError(error, "project_id")) {
       const { project_id: _p, ...rest } = payload;
-      ({ data, error } = await supabase.from(table).insert(rest).select().single());
+      ({ data, error } = await supabase
+        .from(table)
+        .insert(rest)
+        .select()
+        .single());
+    }
+
+    if (error && isMissingColumnError(error, "tenant_id")) {
+      const { tenant_id: _t, ...restWithoutTenant } = payload;
+      ({ data, error } = await supabase
+        .from(table)
+        .insert(restWithoutTenant)
+        .select()
+        .single());
     }
 
     if (error) {
@@ -223,7 +347,10 @@ export async function PATCH(req) {
     ).trim();
 
     if (!id) {
-      return NextResponse.json({ error: "Record id is required to update." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Record id is required to update." },
+        { status: 400 }
+      );
     }
 
     if (!isUuid(id)) {
@@ -249,8 +376,12 @@ export async function PATCH(req) {
         ...(f?.key !== undefined ? { key: String(f.key).trim() } : {}),
         ...(f?.field_type !== undefined ? { field_type: f.field_type } : {}),
         ...(f?.options !== undefined ? { options: f.options } : {}),
-        ...(f?.is_editable !== undefined ? { is_editable: Boolean(f.is_editable) } : {}),
-        ...(f?.is_displayed !== undefined ? { is_displayed: Boolean(f.is_displayed) } : {}),
+        ...(f?.is_editable !== undefined
+          ? { is_editable: Boolean(f.is_editable) }
+          : {}),
+        ...(f?.is_displayed !== undefined
+          ? { is_displayed: Boolean(f.is_displayed) }
+          : {}),
       };
     } else if (kind === "form") {
       const fm = body?.form || body;
@@ -301,7 +432,13 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const kind = resolveKind(body?.kind || body?.type || searchParams.get("kind") || searchParams.get("type") || "disposition");
+    const kind = resolveKind(
+      body?.kind ||
+        body?.type ||
+        searchParams.get("kind") ||
+        searchParams.get("type") ||
+        "disposition"
+    );
     const id = String(
       body?.id ||
         body?.form_id ||
@@ -311,7 +448,10 @@ export async function DELETE(req) {
     ).trim();
 
     if (!id) {
-      return NextResponse.json({ error: "Record id is required to delete." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Record id is required to delete." },
+        { status: 400 }
+      );
     }
 
     if (!isUuid(id)) {
