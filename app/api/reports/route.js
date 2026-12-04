@@ -2,6 +2,109 @@ import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function toIstDayStartUtc(dateInput) {
+  const base = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(base.getTime())) return null;
+  const istShifted = new Date(base.getTime() + IST_OFFSET_MS);
+  const istMidnightUtcMs = Date.UTC(
+    istShifted.getUTCFullYear(),
+    istShifted.getUTCMonth(),
+    istShifted.getUTCDate(),
+    0,
+    0,
+    0,
+    0
+  );
+  return new Date(istMidnightUtcMs - IST_OFFSET_MS);
+}
+
+function parseYmdToIstDayStartUtc(ymd) {
+  if (!ymd || typeof ymd !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  if (!match) return toIstDayStartUtc(ymd);
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  return new Date(Date.UTC(year, month, day, 0, 0, 0, 0) - IST_OFFSET_MS);
+}
+
+function getDateWindow(searchParams) {
+  const preset = String(searchParams.get("date_preset") || "all_time").trim().toLowerCase();
+  const now = new Date();
+  const todayStart = toIstDayStartUtc(now);
+  const yesterdayStart = new Date(todayStart.getTime() - DAY_MS);
+
+  const prevDayParam = searchParams.get("previous_day");
+  const prevDayStart =
+    parseYmdToIstDayStartUtc(prevDayParam) || new Date(todayStart.getTime() - 2 * DAY_MS);
+  const prevDayEnd = new Date(prevDayStart.getTime() + DAY_MS - 1);
+
+  let start = null;
+  let end = null;
+
+  if (preset === "today") {
+    start = todayStart;
+    end = new Date(todayStart.getTime() + DAY_MS - 1);
+  } else if (preset === "yesterday") {
+    start = yesterdayStart;
+    end = new Date(todayStart.getTime() - 1);
+  } else if (preset === "previous_day") {
+    start = prevDayStart;
+    end = prevDayEnd;
+  } else if (preset === "last_7_days") {
+    start = new Date(todayStart.getTime() - 6 * DAY_MS);
+    end = now;
+  } else if (preset === "last_30_days") {
+    start = new Date(todayStart.getTime() - 29 * DAY_MS);
+    end = now;
+  } else if (preset === "this_month") {
+    const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+    start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+    end = now;
+  } else if (preset === "custom") {
+    const s = parseYmdToIstDayStartUtc(searchParams.get("start_date"));
+    const eRaw = searchParams.get("end_date");
+    const eStart = parseYmdToIstDayStartUtc(eRaw);
+    start = s;
+    end = eStart ? new Date(eStart.getTime() + DAY_MS - 1) : null;
+  }
+
+  return {
+    preset,
+    start,
+    end,
+    todayStart,
+    yesterdayStart,
+    prevDayStart,
+    prevDayEnd,
+  };
+}
+
+function isInRange(isoOrDate, start, end) {
+  if (!start && !end) return true;
+  if (!isoOrDate) return false;
+  const t = new Date(isoOrDate).getTime();
+  if (Number.isNaN(t)) return false;
+  if (start && t < start.getTime()) return false;
+  if (end && t > end.getTime()) return false;
+  return true;
+}
+
+function isConnectedCall(callRow) {
+  const status = String(callRow?.status || "").trim().toLowerCase();
+  if (["connected", "completed", "answered"].includes(status)) return true;
+  if (Number(callRow?.duration_seconds || 0) > 0) return true;
+  const disp = String(callRow?.disposition || "").trim().toLowerCase();
+  return (
+    Boolean(disp) &&
+    disp !== "unassigned" &&
+    !["rnr", "not reachable", "busy", "switched off", "no answer", "failed", "voicemail"].includes(disp)
+  );
+}
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -12,6 +115,10 @@ export async function GET(req) {
 
     const { searchParams } = new URL(req.url);
     const projectId = searchParams.get("project_id");
+    const sourceFilter = String(searchParams.get("source") || "").trim().toLowerCase();
+    const userIdFilter = searchParams.get("user_id");
+    const dateWindow = getDateWindow(searchParams);
+
     const tenantId =
       caller.profile.role === "super_admin" && searchParams.get("tenant_id")
         ? searchParams.get("tenant_id")
@@ -21,15 +128,16 @@ export async function GET(req) {
       .from("call_logs")
       .select("*")
       .order("created_at", { ascending: false });
+
     let leadsQuery = supabase
       .from("leads")
-      .select("id, project_id, assigned_to, status, disposition, follow_up_at");
+      .select("id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, updated_at, last_called_at");
 
     if (tenantId) {
       callsQuery = callsQuery.eq("tenant_id", tenantId);
       leadsQuery = leadsQuery.eq("tenant_id", tenantId);
     }
-    if (projectId) {
+    if (projectId && projectId !== "all") {
       callsQuery = callsQuery.eq("project_id", projectId);
       leadsQuery = leadsQuery.eq("project_id", projectId);
     }
@@ -78,36 +186,148 @@ export async function GET(req) {
       });
     }
 
-    const totalCalls = callList.length;
-    const connectedCalls = callList.filter((c) =>
-      ["connected", "completed", "answered"].includes(String(c.status || "").toLowerCase())
-    ).length;
-    const totalDuration = callList.reduce((acc, c) => acc + Number(c.duration_seconds || 0), 0);
+    const availableSources = Array.from(
+      new Set(
+        [...leadList.map((l) => l.source), ...callList.map((c) => c.source || c.provider)]
+          .map((s) => String(s || "").trim())
+          .filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b));
+
+    if (userIdFilter && userIdFilter !== "all") {
+      if (userIdFilter === "__unassigned__") {
+        leadList = leadList.filter((l) => !l.assigned_to);
+        callList = [];
+      } else {
+        leadList = leadList.filter((l) => String(l.assigned_to || "") === String(userIdFilter));
+        callList = callList.filter((c) => {
+          const actorId = c?.agent_id || c?.user_id || c?.created_by;
+          return String(actorId || "") === String(userIdFilter);
+        });
+      }
+    }
+
+    const sourceFilteredLeads =
+      sourceFilter && sourceFilter !== "all"
+        ? leadList.filter((l) => String(l.source || "Direct / Unknown").trim().toLowerCase() === sourceFilter)
+        : leadList;
+
+    const sourceFilteredCalls =
+      sourceFilter && sourceFilter !== "all"
+        ? callList.filter(
+            (c) => String(c.source || c.provider || "Direct / Unknown").trim().toLowerCase() === sourceFilter
+          )
+        : callList;
+
+    const filteredLeads = sourceFilteredLeads.filter((l) =>
+      isInRange(l.created_at || l.updated_at, dateWindow.start, dateWindow.end)
+    );
+    const filteredCalls = sourceFilteredCalls.filter((c) =>
+      isInRange(c.created_at, dateWindow.start, dateWindow.end)
+    );
+
+    const totalCalls = filteredCalls.length;
+    const connectedCalls = filteredCalls.filter(isConnectedCall).length;
+    const notConnectedCalls = Math.max(0, totalCalls - connectedCalls);
+    const connectRate = totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0;
+    const totalDuration = filteredCalls.reduce((acc, c) => acc + Number(c.duration_seconds || 0), 0);
     const avgDurationSeconds = totalCalls > 0 ? Math.round(totalDuration / totalCalls) : 0;
 
+    const todayEnd = new Date(dateWindow.todayStart.getTime() + DAY_MS - 1);
+    const yesterdayEnd = new Date(dateWindow.todayStart.getTime() - 1);
+
+    const todayAddedLeads = sourceFilteredLeads.filter((l) =>
+      isInRange(l.created_at, dateWindow.todayStart, todayEnd)
+    ).length;
+    const yesterdayAddedLeads = sourceFilteredLeads.filter((l) =>
+      isInRange(l.created_at, dateWindow.yesterdayStart, yesterdayEnd)
+    ).length;
+    const previousDayAddedLeads = sourceFilteredLeads.filter((l) =>
+      isInRange(l.created_at, dateWindow.prevDayStart, dateWindow.prevDayEnd)
+    ).length;
+
     const dispositionCounts = {};
-    for (const c of callList) {
+    for (const c of filteredCalls) {
       const key = c.disposition || "Unassigned";
       dispositionCounts[key] = (dispositionCounts[key] || 0) + 1;
     }
 
     const leadStatusCounts = {};
-    for (const l of leadList) {
+    for (const l of filteredLeads) {
       const key = l.status || "new";
       leadStatusCounts[key] = (leadStatusCounts[key] || 0) + 1;
     }
 
+    const sourceMap = new Map();
+    for (const l of leadList) {
+      const srcLabel = String(l.source || "").trim() || "Direct / Unknown";
+      if (!sourceMap.has(srcLabel)) {
+        sourceMap.set(srcLabel, {
+          source: srcLabel,
+          total_leads: 0,
+          filtered_leads: 0,
+          today_added: 0,
+          yesterday_added: 0,
+          previous_day_added: 0,
+          assigned_leads: 0,
+          unassigned_leads: 0,
+          completed_leads: 0,
+        });
+      }
+      const item = sourceMap.get(srcLabel);
+      item.total_leads += 1;
+      if (isInRange(l.created_at || l.updated_at, dateWindow.start, dateWindow.end)) {
+        item.filtered_leads += 1;
+      }
+      if (isInRange(l.created_at, dateWindow.todayStart, todayEnd)) {
+        item.today_added += 1;
+      }
+      if (isInRange(l.created_at, dateWindow.yesterdayStart, yesterdayEnd)) {
+        item.yesterday_added += 1;
+      }
+      if (isInRange(l.created_at, dateWindow.prevDayStart, dateWindow.prevDayEnd)) {
+        item.previous_day_added += 1;
+      }
+      if (l.assigned_to) {
+        item.assigned_leads += 1;
+      } else {
+        item.unassigned_leads += 1;
+      }
+      if (["closed", "completed", "converted", "won"].includes(String(l.status || "").toLowerCase())) {
+        item.completed_leads += 1;
+      }
+    }
+
+    const sourceBreakdown = Array.from(sourceMap.values()).sort(
+      (a, b) => b.filtered_leads - a.filtered_leads || b.total_leads - a.total_leads
+    );
+
     return NextResponse.json({
+      filters: {
+        date_preset: dateWindow.preset,
+        start_date: dateWindow.start ? dateWindow.start.toISOString() : null,
+        end_date: dateWindow.end ? dateWindow.end.toISOString() : null,
+        source: sourceFilter || "all",
+        user_id: userIdFilter || "all",
+        project_id: projectId || "all",
+        available_sources: availableSources,
+      },
       summary: {
         total_calls: totalCalls,
         connected_calls: connectedCalls,
+        not_connected_calls: notConnectedCalls,
+        connect_rate: connectRate,
         avg_duration_seconds: avgDurationSeconds,
-        total_leads: leadList.length,
-        scheduled_followups: leadList.filter((l) => Boolean(l.follow_up_at)).length,
+        total_leads: filteredLeads.length,
+        today_added_leads: todayAddedLeads,
+        yesterday_added_leads: yesterdayAddedLeads,
+        previous_day_added_leads: previousDayAddedLeads,
+        scheduled_followups: filteredLeads.filter((l) => Boolean(l.follow_up_at)).length,
       },
       dispositions: dispositionCounts,
       lead_statuses: leadStatusCounts,
-      recent_calls: callList.slice(0, 25),
+      source_breakdown: sourceBreakdown,
+      recent_calls: filteredCalls.slice(0, 25),
     });
   } catch (err) {
     return NextResponse.json({ error: err.message }, { status: 500 });
