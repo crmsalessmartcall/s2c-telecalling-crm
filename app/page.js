@@ -1,4 +1,3 @@
-
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
@@ -172,6 +171,12 @@ function computeBillableUsedSeats(users = [], fallbackUsed = 0) {
   ).length;
 }
 
+async function getBearerToken(explicitToken) {
+  if (explicitToken) return explicitToken;
+  const { data } = await supabase.auth.getSession();
+  return data?.session?.access_token || "";
+}
+
 export default function HomePage() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -225,6 +230,7 @@ export default function HomePage() {
     },
     dispositions: {},
     lead_statuses: {},
+    source_breakdown: [],
     recent_calls: [],
   });
 
@@ -506,7 +512,8 @@ export default function HomePage() {
 
   const loadCampaignMembers = useCallback(
     async (token, currentProfile, tenantScope = "") => {
-      if (!token) return;
+      const activeToken = await getBearerToken(token || session?.access_token);
+      if (!activeToken) return;
       try {
         const params = new URLSearchParams();
         const targetTenant =
@@ -520,7 +527,7 @@ export default function HomePage() {
 
         const res = await safeJsonFetch(`/api/campaigns/members${qs}`, {
           cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${activeToken}` },
         });
         if (res.ok && Array.isArray(res.data?.members)) {
           setCampaignMembers(dedupeById(res.data.members));
@@ -529,11 +536,58 @@ export default function HomePage() {
         // Ignore if optional campaign_members endpoint is not present
       }
     },
-    []
+    [session?.access_token]
+  );
+
+  const loadReportsData = useCallback(
+    async (token, currentProfile, projectId = "", tenantScope = "", extraParams = {}) => {
+      const activeToken = await getBearerToken(token || session?.access_token);
+      if (!activeToken || currentProfile?.role === "provisioning") return;
+
+      const hasGlobalView =
+        currentProfile?.role === "super_admin" ||
+        currentProfile?.role === "provisioning" ||
+        isGlobalStaffProfile(currentProfile);
+
+      const repParams = new URLSearchParams();
+      if (projectId && projectId !== "all") {
+        repParams.set("project_id", projectId);
+      }
+      if (hasGlobalView && tenantScope) {
+        repParams.set("tenant_id", tenantScope);
+      }
+      for (const [k, v] of Object.entries(extraParams || {})) {
+        if (v !== undefined && v !== null && v !== "" && v !== "all") {
+          repParams.set(k, String(v));
+        }
+      }
+      const repQs = repParams.toString() ? `?${repParams.toString()}` : "";
+
+      const repRes = await safeJsonFetch(`/api/reports${repQs}`, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+
+      if (repRes.ok) {
+        setReportData((prev) => ({
+          summary: repRes.data?.summary || prev.summary,
+          dispositions: repRes.data?.dispositions || {},
+          lead_statuses: repRes.data?.lead_statuses || {},
+          source_breakdown: Array.isArray(repRes.data?.source_breakdown)
+            ? repRes.data.source_breakdown
+            : prev.source_breakdown || [],
+          recent_calls: dedupeById(repRes.data?.recent_calls || []),
+        }));
+      }
+    },
+    [session?.access_token]
   );
 
   const loadCampaignAndLeadsData = useCallback(
     async (token, currentProfile, projectId = "", tenantScope = "") => {
+      const activeToken = await getBearerToken(token || session?.access_token);
+      if (!activeToken) return;
+
       const hasGlobalView =
         currentProfile?.role === "super_admin" ||
         currentProfile?.role === "provisioning" ||
@@ -555,7 +609,7 @@ export default function HomePage() {
 
       const cfgRes = await safeJsonFetch(`/api/call-config${cfgQs}`, {
         cache: "no-store",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${activeToken}` },
       });
       if (cfgRes.ok) {
         setCallFields(dedupeById(cfgRes.data?.call_fields || []));
@@ -569,33 +623,28 @@ export default function HomePage() {
         return;
       }
 
-      const [leadsRes, callsRes, repRes] = await Promise.all([
+      const [leadsRes, callsRes] = await Promise.all([
         safeJsonFetch(`/api/leads${leadsQs}`, {
           cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${activeToken}` },
         }),
         safeJsonFetch(`/api/calls${leadsQs}`, {
           cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        safeJsonFetch(`/api/reports${cfgQs}`, {
-          cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${activeToken}` },
         }),
       ]);
 
       if (leadsRes.ok) setLeads(dedupeById(leadsRes.data?.leads || []));
       if (callsRes.ok) setCallLogs(dedupeById(callsRes.data?.calls || []));
-      if (repRes.ok) {
-        setReportData((prev) => ({
-          summary: repRes.data?.summary || prev.summary,
-          dispositions: repRes.data?.dispositions || {},
-          lead_statuses: repRes.data?.lead_statuses || {},
-          recent_calls: dedupeById(repRes.data?.recent_calls || []),
-        }));
-      }
+
+      await loadReportsData(
+        activeToken,
+        currentProfile,
+        projectId,
+        hasGlobalView ? tenantScope : ""
+      );
     },
-    []
+    [session?.access_token, loadReportsData]
   );
 
   const loadRoleData = useCallback(
@@ -605,8 +654,8 @@ export default function HomePage() {
       overrideTenantScope = null,
       forceLandingTab = false
     ) => {
-      if (!currentSession?.access_token || !currentProfile?.role) return;
-      const token = currentSession.access_token;
+      const token = await getBearerToken(currentSession?.access_token);
+      if (!token || !currentProfile?.role) return;
       const role = currentProfile.role;
       const globalUser = isGlobalStaffProfile(currentProfile);
       const isProv = role === "provisioning";
@@ -740,21 +789,10 @@ export default function HomePage() {
           );
         }
       } else {
-        const repRes = await safeJsonFetch("/api/reports", {
-          cache: "no-store",
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (repRes.ok) {
-          setReportData((prev) => ({
-            summary: repRes.data?.summary || prev.summary,
-            dispositions: repRes.data?.dispositions || {},
-            lead_statuses: repRes.data?.lead_statuses || {},
-            recent_calls: dedupeById(repRes.data?.recent_calls || []),
-          }));
-        }
+        await loadReportsData(token, currentProfile, "", tenantScope);
       }
     },
-    [loadCampaignAndLeadsData, loadCampaignMembers]
+    [loadCampaignAndLeadsData, loadCampaignMembers, loadReportsData]
   );
 
   useEffect(() => {
@@ -865,12 +903,13 @@ export default function HomePage() {
           )
         );
 
-        if (session?.access_token) {
+        const token = await getBearerToken(session?.access_token);
+        if (token) {
           await safeJsonFetch("/api/leads", {
             method: "PATCH",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${session.access_token}`,
+              Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
               lead_ids: [lead.id],
@@ -904,12 +943,13 @@ export default function HomePage() {
           )
         );
 
-        if (session?.access_token) {
+        const token = await getBearerToken(session?.access_token);
+        if (token) {
           await safeJsonFetch("/api/leads", {
             method: "PATCH",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${session.access_token}`,
+              Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
               lead_ids: [lead.id],
@@ -921,19 +961,21 @@ export default function HomePage() {
 
       if (
         targetLead.project_id &&
-        String(targetLead.project_id) !== String(selectedProjectIdRef.current) &&
-        session?.access_token
+        String(targetLead.project_id) !== String(selectedProjectIdRef.current)
       ) {
-        selectedProjectIdRef.current = targetLead.project_id;
-        setSelectedProjectId(targetLead.project_id);
-        await loadCampaignAndLeadsData(
-          session.access_token,
-          profile,
-          targetLead.project_id,
-          profile?.role === "super_admin" || isGlobalStaff
-            ? selectedTenantScopeRef.current
-            : ""
-        );
+        const token = await getBearerToken(session?.access_token);
+        if (token) {
+          selectedProjectIdRef.current = targetLead.project_id;
+          setSelectedProjectId(targetLead.project_id);
+          await loadCampaignAndLeadsData(
+            token,
+            profile,
+            targetLead.project_id,
+            profile?.role === "super_admin" || isGlobalStaff
+              ? selectedTenantScopeRef.current
+              : ""
+          );
+        }
       }
 
       setFollowUpSingleLeadRequest(targetLead);
@@ -1107,22 +1149,33 @@ export default function HomePage() {
           }
           setActiveTab(tab);
 
+          const token = await getBearerToken(session?.access_token);
+
           if (tab === "Profile" || tab === "Account Setup") {
-            await syncProfileAndTeam(session?.access_token);
+            await syncProfileAndTeam(token);
+          }
+
+          if (tab === "Reports" && token && profile?.id) {
+            await loadReportsData(
+              token,
+              profile,
+              selectedProjectIdRef.current,
+              canInspectAllTenants ? selectedTenantScopeRef.current : ""
+            );
           }
 
           if (
-            session?.access_token &&
+            token &&
             profile?.id &&
             ["Campaigns", "Dialer", "Follow-Ups"].includes(tab)
           ) {
             await loadCampaignMembers(
-              session.access_token,
+              token,
               profile,
               selectedTenantScopeRef.current
             );
             await loadCampaignAndLeadsData(
-              session.access_token,
+              token,
               profile,
               selectedProjectIdRef.current,
               canInspectAllTenants ? selectedTenantScopeRef.current : ""
@@ -1216,7 +1269,8 @@ export default function HomePage() {
               onClick={async () => {
                 setAccountSetupSubTabRequest("payment");
                 setActiveTab("Account Setup");
-                await syncProfileAndTeam(session?.access_token);
+                const token = await getBearerToken(session?.access_token);
+                await syncProfileAndTeam(token);
               }}
               style={{
                 padding: "6px 12px",
@@ -1399,7 +1453,14 @@ export default function HomePage() {
       )}
 
       {effectiveActiveTab === "Reports" && canViewReports && (
-        <ReportsSection reportData={reportData} />
+        <ReportsSection
+          reportData={reportData}
+          profile={profile}
+          leads={scopedLeads}
+          teamUsers={hierarchyOnlyTeamUsers}
+          activeProjects={visibleAllProjects}
+          session={session}
+        />
       )}
 
       {effectiveActiveTab === "Profile" && (
