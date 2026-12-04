@@ -1,9 +1,51 @@
 import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { createServerClient } from "@supabase/ssr";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function resolveCaller(req, supabase) {
+  const authHeader = req.headers.get("authorization") || req.headers.get("Authorization") || "";
+  if (authHeader.trim().toLowerCase().startsWith("bearer ")) {
+    return getCallerProfile(req, supabase);
+  }
+
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) {
+    return { error: "Missing bearer token", status: 401 };
+  }
+
+  const cookieStore = await cookies();
+  const ssrClient = createServerClient(url, anonKey, {
+    cookies: {
+      getAll() {
+        return cookieStore.getAll();
+      },
+      setAll() {},
+    },
+  });
+
+  const { data: userData, error: userErr } = await ssrClient.auth.getUser();
+  if (userErr || !userData?.user) {
+    return { error: "Missing bearer token", status: 401 };
+  }
+
+  const { data: profile, error: profErr } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", userData.user.id)
+    .maybeSingle();
+
+  if (profErr || !profile) {
+    return { error: "Profile not found", status: 401 };
+  }
+
+  return { profile, user: userData.user };
+}
 
 function toIstDayStartUtc(dateInput) {
   const base = dateInput instanceof Date ? dateInput : new Date(dateInput);
@@ -62,12 +104,13 @@ function getDateWindow(searchParams) {
     end = now;
   } else if (preset === "this_month") {
     const istNow = new Date(now.getTime() + IST_OFFSET_MS);
-    start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+    start = new Date(
+      Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS
+    );
     end = now;
   } else if (preset === "custom") {
     const s = parseYmdToIstDayStartUtc(searchParams.get("start_date"));
-    const eRaw = searchParams.get("end_date");
-    const eStart = parseYmdToIstDayStartUtc(eRaw);
+    const eStart = parseYmdToIstDayStartUtc(searchParams.get("end_date"));
     start = s;
     end = eStart ? new Date(eStart.getTime() + DAY_MS - 1) : null;
   }
@@ -108,13 +151,13 @@ function isConnectedCall(callRow) {
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
-    const caller = await getCallerProfile(req, supabase);
+    const caller = await resolveCaller(req, supabase);
     if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status });
+      return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
     }
 
     const { searchParams } = new URL(req.url);
-    const projectId = searchParams.get("project_id");
+    const projectId = searchParams.get("project_id") || searchParams.get("project");
     const sourceFilter = String(searchParams.get("source") || "").trim().toLowerCase();
     const userIdFilter = searchParams.get("user_id");
     const dateWindow = getDateWindow(searchParams);
@@ -131,7 +174,9 @@ export async function GET(req) {
 
     let leadsQuery = supabase
       .from("leads")
-      .select("id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, updated_at, last_called_at");
+      .select(
+        "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, updated_at, last_called_at"
+      );
 
     if (tenantId) {
       callsQuery = callsQuery.eq("tenant_id", tenantId);
@@ -209,13 +254,16 @@ export async function GET(req) {
 
     const sourceFilteredLeads =
       sourceFilter && sourceFilter !== "all"
-        ? leadList.filter((l) => String(l.source || "Direct / Unknown").trim().toLowerCase() === sourceFilter)
+        ? leadList.filter(
+            (l) => String(l.source || "Direct / Unknown").trim().toLowerCase() === sourceFilter
+          )
         : leadList;
 
     const sourceFilteredCalls =
       sourceFilter && sourceFilter !== "all"
         ? callList.filter(
-            (c) => String(c.source || c.provider || "Direct / Unknown").trim().toLowerCase() === sourceFilter
+            (c) =>
+              String(c.source || c.provider || "Direct / Unknown").trim().toLowerCase() === sourceFilter
           )
         : callList;
 
