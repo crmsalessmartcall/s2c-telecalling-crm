@@ -2,7 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+// Inside your Lead / Prospect / Pending Call row or card
+import QuickContactActions from "@/app/components/whatsapp/QuickContactActions";
 
+<QuickContactActions
+  lead={lead}
+  templates={campaignWhatsAppTemplates}
+  onWhatsAppOpened={({ message, phone }) => {
+    console.log("Opened WhatsApp for", phone, message);
+  }}
+/>;
 const CALL_ALLOWED_ROLES = new Set([
   "supervisor",
   "sv",
