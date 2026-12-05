@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { WhatsAppActionButton } from "@/lib/whatsappHelper";
 
 const PAGE_SIZE_OPTIONS = [10, 15, 25, 50, 100];
 const MAX_PAGE_SIZE = 100;
@@ -305,7 +306,6 @@ export default function DialerSection({
   const [fetchedConfigByProject, setFetchedConfigByProject] = useState({});
   const [loadingConfig, setLoadingConfig] = useState(false);
 
-  // Collapsed by default to keep calling screen compact and toggleable
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
 
   const allActiveIds = useMemo(
@@ -567,7 +567,8 @@ export default function DialerSection({
     (orderedCampaignIds.length === 1 ? orderedCampaignIds[0] : "") ||
     selectedProjectId ||
     "";
-  const hidePhone = Boolean(projectById[activeCampaignId]?.hide_phone_numbers);
+  const activeCampaign = projectById[activeCampaignId] || null;
+  const hidePhone = Boolean(activeCampaign?.hide_phone_numbers);
   const canEditPrimaryPhone = canEditPrimaryPhoneBase && !hidePhone;
 
   useEffect(() => {
@@ -1074,7 +1075,7 @@ export default function DialerSection({
     const badge = getStatusBadgeStyle(currentLead?.status || form.status);
     const campaignNameForLead =
       projectById[currentLead?.project_id || currentLead?.campaign_id]?.name ||
-      projectById[activeCampaignId]?.name ||
+      activeCampaign?.name ||
       "Campaign";
 
     return (
@@ -1543,7 +1544,7 @@ export default function DialerSection({
                 gap: 8,
               }}
             >
-              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Call</strong>
+              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Call &amp; WhatsApp</strong>
               <button
                 type="button"
                 onClick={() => setAddingPhone((v) => !v)}
@@ -1599,22 +1600,32 @@ export default function DialerSection({
                     {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
                   </span>
                   {primaryPhoneVal && (
-                    <button
-                      type="button"
-                      onClick={(e) => handleLocalCallClick(primaryPhoneVal, e)}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 7,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Call {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => handleLocalCallClick(primaryPhoneVal, e)}
+                        style={{
+                          padding: "6px 12px",
+                          borderRadius: 7,
+                          border: "1px solid #15803d",
+                          background: "#16a34a",
+                          color: "#ffffff",
+                          fontWeight: 700,
+                          fontSize: 12.5,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Call {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
+                      </button>
+                      <WhatsAppActionButton
+                        phone={primaryPhoneVal}
+                        name={leadNameVal || currentLead.name}
+                        campaignName={campaignNameForLead}
+                        template={activeCampaign?.whatsapp_template}
+                        hidePhoneNumbers={hidePhone}
+                        onNotify={onNotify}
+                      />
+                    </>
                   )}
                   {canEditPrimaryPhone && (
                     <button
@@ -1638,7 +1649,7 @@ export default function DialerSection({
             </div>
 
             {extraNumbers.map((altPhone) => (
-              <div key={altPhone} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div key={altPhone} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 13, color: "#334155" }}>
                   {hidePhone ? maskPhone(altPhone) : altPhone}
                 </span>
@@ -1658,6 +1669,15 @@ export default function DialerSection({
                 >
                   Call {hidePhone ? maskPhone(altPhone) : altPhone}
                 </button>
+                <WhatsAppActionButton
+                  phone={altPhone}
+                  name={leadNameVal || currentLead.name}
+                  campaignName={campaignNameForLead}
+                  template={activeCampaign?.whatsapp_template}
+                  hidePhoneNumbers={hidePhone}
+                  onNotify={onNotify}
+                  compact
+                />
               </div>
             ))}
 
