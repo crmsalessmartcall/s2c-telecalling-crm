@@ -3,24 +3,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
-// Inside your Campaign Settings / Campaign Detail tab
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 
-<CampaignWhatsAppTemplatesTab
-  projectId={project?.id}
-  customFields={customFields || project?.custom_fields || []}
-  authHeaders={authHeaders || {}}
-/>
-export default function CampaignSettingsTab({ project, customFields, authHeaders })
-function toKey(raw) {
-  const cleaned = String(raw || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (cleaned === "to_field") return "to";
-  return cleaned;
-}
+export default function CampaignSettingsTab({ project, customFields, authHeaders }) {
+  function toKey(raw) {
+    const cleaned = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (cleaned === "to_field") return "to";
+    return cleaned;
+  }
 
 function normalizeSecondaryList(disp) {
   const raw = Array.isArray(disp?.secondary_options)
