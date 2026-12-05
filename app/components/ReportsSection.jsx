@@ -22,7 +22,7 @@ import {
   ONE_HOUR_MS,
   resolveHierarchyVisibleUsers,
 } from "@/app/components/reports/reportHelpers";
-import ReportAgentTrackingTab from "@/app/components/reports/ReportAgentTrackingTab";
+import AgentTrackingTab from "@/app/components/reports/AgentTrackingTab";
 import ReportTablesAndExports from "@/app/components/reports/ReportTablesAndExports";
 
 export default function ReportsSection({
@@ -212,7 +212,6 @@ export default function ReportsSection({
         : new Date(end.getTime() - MAX_REPORT_RANGE_MS);
       return clampOneMonthRange(start, end);
     }
-    // Default 1-month window
     return clampOneMonthRange(getIstDayBounds(-30).start, new Date());
   }, [datePreset, previousDayDate, customStart, customEnd]);
 
@@ -1672,7 +1671,7 @@ export default function ReportsSection({
       </div>
 
       {activeReportTab === "agent_tracking" ? (
-        <ReportAgentTrackingTab
+        <AgentTrackingTab
           agentTrackingReport={agentTrackingReport}
           filteredTrackingRows={filteredTrackingRows}
           trackingFilter={trackingFilter}
