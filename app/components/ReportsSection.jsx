@@ -44,7 +44,10 @@ function inDateRange(value, start, end) {
 function classifyLeadBucket(lead) {
   const st = String(lead?.status || "new").trim().toLowerCase();
   if (COMPLETED_STATUSES.has(st)) return "completed";
-  if (lead?.follow_up_at || ["pending", "follow_up", "follow-up", "callback", "call_back", "reschedule"].includes(st)) {
+  if (
+    lead?.follow_up_at ||
+    ["pending", "follow_up", "follow-up", "callback", "call_back", "reschedule"].includes(st)
+  ) {
     return "pending";
   }
   if (OPEN_STATUSES.has(st) || !lead?.disposition) {
@@ -59,10 +62,54 @@ function isNotConnectedDisposition(disp) {
   );
 }
 
+function isConnectedCallRow(c) {
+  const status = String(c?.status || "").trim().toLowerCase();
+  if (["connected", "completed", "answered"].includes(status)) return true;
+  if (Number(c?.duration_seconds || 0) > 0) return true;
+  const disp = String(c?.disposition || "").trim();
+  if (!disp || disp === "-") return false;
+  return !isNotConnectedDisposition(disp);
+}
+
+function formatDuration(sec) {
+  const total = Math.max(0, Math.round(Number(sec || 0)));
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${mins}m ${rem}s`;
+}
+
+function exportRowsToCsv(filename, headers, rows) {
+  const escapeCell = (val) => {
+    const str = val === null || val === undefined ? "" : String(val);
+    if (/[",\n\r]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const lines = [
+    headers.map(escapeCell).join(","),
+    ...rows.map((r) => r.map(escapeCell).join(",")),
+  ];
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], {
+    type: "text/csv;charset=utf-8;",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 export default function ReportsSection({
   reportData,
   profile,
   leads = [],
+  callLogs = [],
   teamUsers = [],
   activeProjects = [],
 }) {
@@ -74,6 +121,7 @@ export default function ReportsSection({
   const [previousDayDate, setPreviousDayDate] = useState(getDefaultPreviousDayYmd);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
+  const [callSearch, setCallSearch] = useState("");
 
   const role = String(profile?.role || "").trim().toLowerCase();
   const isTenantAdmin = isTenantAdminRole(role);
@@ -106,6 +154,14 @@ export default function ReportsSection({
     }
     return map;
   }, [activeProjects]);
+
+  const leadById = useMemo(() => {
+    const map = {};
+    for (const l of leads || []) {
+      if (l?.id) map[String(l.id)] = l;
+    }
+    return map;
+  }, [leads]);
 
   const sourceOptions = useMemo(() => {
     const set = new Set();
@@ -189,6 +245,104 @@ export default function ReportsSection({
     );
   }, [sourceScopedLeads, activeRange]);
 
+  const normalizedCallRecords = useMemo(() => {
+    const visibleUserIds = new Set(visibleUsers.map((u) => String(u.id)));
+    const rawLogs =
+      Array.isArray(callLogs) && callLogs.length > 0
+        ? callLogs
+        : Array.isArray(reportData?.recent_calls)
+        ? reportData.recent_calls
+        : [];
+
+    if (rawLogs.length > 0) {
+      return rawLogs
+        .map((c) => {
+          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+          const actorId = c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || "";
+          const projectId = c.project_id || linkedLead?.project_id || "";
+          const source = String(c.source || linkedLead?.source || "").trim();
+          const durationSeconds = Number(c.duration_seconds || 0);
+          return {
+            id: c.id || `${c.phone}-${c.created_at}`,
+            created_at: c.created_at,
+            phone: c.phone || linkedLead?.phone || "-",
+            lead_name: linkedLead?.name || c.lead_name || "-",
+            user_id: actorId ? String(actorId) : "",
+            project_id: projectId ? String(projectId) : "",
+            source: source || "Direct / Unknown",
+            provider: c.provider || "smartcall",
+            status: c.status || "-",
+            disposition: c.disposition || "-",
+            duration_seconds: durationSeconds,
+            notes: c.notes || "-",
+            connected: isConnectedCallRow(c),
+          };
+        })
+        .filter((c) => {
+          if (!canViewAllUsers && visibleUserIds.size > 0) {
+            if (!c.user_id || !visibleUserIds.has(c.user_id)) return false;
+          }
+          if (selectedProjectId !== "all" && c.project_id !== String(selectedProjectId)) {
+            return false;
+          }
+          if (selectedUserId !== "all") {
+            if (selectedUserId === "__unassigned__" && c.user_id) return false;
+            if (selectedUserId !== "__unassigned__" && c.user_id !== String(selectedUserId)) {
+              return false;
+            }
+          }
+          if (
+            selectedSource !== "all" &&
+            c.source.toLowerCase() !== selectedSource.toLowerCase()
+          ) {
+            return false;
+          }
+          if (!inDateRange(c.created_at, activeRange.start, activeRange.end)) {
+            return false;
+          }
+          return true;
+        });
+    }
+
+    const derived = [];
+    for (const l of scopedLeads) {
+      const st = String(l.status || "new");
+      const callTime = l.last_called_at || l.created_at;
+      if (l.last_called_at || (st !== "new" && l.disposition)) {
+        const dur = Number(l.call_duration || l.custom_fields?.call_duration || 0) || 0;
+        derived.push({
+          id: l.id,
+          created_at: callTime,
+          phone: l.phone || "-",
+          lead_name: l.name || "-",
+          user_id: l.assigned_to ? String(l.assigned_to) : "",
+          project_id: l.project_id ? String(l.project_id) : "",
+          source: String(l.source || "").trim() || "Direct / Unknown",
+          provider: l.source || "smartcall",
+          status: st,
+          disposition: l.disposition || "-",
+          duration_seconds: dur,
+          notes: l.notes || "-",
+          connected: !isNotConnectedDisposition(l.disposition),
+        });
+      }
+    }
+    return derived.sort(
+      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    );
+  }, [
+    callLogs,
+    reportData?.recent_calls,
+    leadById,
+    visibleUsers,
+    canViewAllUsers,
+    selectedProjectId,
+    selectedUserId,
+    selectedSource,
+    activeRange,
+    scopedLeads,
+  ]);
+
   const sourceBreakdown = useMemo(() => {
     const today = getIstDayBounds(0);
     const yesterday = getIstDayBounds(-1);
@@ -264,7 +418,9 @@ export default function ReportsSection({
       if (!map.has(pid)) {
         map.set(pid, {
           project_id: pid,
-          campaign_name: projectNameById[pid] || (pid === "__unassigned_campaign__" ? "General / Unassigned Campaign" : pid),
+          campaign_name:
+            projectNameById[pid] ||
+            (pid === "__unassigned_campaign__" ? "General / Unassigned Campaign" : pid),
           total_leads: 0,
           filtered_leads: 0,
           today_added: 0,
@@ -292,37 +448,145 @@ export default function ReportsSection({
       if (bucket === "completed") row.completed_leads += 1;
       else if (bucket === "pending") row.pending_leads += 1;
       else row.open_leads += 1;
+    }
 
-      const callTime = l.last_called_at || l.created_at;
-      const st = String(l.status || "new");
-      if (inDateRange(callTime, activeRange.start, activeRange.end) && (l.last_called_at || (st !== "new" && l.disposition))) {
-        row.total_calls += 1;
-        if (!isNotConnectedDisposition(l.disposition)) {
-          row.connected_calls += 1;
-        }
-      }
+    for (const c of normalizedCallRecords) {
+      const pid = String(c.project_id || "__unassigned_campaign__");
+      if (!map.has(pid)) continue;
+      const row = map.get(pid);
+      row.total_calls += 1;
+      if (c.connected) row.connected_calls += 1;
     }
 
     return Array.from(map.values()).sort(
       (a, b) => b.total_leads - a.total_leads || a.campaign_name.localeCompare(b.campaign_name)
     );
-  }, [activeProjects, selectedProjectId, sourceScopedLeads, activeRange, projectNameById]);
+  }, [
+    activeProjects,
+    selectedProjectId,
+    sourceScopedLeads,
+    activeRange,
+    projectNameById,
+    normalizedCallRecords,
+  ]);
+
+  const agentBreakdown = useMemo(() => {
+    const map = new Map();
+
+    for (const u of visibleUsers) {
+      if (!u?.id) continue;
+      if (selectedUserId !== "all" && String(u.id) !== String(selectedUserId)) continue;
+      map.set(String(u.id), {
+        user_id: String(u.id),
+        user_code: u.user_id || "-",
+        name: u.full_name || u.email || String(u.id),
+        role: u.role || "-",
+        assigned_leads: 0,
+        open_leads: 0,
+        pending_leads: 0,
+        completed_leads: 0,
+        total_calls: 0,
+        connected_calls: 0,
+        total_duration: 0,
+      });
+    }
+
+    for (const l of scopedLeads) {
+      const uid = l.assigned_to ? String(l.assigned_to) : "__unassigned__";
+      if (!map.has(uid)) {
+        const u = userById[uid];
+        map.set(uid, {
+          user_id: uid,
+          user_code: u?.user_id || "-",
+          name:
+            uid === "__unassigned__"
+              ? "Unassigned Pool"
+              : u?.full_name || u?.email || uid,
+          role: uid === "__unassigned__" ? "unassigned" : u?.role || "-",
+          assigned_leads: 0,
+          open_leads: 0,
+          pending_leads: 0,
+          completed_leads: 0,
+          total_calls: 0,
+          connected_calls: 0,
+          total_duration: 0,
+        });
+      }
+      const row = map.get(uid);
+      row.assigned_leads += 1;
+      const bucket = classifyLeadBucket(l);
+      if (bucket === "completed") row.completed_leads += 1;
+      else if (bucket === "pending") row.pending_leads += 1;
+      else row.open_leads += 1;
+    }
+
+    for (const c of normalizedCallRecords) {
+      const uid = c.user_id || "__unassigned__";
+      if (!map.has(uid)) {
+        const u = userById[uid];
+        map.set(uid, {
+          user_id: uid,
+          user_code: u?.user_id || "-",
+          name:
+            uid === "__unassigned__"
+              ? "Unassigned / System"
+              : u?.full_name || u?.email || uid,
+          role: uid === "__unassigned__" ? "-" : u?.role || "-",
+          assigned_leads: 0,
+          open_leads: 0,
+          pending_leads: 0,
+          completed_leads: 0,
+          total_calls: 0,
+          connected_calls: 0,
+          total_duration: 0,
+        });
+      }
+      const row = map.get(uid);
+      row.total_calls += 1;
+      if (c.connected) row.connected_calls += 1;
+      row.total_duration += Number(c.duration_seconds || 0);
+    }
+
+    return Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        connect_rate: r.total_calls > 0 ? Math.round((r.connected_calls / r.total_calls) * 100) : 0,
+        avg_duration: r.total_calls > 0 ? Math.round(r.total_duration / r.total_calls) : 0,
+      }))
+      .sort((a, b) => b.total_calls - a.total_calls || b.assigned_leads - a.assigned_leads);
+  }, [visibleUsers, selectedUserId, scopedLeads, normalizedCallRecords, userById]);
+
+  const dispositionBreakdown = useMemo(() => {
+    const map = new Map();
+    for (const c of normalizedCallRecords) {
+      const disp = String(c.disposition || "").trim() || "Unassigned";
+      if (!map.has(disp)) {
+        map.set(disp, {
+          disposition: disp,
+          total_calls: 0,
+          connected_calls: 0,
+          not_connected_calls: 0,
+          total_duration: 0,
+        });
+      }
+      const row = map.get(disp);
+      row.total_calls += 1;
+      if (c.connected) row.connected_calls += 1;
+      else row.not_connected_calls += 1;
+      row.total_duration += Number(c.duration_seconds || 0);
+    }
+
+    const total = normalizedCallRecords.length;
+    return Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        share_pct: total > 0 ? Math.round((r.total_calls / total) * 100) : 0,
+        avg_duration: r.total_calls > 0 ? Math.round(r.total_duration / r.total_calls) : 0,
+      }))
+      .sort((a, b) => b.total_calls - a.total_calls);
+  }, [normalizedCallRecords]);
 
   const computedStats = useMemo(() => {
-    const hasFilter =
-      selectedUserId !== "all" ||
-      selectedProjectId !== "all" ||
-      selectedSource !== "all" ||
-      datePreset !== "all_time";
-
-    const rawSummary = reportData?.summary || {};
-    const hasBackendData =
-      !hasFilter &&
-      reportData &&
-      (Number(rawSummary.total_calls ?? 0) > 0 ||
-        Number(rawSummary.total_leads ?? 0) > 0 ||
-        (Array.isArray(reportData?.recent_calls) && reportData.recent_calls.length > 0));
-
     const today = getIstDayBounds(0);
     const yesterday = getIstDayBounds(-1);
 
@@ -331,10 +595,19 @@ export default function ReportsSection({
     let openLeads = 0;
     let pendingLeads = 0;
     let completedLeads = 0;
+    let scheduledFollowups = 0;
+    const leadStatuses = {};
 
     for (const l of scopedLeads) {
+      const st = String(l.status || "new");
+      leadStatuses[st] = (leadStatuses[st] || 0) + 1;
+
       if (l.assigned_to) assignedLeads += 1;
       else unassignedLeads += 1;
+
+      if (l.follow_up_at && !COMPLETED_STATUSES.has(st.toLowerCase())) {
+        scheduledFollowups += 1;
+      }
 
       const bucket = classifyLeadBucket(l);
       if (bucket === "completed") completedLeads += 1;
@@ -349,92 +622,17 @@ export default function ReportsSection({
       inDateRange(l.created_at, yesterday.start, yesterday.end)
     ).length;
 
-    if (hasBackendData) {
-      const totalCalls = Number(rawSummary.total_calls ?? 0);
-      const connectedCalls = Number(rawSummary.connected_calls ?? 0);
-      const totalLeadsVal = Number(rawSummary.total_leads ?? scopedLeads.length);
-      return {
-        summary: {
-          total_calls: totalCalls,
-          connected_calls: connectedCalls,
-          not_connected_calls: Number(
-            rawSummary.not_connected_calls ?? Math.max(0, totalCalls - connectedCalls)
-          ),
-          connect_rate: Number(
-            rawSummary.connect_rate ??
-              (totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0)
-          ),
-          avg_duration_seconds: Number(rawSummary.avg_duration_seconds ?? 0),
-          total_leads: totalLeadsVal,
-          today_added_leads: Number(rawSummary.today_added_leads ?? todayAddedLeads),
-          yesterday_added_leads: Number(rawSummary.yesterday_added_leads ?? yesterdayAddedLeads),
-          assigned_leads: assignedLeads,
-          unassigned_leads: unassignedLeads,
-          open_leads: openLeads,
-          pending_leads: pendingLeads,
-          completed_leads: completedLeads,
-          scheduled_followups: Number(rawSummary.scheduled_followups ?? pendingLeads),
-        },
-        dispositions:
-          reportData?.dispositions && typeof reportData.dispositions === "object"
-            ? reportData.dispositions
-            : {},
-        leadStatuses:
-          reportData?.lead_statuses && typeof reportData.lead_statuses === "object"
-            ? reportData.lead_statuses
-            : {},
-        recentCalls: Array.isArray(reportData?.recent_calls) ? reportData.recent_calls : [],
-      };
-    }
+    const totalCalls = normalizedCallRecords.length;
+    const connectedCalls = normalizedCallRecords.filter((c) => c.connected).length;
+    const totalDuration = normalizedCallRecords.reduce(
+      (acc, c) => acc + Number(c.duration_seconds || 0),
+      0
+    );
 
     const dispositions = {};
-    const leadStatuses = {};
-    let totalCalls = 0;
-    let connectedCalls = 0;
-    let totalDuration = 0;
-    let scheduledFollowups = 0;
-    const derivedRecent = [];
-
-    for (const l of scopedLeads) {
-      const st = String(l.status || "new");
-      leadStatuses[st] = (leadStatuses[st] || 0) + 1;
-
-      if (l.follow_up_at && !COMPLETED_STATUSES.has(st.toLowerCase())) {
-        scheduledFollowups += 1;
-      }
-
-      if (l.disposition) {
-        dispositions[l.disposition] = (dispositions[l.disposition] || 0) + 1;
-      }
-
-      const callTime = l.last_called_at || l.created_at;
-      const callMatchesRange = inDateRange(callTime, activeRange.start, activeRange.end);
-
-      if (callMatchesRange && (l.last_called_at || (st !== "new" && l.disposition))) {
-        totalCalls += 1;
-        if (!isNotConnectedDisposition(l.disposition)) {
-          connectedCalls += 1;
-        }
-        const dur = Number(l.call_duration || l.custom_fields?.call_duration || 0) || 0;
-        totalDuration += dur;
-
-        derivedRecent.push({
-          id: l.id,
-          created_at: callTime,
-          phone: l.phone,
-          assigned_to: l.assigned_to,
-          provider: l.source || "smartcall",
-          status: st,
-          disposition: l.disposition || "-",
-          duration_seconds: dur,
-          notes: l.notes || "-",
-        });
-      }
+    for (const d of dispositionBreakdown) {
+      dispositions[d.disposition] = d.total_calls;
     }
-
-    derivedRecent.sort(
-      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-    );
 
     return {
       summary: {
@@ -455,18 +653,28 @@ export default function ReportsSection({
       },
       dispositions,
       leadStatuses,
-      recentCalls: derivedRecent.slice(0, 25),
+      recentCalls: normalizedCallRecords,
     };
-  }, [
-    reportData,
-    scopedLeads,
-    sourceScopedLeads,
-    selectedUserId,
-    selectedProjectId,
-    selectedSource,
-    datePreset,
-    activeRange,
-  ]);
+  }, [scopedLeads, sourceScopedLeads, normalizedCallRecords, dispositionBreakdown]);
+
+  const filteredCallLogsForTab = useMemo(() => {
+    const q = callSearch.trim().toLowerCase();
+    if (!q) return normalizedCallRecords;
+    return normalizedCallRecords.filter((c) => {
+      const u = c.user_id ? userById[c.user_id] : null;
+      const userName = u ? `${u.full_name || ""} ${u.user_id || ""} ${u.email || ""}` : "";
+      const campName = c.project_id ? projectNameById[c.project_id] || "" : "";
+      return (
+        String(c.phone || "").toLowerCase().includes(q) ||
+        String(c.lead_name || "").toLowerCase().includes(q) ||
+        String(c.disposition || "").toLowerCase().includes(q) ||
+        String(c.status || "").toLowerCase().includes(q) ||
+        String(c.notes || "").toLowerCase().includes(q) ||
+        userName.toLowerCase().includes(q) ||
+        campName.toLowerCase().includes(q)
+      );
+    });
+  }, [normalizedCallRecords, callSearch, userById, projectNameById]);
 
   const { summary, dispositions, leadStatuses, recentCalls } = computedStats;
 
@@ -494,9 +702,14 @@ export default function ReportsSection({
   const reportTabs = [
     { id: "overview", label: "Overview & Summary" },
     { id: "campaign", label: `Campaign-Wise (${campaignBreakdown.length})` },
-    { id: "source", label: `Source-Wise Leads (${sourceBreakdown.length})` },
+    { id: "agent", label: `Agent Detail (${agentBreakdown.length})` },
+    { id: "source", label: `Source-Wise (${sourceBreakdown.length})` },
+    { id: "disposition", label: `Dispositions (${dispositionBreakdown.length})` },
+    { id: "call_logs", label: `Call Logs (${normalizedCallRecords.length})` },
     { id: "workload", label: "Workload & Funnel" },
   ];
+
+  const dateStamp = new Date().toISOString().slice(0, 10);
 
   return (
     <section>
@@ -511,7 +724,7 @@ export default function ReportsSection({
         }}
       >
         <div>
-          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 2</h3>
+          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 3</h3>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
             {canViewAllUsers
               ? `Showing tenant-wide report across all ${visibleUsers.length} user(s)`
@@ -702,7 +915,62 @@ export default function ReportsSection({
 
       {activeReportTab === "campaign" && (
         <div style={{ marginBottom: 20 }}>
-          <h4>📊 Campaign-Wise Performance Report</h4>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>📊 Campaign-Wise Performance Report</h4>
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToCsv(
+                  `campaign-report-${dateStamp}.csv`,
+                  [
+                    "Campaign",
+                    "Total Leads",
+                    "Today Added",
+                    "Yesterday Added",
+                    "Assigned",
+                    "Unassigned",
+                    "Open",
+                    "Pending",
+                    "Completed",
+                    "Total Calls",
+                    "Connected Calls",
+                  ],
+                  campaignBreakdown.map((r) => [
+                    r.campaign_name,
+                    r.total_leads,
+                    r.today_added,
+                    r.yesterday_added,
+                    r.assigned_leads,
+                    r.unassigned_leads,
+                    r.open_leads,
+                    r.pending_leads,
+                    r.completed_leads,
+                    r.total_calls,
+                    r.connected_calls,
+                  ])
+                )
+              }
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Export Campaign CSV
+            </button>
+          </div>
           <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
               <tr style={{ background: "#f1f5f9" }}>
@@ -745,9 +1013,168 @@ export default function ReportsSection({
         </div>
       )}
 
+      {activeReportTab === "agent" && (
+        <div style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>🧑‍💼 Agent-Wise Productivity &amp; Calling Detail</h4>
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToCsv(
+                  `agent-detail-report-${dateStamp}.csv`,
+                  [
+                    "User ID",
+                    "Agent Name",
+                    "Role",
+                    "Assigned Leads",
+                    "Open",
+                    "Pending",
+                    "Completed",
+                    "Total Calls",
+                    "Connected Calls",
+                    "Connect Rate %",
+                    "Total Talk Time (s)",
+                    "Avg Duration (s)",
+                  ],
+                  agentBreakdown.map((r) => [
+                    r.user_code,
+                    r.name,
+                    r.role,
+                    r.assigned_leads,
+                    r.open_leads,
+                    r.pending_leads,
+                    r.completed_leads,
+                    r.total_calls,
+                    r.connected_calls,
+                    `${r.connect_rate}%`,
+                    r.total_duration,
+                    r.avg_duration,
+                  ])
+                )
+              }
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Export Agent CSV
+            </button>
+          </div>
+          <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>User ID</th>
+                <th>Agent Name</th>
+                <th>Role</th>
+                <th>Assigned Leads</th>
+                <th>Open</th>
+                <th>Pending</th>
+                <th>Completed</th>
+                <th>Total Calls</th>
+                <th>Connected</th>
+                <th>Connect %</th>
+                <th>Talk Time</th>
+                <th>Avg Duration</th>
+              </tr>
+            </thead>
+            <tbody>
+              {agentBreakdown.map((row) => (
+                <tr key={row.user_id}>
+                  <td>{row.user_code}</td>
+                  <td><strong>{row.name}</strong></td>
+                  <td>{row.role}</td>
+                  <td><strong>{row.assigned_leads}</strong></td>
+                  <td>{row.open_leads}</td>
+                  <td>{row.pending_leads}</td>
+                  <td>{row.completed_leads}</td>
+                  <td><strong>{row.total_calls}</strong></td>
+                  <td>{row.connected_calls}</td>
+                  <td>{row.connect_rate}%</td>
+                  <td>{formatDuration(row.total_duration)}</td>
+                  <td>{row.avg_duration}s</td>
+                </tr>
+              ))}
+              {agentBreakdown.length === 0 && (
+                <tr>
+                  <td colSpan="12">No agent performance data available yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {activeReportTab === "source" && (
         <div style={{ marginBottom: 20 }}>
-          <h4>📥 Source-Wise Lead Intake Report</h4>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>📥 Source-Wise Lead Intake Report</h4>
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToCsv(
+                  `source-intake-report-${dateStamp}.csv`,
+                  [
+                    "Source",
+                    "Today Added",
+                    "Yesterday Added",
+                    "Previous Day",
+                    "Selected Period",
+                    "Total Leads",
+                    "Assigned",
+                    "Unassigned",
+                    "Open",
+                    "Pending",
+                    "Completed",
+                  ],
+                  sourceBreakdown.map((r) => [
+                    r.source,
+                    r.today_added,
+                    r.yesterday_added,
+                    r.previous_day_added,
+                    r.filtered_leads,
+                    r.total_leads,
+                    r.assigned_leads,
+                    r.unassigned_leads,
+                    r.open_leads,
+                    r.pending_leads,
+                    r.completed_leads,
+                  ])
+                )
+              }
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Export Source CSV
+            </button>
+          </div>
           <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
               <tr style={{ background: "#f1f5f9" }}>
@@ -783,6 +1210,207 @@ export default function ReportsSection({
               {sourceBreakdown.length === 0 && (
                 <tr>
                   <td colSpan="11">No source-wise lead data available yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeReportTab === "disposition" && (
+        <div style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>🏷️ Full Disposition &amp; Outcome Report</h4>
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToCsv(
+                  `disposition-report-${dateStamp}.csv`,
+                  [
+                    "Disposition",
+                    "Total Calls",
+                    "Share %",
+                    "Connected Calls",
+                    "Not Connected Calls",
+                    "Avg Duration (s)",
+                  ],
+                  dispositionBreakdown.map((r) => [
+                    r.disposition,
+                    r.total_calls,
+                    `${r.share_pct}%`,
+                    r.connected_calls,
+                    r.not_connected_calls,
+                    r.avg_duration,
+                  ])
+                )
+              }
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Export Disposition CSV
+            </button>
+          </div>
+          <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>Disposition</th>
+                <th>Total Calls</th>
+                <th>Share %</th>
+                <th>Connected</th>
+                <th>Not Connected</th>
+                <th>Avg Duration</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dispositionBreakdown.map((row) => (
+                <tr key={row.disposition}>
+                  <td><strong>{row.disposition}</strong></td>
+                  <td><strong>{row.total_calls}</strong></td>
+                  <td>{row.share_pct}%</td>
+                  <td>{row.connected_calls}</td>
+                  <td>{row.not_connected_calls}</td>
+                  <td>{row.avg_duration}s</td>
+                </tr>
+              ))}
+              {dispositionBreakdown.length === 0 && (
+                <tr>
+                  <td colSpan="6">No disposition records available yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeReportTab === "call_logs" && (
+        <div style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 8,
+              marginBottom: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>📋 Detailed Call Logs ({filteredCallLogsForTab.length})</h4>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <input
+                type="text"
+                placeholder="Search phone, lead, disposition, agent..."
+                value={callSearch}
+                onChange={(e) => setCallSearch(e.target.value)}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 12.5,
+                  minWidth: 230,
+                }}
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  exportRowsToCsv(
+                    `call-logs-${dateStamp}.csv`,
+                    [
+                      "Time",
+                      "Lead Name",
+                      "Phone",
+                      "Campaign",
+                      "Source",
+                      "Agent",
+                      "Provider",
+                      "Status",
+                      "Disposition",
+                      "Duration (s)",
+                      "Notes",
+                    ],
+                    filteredCallLogsForTab.map((c) => {
+                      const u = c.user_id ? userById[c.user_id] : null;
+                      return [
+                        c.created_at ? new Date(c.created_at).toLocaleString() : "-",
+                        c.lead_name || "-",
+                        c.phone || "-",
+                        c.project_id ? projectNameById[c.project_id] || c.project_id : "-",
+                        c.source || "-",
+                        u ? u.full_name || u.user_id || u.email : "-",
+                        c.provider || "smartcall",
+                        c.status || "-",
+                        c.disposition || "-",
+                        c.duration_seconds || 0,
+                        c.notes || "-",
+                      ];
+                    })
+                  )
+                }
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid #0f766e",
+                  background: "#0d9488",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                ⬇️ Export Call Logs CSV
+              </button>
+            </div>
+          </div>
+          <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>Time</th>
+                <th>Lead</th>
+                <th>Phone</th>
+                <th>Campaign</th>
+                <th>Source</th>
+                <th>Agent</th>
+                <th>Status</th>
+                <th>Disposition</th>
+                <th>Duration</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredCallLogsForTab.slice(0, 100).map((c) => {
+                const u = c.user_id ? userById[c.user_id] : null;
+                return (
+                  <tr key={c.id}>
+                    <td>{c.created_at ? new Date(c.created_at).toLocaleString() : "-"}</td>
+                    <td>{c.lead_name || "-"}</td>
+                    <td><strong>{c.phone}</strong></td>
+                    <td>{c.project_id ? projectNameById[c.project_id] || "-" : "-"}</td>
+                    <td>{c.source || "-"}</td>
+                    <td>{u ? u.full_name || u.user_id || u.email : "-"}</td>
+                    <td>{c.status}</td>
+                    <td>{c.disposition || "-"}</td>
+                    <td>{c.duration_seconds || 0}s</td>
+                    <td>{c.notes || "-"}</td>
+                  </tr>
+                );
+              })}
+              {filteredCallLogsForTab.length === 0 && (
+                <tr>
+                  <td colSpan="10">No call records match the current filters.</td>
                 </tr>
               )}
             </tbody>
@@ -915,8 +1543,8 @@ export default function ReportsSection({
               </tr>
             </thead>
             <tbody>
-              {recentCalls.map((c) => {
-                const u = c.assigned_to ? userById[String(c.assigned_to)] : null;
+              {recentCalls.slice(0, 25).map((c) => {
+                const u = c.user_id ? userById[c.user_id] : null;
                 return (
                   <tr key={c.id}>
                     <td>{c.created_at ? new Date(c.created_at).toLocaleString() : "-"}</td>
