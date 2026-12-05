@@ -1,6 +1,6 @@
 "use client";
 
-import { exportRowsToCsv, formatClock, formatHhMmSs } from "./reportHelpers";
+import { exportRowsToCsv, formatClock, formatHhMmSs } from "@/app/components/report/reportHelpers";
 
 function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inactive" }) {
   return (
@@ -32,7 +32,7 @@ function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inac
   );
 }
 
-export default function AgentTrackingTab({
+export default function ReportAgentTrackingTab({
   agentTrackingReport,
   filteredTrackingRows,
   trackingFilter,
