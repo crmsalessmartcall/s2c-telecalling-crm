@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
+import GraphicalReportsPanel from "./GraphicalReportsPanel";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -709,7 +710,6 @@ export default function ReportsSection({
     scopedLeads,
   ]);
 
-  // Graphical Agent Tracking Report (Today login count, 15m/1h green/red status, first/last call, connected/not-connected, talktime)
   const agentTrackingReport = useMemo(() => {
     const today = getIstDayBounds(0);
     const nowMs = Date.now();
@@ -1537,6 +1537,7 @@ export default function ReportsSection({
 
   const reportTabs = [
     { id: "overview", label: "Overview & Summary" },
+    { id: "graphical_charts", label: "Graphical Charts" },
     {
       id: "agent_tracking",
       label: `Agent Tracking (${agentTrackingReport.loggedInCount}/${agentTrackingReport.totalCount} Logged In)`,
@@ -1943,6 +1944,20 @@ export default function ReportsSection({
         ))}
       </div>
 
+      {activeReportTab === "graphical_charts" && (
+        <div style={{ marginBottom: 22 }}>
+          <h4 style={{ marginTop: 0, marginBottom: 10 }}>
+            📊 Graphical Performance &amp; Pipeline Charts
+          </h4>
+          <GraphicalReportsPanel
+            summary={summary}
+            dispositionBreakdown={dispositionBreakdown}
+            campaignBreakdown={campaignBreakdown}
+            sourceBreakdown={sourceBreakdown}
+          />
+        </div>
+      )}
+
       {activeReportTab === "agent_tracking" && (
         <div style={{ marginBottom: 22 }}>
           <div
@@ -2030,7 +2045,6 @@ export default function ReportsSection({
             </div>
           </div>
 
-          {/* Quick filter chips */}
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 14 }}>
             {[
               { id: "all", label: `Displaying all ${agentTrackingReport.totalCount} users` },
@@ -2060,7 +2074,6 @@ export default function ReportsSection({
             ))}
           </div>
 
-          {/* Graphical SVG Bar Chart for Today's Agent Login & Activity */}
           <div
             style={{
               padding: 14,
@@ -2113,7 +2126,6 @@ export default function ReportsSection({
             </svg>
           </div>
 
-          {/* Agent Tracking Table */}
           <div style={{ overflowX: "auto" }}>
             <table
               border="1"
@@ -3028,6 +3040,13 @@ export default function ReportsSection({
 
       {activeReportTab === "overview" && (
         <>
+          <GraphicalReportsPanel
+            summary={summary}
+            dispositionBreakdown={dispositionBreakdown}
+            campaignBreakdown={campaignBreakdown}
+            sourceBreakdown={sourceBreakdown}
+          />
+
           <div style={{ marginBottom: 20 }}>
             <h4>📥 Source-Wise Lead Intake Report</h4>
             <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
