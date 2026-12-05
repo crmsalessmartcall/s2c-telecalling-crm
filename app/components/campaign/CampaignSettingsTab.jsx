@@ -11,6 +11,7 @@ import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhat
   customFields={activeCampaign.custom_fields || []}
   authHeaders={authHeaders}
 />;
+export default function CampaignSettingsTab({ project, customFields, authHeaders })
 function toKey(raw) {
   const cleaned = String(raw || "")
     .trim()
