@@ -548,6 +548,25 @@ export default function HomePage() {
         currentProfile?.role === "super_admin" ||
         currentProfile?.role === "provisioning" ||
         isGlobalStaffProfile(currentProfile);
+      const reportingRoles = new Set([
+        "super_admin",
+        "admin",
+        "tenant_admin",
+        "supervisor",
+        "team_leader",
+        "team_lead",
+        "manager",
+        "billing",
+        "support",
+        "noc",
+        "platform_ops",
+        ]);
+  const hasExplicitViewReports = hasPermission(profile, "view_reports");
+  const explicitlyDeniedReports = profile?.permissions?.view_reports === false;
+  const canViewReports =
+    !isProvisioning &&
+    !explicitlyDeniedReports &&
+    (isSuperAdmin || hasExplicitViewReports || reportingRoles.has(String(profile?.role || "").toLowerCase()));
 
       const repParams = new URLSearchParams();
       if (projectId && projectId !== "all") {
