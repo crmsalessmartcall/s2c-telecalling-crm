@@ -17,14 +17,7 @@ import {
 import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import TransactionSection from "@/app/components/TransactionSection";
 import TenantsSection from "@/app/components/TenantsSection";
-// Inside your Campaign Settings / Campaign Detail tab
-import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 
-<CampaignWhatsAppTemplatesTab
-  projectId={activeCampaign.id}
-  customFields={activeCampaign.custom_fields || []}
-  authHeaders={authHeaders}
-/>;
 
 const ADMIN_ROLES = new Set([
   "super_admin",
