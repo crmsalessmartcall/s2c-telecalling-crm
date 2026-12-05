@@ -1,6 +1,6 @@
 "use client";
 
-import GraphicalReportsPanel from "./GraphicalReportsPanel";
+import GraphicalReportsPanel from "../GraphicalReportsPanel";
 import { exportRowsToCsv, formatDuration } from "./reportHelpers";
 
 export default function ReportTablesAndExports({
