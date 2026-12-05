@@ -22,7 +22,7 @@ import PortalHeader from "@/app/components/PortalHeader";
 import FollowUpAlertsBanner from "@/app/components/FollowUpAlertsBanner";
 import AccountSetupSection from "@/app/components/AccountSetupSection";
 import CampaignsSection from "@/app/components/CampaignsSection";
-import ProspectBrowseSection from "@/components/prospects/ProspectBrowseSection";
+import ProspectBrowseSection from "@/app/components/prospects/ProspectBrowseSection";
 import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
