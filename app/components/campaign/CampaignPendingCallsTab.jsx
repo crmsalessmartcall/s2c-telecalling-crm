@@ -12,7 +12,16 @@ const CALL_ALLOWED_ROLES = new Set([
   "agent",
   "telecaller",
 ]);
+// Inside your Lead / Prospect / Pending Call row or card
+import QuickContactActions from "@/app/components/whatsapp/QuickContactActions";
 
+<QuickContactActions
+  lead={lead}
+  templates={campaignWhatsAppTemplates}
+  onWhatsAppOpened={({ message, phone }) => {
+    console.log("Opened WhatsApp for", phone, message);
+  }}
+/>;
 function canRoleMakePendingCalls(role) {
   const normalized = String(role || "").trim().toLowerCase();
   return CALL_ALLOWED_ROLES.has(normalized);
