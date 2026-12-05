@@ -22,6 +22,7 @@ import PortalHeader from "@/app/components/PortalHeader";
 import FollowUpAlertsBanner from "@/app/components/FollowUpAlertsBanner";
 import AccountSetupSection from "@/app/components/AccountSetupSection";
 import CampaignsSection from "@/app/components/CampaignsSection";
+import ProspectBrowseSection from "@/components/prospects/ProspectBrowseSection";
 import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
@@ -31,6 +32,7 @@ export const ALL_WORKSPACE_TABS = [
   "Account Setup",
   "Reports",
   "Campaigns",
+  "Prospects",
   "Follow-Ups",
   "Dialer",
   "Profile",
@@ -41,6 +43,7 @@ export const ROLE_DEFAULT_TABS = {
     "Account Setup",
     "Reports",
     "Campaigns",
+    "Prospects",
     "Follow-Ups",
     "Dialer",
     "Profile",
@@ -49,6 +52,7 @@ export const ROLE_DEFAULT_TABS = {
     "Account Setup",
     "Reports",
     "Campaigns",
+    "Prospects",
     "Follow-Ups",
     "Profile",
   ],
@@ -56,18 +60,33 @@ export const ROLE_DEFAULT_TABS = {
     "Account Setup",
     "Reports",
     "Campaigns",
+    "Prospects",
     "Follow-Ups",
     "Profile",
   ],
   billing: ["Account Setup", "Reports", "Profile"],
-  support: ["Reports", "Campaigns", "Profile"],
-  noc: ["Reports", "Campaigns", "Profile"],
+  support: ["Reports", "Campaigns", "Prospects", "Profile"],
+  noc: ["Reports", "Campaigns", "Prospects", "Profile"],
   provisioning: ["Account Setup", "Campaigns", "Profile"],
-  manager: ["Reports", "Campaigns", "Follow-Ups", "Profile"],
+  manager: ["Reports", "Campaigns", "Prospects", "Follow-Ups", "Profile"],
   platform_ops: ["Account Setup", "Reports", "Profile"],
-  supervisor: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
-  team_leader: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
-  agent: ["Reports", "Campaigns", "Dialer", "Follow-Ups", "Profile"],
+  supervisor: [
+    "Reports",
+    "Campaigns",
+    "Prospects",
+    "Follow-Ups",
+    "Dialer",
+    "Profile",
+  ],
+  team_leader: [
+    "Reports",
+    "Campaigns",
+    "Prospects",
+    "Follow-Ups",
+    "Dialer",
+    "Profile",
+  ],
+  agent: ["Reports", "Campaigns", "Prospects", "Dialer", "Follow-Ups", "Profile"],
 };
 
 const DEFAULT_LANDING_TAB = {
@@ -143,7 +162,7 @@ class SectionErrorBoundary extends React.Component {
             fontSize: 13,
           }}
         >
-          <strong>Report Render Error:</strong> {this.state.errorMessage}
+          <strong>Section Render Error:</strong> {this.state.errorMessage}
         </div>
       );
     }
@@ -152,11 +171,14 @@ class SectionErrorBoundary extends React.Component {
 }
 
 export function resolveVisibleTabsForProfile(prof) {
-  if (!prof?.role) return ["Reports", "Campaigns", "Dialer", "Follow-Ups", "Profile"];
+  if (!prof?.role) {
+    return ["Reports", "Campaigns", "Prospects", "Dialer", "Follow-Ups", "Profile"];
+  }
   const normalizedRole = String(prof.role || "").trim().toLowerCase();
   const baseTabs = ROLE_DEFAULT_TABS[normalizedRole] || [
     "Reports",
     "Campaigns",
+    "Prospects",
     "Dialer",
     "Follow-Ups",
     "Profile",
@@ -357,6 +379,8 @@ export default function HomePage() {
     if (isTenantAdmin && activeTab === "Dialer") {
       const fallbackTab = allowedTabs.includes("Campaigns")
         ? "Campaigns"
+        : allowedTabs.includes("Prospects")
+        ? "Prospects"
         : allowedTabs[0] || "Reports";
       setActiveTab(fallbackTab);
     }
@@ -514,6 +538,30 @@ export default function HomePage() {
 
     return null;
   }, [profile?.role, tenantLicenseHistory, dismissedExpiryAlert]);
+
+  const patchLocalLeads = useCallback((ids = [], patch = {}) => {
+    const idSet = new Set((ids || []).map(String));
+    if (idSet.size === 0) return;
+    setLeads((prev) =>
+      (prev || []).map((item) =>
+        idSet.has(String(item.id))
+          ? {
+              ...item,
+              ...patch,
+              custom_fields: patch.custom_fields
+                ? { ...(item.custom_fields || {}), ...patch.custom_fields }
+                : item.custom_fields,
+            }
+          : item
+      )
+    );
+  }, []);
+
+  const deleteLocalLeads = useCallback((ids = []) => {
+    const idSet = new Set((ids || []).map(String));
+    if (idSet.size === 0) return;
+    setLeads((prev) => (prev || []).filter((item) => !idSet.has(String(item.id))));
+  }, []);
 
   const syncProfileAndTeam = useCallback(
     async (token) => {
@@ -857,7 +905,11 @@ export default function HomePage() {
   );
 
   useEffect(() => {
-    if (session?.access_token && profile?.id && activeTab === "Campaigns") {
+    if (
+      session?.access_token &&
+      profile?.id &&
+      ["Campaigns", "Prospects"].includes(activeTab)
+    ) {
       loadCampaignMembers(
         session.access_token,
         profile,
@@ -958,11 +1010,7 @@ export default function HomePage() {
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
         targetLead = { ...lead, assigned_to: profile.id };
-        setLeads((prev) =>
-          (prev || []).map((item) =>
-            item.id === lead.id ? { ...item, assigned_to: profile.id } : item
-          )
-        );
+        patchLocalLeads([lead.id], { assigned_to: profile.id });
 
         const token = await getBearerToken(session?.access_token);
         if (token) {
@@ -988,7 +1036,13 @@ export default function HomePage() {
       setDialLeadRequest(targetLead);
       setActiveTab("Dialer");
     },
-    [profile, session?.access_token, hasZeroLicenseForTenantAdmin, isProvisioning]
+    [
+      profile,
+      session?.access_token,
+      hasZeroLicenseForTenantAdmin,
+      isProvisioning,
+      patchLocalLeads,
+    ]
   );
 
   const handleOpenFollowUpLead = useCallback(
@@ -998,11 +1052,7 @@ export default function HomePage() {
 
       if (profile?.role === "agent" && profile?.id && !lead.assigned_to) {
         targetLead = { ...lead, assigned_to: profile.id };
-        setLeads((prev) =>
-          (prev || []).map((item) =>
-            item.id === lead.id ? { ...item, assigned_to: profile.id } : item
-          )
-        );
+        patchLocalLeads([lead.id], { assigned_to: profile.id });
 
         const token = await getBearerToken(session?.access_token);
         if (token) {
@@ -1040,7 +1090,9 @@ export default function HomePage() {
       }
 
       setFollowUpSingleLeadRequest(targetLead);
-      if (allowedTabs.includes("Campaigns")) {
+      if (allowedTabs.includes("Prospects")) {
+        setActiveTab("Prospects");
+      } else if (allowedTabs.includes("Campaigns")) {
         setActiveTab("Campaigns");
       } else if (allowedTabs.includes("Follow-Ups")) {
         setActiveTab("Follow-Ups");
@@ -1054,6 +1106,7 @@ export default function HomePage() {
       hasZeroLicenseForTenantAdmin,
       isGlobalStaff,
       isProvisioning,
+      patchLocalLeads,
     ]
   );
 
@@ -1165,10 +1218,15 @@ export default function HomePage() {
     ? "Account Setup"
     : activeTab;
   const isCampaignTab = effectiveActiveTab === "Campaigns";
+  const isProspectsTab = effectiveActiveTab === "Prospects";
   const isDialerTab = effectiveActiveTab === "Dialer" && userCanMakeCalls;
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
   const canViewProspectBrowse =
-    isSuperAdmin || hasPermission(profile, "prospect_browse");
+    !isProvisioning &&
+    (isSuperAdmin ||
+      hasPermission(profile, "prospect_browse") ||
+      !isGlobalStaff ||
+      ["support", "noc"].includes(String(profile.role || "").toLowerCase()));
   const normalizedRole = String(profile?.role || "").trim().toLowerCase();
   const explicitlyDeniedReports = profile?.permissions?.view_reports === false;
   const canViewReports =
@@ -1234,7 +1292,7 @@ export default function HomePage() {
           if (
             token &&
             profile?.id &&
-            ["Campaigns", "Dialer", "Follow-Ups"].includes(tab)
+            ["Campaigns", "Prospects", "Dialer", "Follow-Ups"].includes(tab)
           ) {
             await loadCampaignMembers(
               token,
@@ -1253,6 +1311,8 @@ export default function HomePage() {
           hydratedOnceRef.current = false;
           selectedProjectIdRef.current = "";
           setSelectedProjectId("");
+          setFollowUpSingleLeadRequest(null);
+          setDialLeadRequest(null);
           setDismissedExpiryAlert(false);
           setAccountSetupSubTabRequest("");
           setForms([]);
@@ -1476,9 +1536,35 @@ export default function HomePage() {
           onReloadAll={() => loadRoleData(session, profile)}
           onNotify={setStatusMessage}
           onDialLead={handleDialLeadWithAutoAssign}
+          onPatchLeads={patchLocalLeads}
+          onDeleteLeads={deleteLocalLeads}
           downloadLeadCsvSample={downloadLeadCsvSample}
           buildIngestCurlSample={buildIngestCurlSample}
         />
+      )}
+
+      {isProspectsTab && canViewProspectBrowse && (
+        <SectionErrorBoundary>
+          <ProspectBrowseSection
+            session={session}
+            profile={profile}
+            selectedTenantScope={selectedTenantScope}
+            activeProjects={activeProjects}
+            teamUsers={hierarchyOnlyTeamUsers}
+            eligibleAssignees={eligibleAllocationUsers}
+            leads={scopedLeads}
+            dispositions={dispositions}
+            forms={forms}
+            callFields={callFields}
+            initialCallLead={followUpSingleLeadRequest}
+            onClearInitialCallLead={() => setFollowUpSingleLeadRequest(null)}
+            onReload={() => loadRoleData(session, profile)}
+            onNotify={setStatusMessage}
+            onDialLead={handleDialLeadWithAutoAssign}
+            onPatchLeads={patchLocalLeads}
+            onDeleteLeads={deleteLocalLeads}
+          />
+        </SectionErrorBoundary>
       )}
 
       {effectiveActiveTab === "Follow-Ups" && !isProvisioning && (
