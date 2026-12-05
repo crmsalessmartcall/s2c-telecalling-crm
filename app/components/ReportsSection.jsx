@@ -127,11 +127,10 @@ function exportRowsToCsv(filename, headers, rows) {
 }
 
 /**
- * Hierarchy rules:
- * - Admin (tenant_admin, admin, super_admin): sees all users (SV, TL, Agent, etc.)
- * - Supervisor (supervisor): sees own report + mapped TL reports (agents excluded)
- * - Team Leader (team_leader / team_lead): sees own report + mapped Agent reports
- * - Agent (agent): sees only own report
+ * Downward hierarchy visibility:
+ * - Admin (tenant_admin, admin, super_admin, etc.): sees all tenant users
+ * - Agent: sees only self
+ * - Supervisor / TL / Manager: sees self + all descendants top-to-bottom (e.g. SV -> TL -> Agent)
  */
 function resolveHierarchyVisibleUsers(allUsers = [], callerProfile = null) {
   const users = Array.isArray(allUsers) ? allUsers : [];
@@ -153,29 +152,10 @@ function resolveHierarchyVisibleUsers(allUsers = [], callerProfile = null) {
     return users.filter((u) => String(u.id) === myId);
   }
 
-  const descendants = getDescendantUserIds(users, myId);
-  descendants.add(myId);
+  const allowedIds = getDescendantUserIds(users, myId);
+  allowedIds.add(myId);
 
-  if (role === "supervisor") {
-    return users.filter((u) => {
-      const uid = String(u.id);
-      if (!descendants.has(uid)) return false;
-      const uRole = String(u.role || "").trim().toLowerCase();
-      if (uid === myId) return true;
-      return uRole !== "agent";
-    });
-  }
-
-  if (role === "team_leader" || role === "team_lead") {
-    return users.filter((u) => {
-      const uid = String(u.id);
-      if (!descendants.has(uid)) return false;
-      const uRole = String(u.role || "").trim().toLowerCase();
-      return uid === myId || uRole === "agent" || uRole === "telecaller";
-    });
-  }
-
-  return users.filter((u) => descendants.has(String(u.id)));
+  return users.filter((u) => allowedIds.has(String(u.id)));
 }
 
 export default function ReportsSection({
@@ -808,15 +788,15 @@ export default function ReportsSection({
       return `Admin View — showing all tenant hierarchy users (${visibleUsers.length} user(s))`;
     }
     if (role === "supervisor") {
-      return `Supervisor View — showing your own report and mapped Team Leaders (${visibleUsers.length} visible)`;
+      return `Supervisor View — showing your own report and downward team hierarchy (${visibleUsers.length} visible)`;
     }
     if (role === "team_leader" || role === "team_lead") {
-      return `Team Leader View — showing your own report and mapped Agents (${visibleUsers.length} visible)`;
+      return `Team Leader View — showing your own report and downward team hierarchy (${visibleUsers.length} visible)`;
     }
     if (isAgentRole) {
       return "Agent View — showing your personal call & lead report";
     }
-    return "Showing report for your hierarchy scope";
+    return "Showing report for your downward hierarchy scope";
   }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length]);
 
   const dateStamp = new Date().toISOString().slice(0, 10);
