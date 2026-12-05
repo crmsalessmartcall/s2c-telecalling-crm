@@ -43,6 +43,7 @@ export default function ProspectCallWorkspace({
   const [secondaryNumbers, setSecondaryNumbers] = useState([]);
   const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
+  const [actionChannel, setActionChannel] = useState("call");
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
   const [customFieldEdits, setCustomFieldEdits] = useState({});
@@ -91,6 +92,7 @@ export default function ProspectCallWorkspace({
     setSecondaryNumbers(existingSecondary);
     setAddingSecondaryPhone(false);
     setNewSecondaryPhoneInput("");
+    setActionChannel("call");
     setCallTargetPhone(lead.phone || "");
     setCallPlacedForLead(false);
     setCustomFieldEdits(nextEdits);
@@ -175,6 +177,7 @@ export default function ProspectCallWorkspace({
 
   function handlePlaceCall(phoneToDial) {
     if (!lead || !phoneToDial) return;
+    setActionChannel("call");
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
     onDialLead?.({ ...lead, phone: phoneToDial });
@@ -882,7 +885,26 @@ export default function ProspectCallWorkspace({
               gap: 8,
             }}
           >
-            <strong style={{ fontSize: 13, color: "#0f172a" }}>Call</strong>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 13, color: "#0f172a" }}>Call / WhatsApp</strong>
+              <select
+                aria-label="Contact channel"
+                value={actionChannel}
+                onChange={(e) => setActionChannel(e.target.value)}
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  color: "#0f172a",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                <option value="call">Option: Call</option>
+                <option value="whatsapp">Option: WhatsApp</option>
+              </select>
+            </div>
             <button
               type="button"
               onClick={() => setAddingSecondaryPhone((prev) => !prev)}
@@ -958,9 +980,12 @@ export default function ProspectCallWorkspace({
                       style={{
                         padding: "6px 14px",
                         borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
+                        border:
+                          actionChannel === "call"
+                            ? "1px solid #15803d"
+                            : "1px solid #86efac",
+                        background: actionChannel === "call" ? "#16a34a" : "#f0fdf4",
+                        color: actionChannel === "call" ? "#ffffff" : "#166534",
                         fontWeight: 700,
                         fontSize: 12.5,
                         cursor: "pointer",
@@ -1028,9 +1053,12 @@ export default function ProspectCallWorkspace({
                 style={{
                   padding: "5px 12px",
                   borderRadius: 6,
-                  border: "1px solid #15803d",
-                  background: "#16a34a",
-                  color: "#ffffff",
+                  border:
+                    actionChannel === "call"
+                      ? "1px solid #15803d"
+                      : "1px solid #86efac",
+                  background: actionChannel === "call" ? "#16a34a" : "#f0fdf4",
+                  color: actionChannel === "call" ? "#ffffff" : "#166534",
                   fontWeight: 700,
                   fontSize: 12,
                   cursor: "pointer",
@@ -1480,3 +1508,4 @@ export default function ProspectCallWorkspace({
     </section>
   );
 }
+
