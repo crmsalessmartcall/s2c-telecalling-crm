@@ -1,7 +1,7 @@
 "use client";
 
 import { exportRowsToCsv, formatClock, formatHhMmSs } from "@/app/components/reports/reportHelpers";
-
+ 
 function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inactive" }) {
   return (
     <span
