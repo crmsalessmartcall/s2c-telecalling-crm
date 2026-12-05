@@ -143,7 +143,14 @@ export default function CampaignSettingsTab({
     return () => {
       cancelled = true;
     };
-  }, [currentCampaign?.id, session?.access_token, profile?.role, selectedTenantScope, incomingFields]);
+  }, [
+    currentCampaign?.id,
+    session?.access_token,
+    profile?.role,
+    selectedTenantScope,
+    incomingFields,
+    onUpdateCampaignConfig,
+  ]);
 
   // Dispositions state
   const [primaryDispName, setPrimaryDispName] = useState("");
@@ -245,9 +252,13 @@ export default function CampaignSettingsTab({
   }
 
   function buildTemplateAuthHeaders() {
+    const effectiveTenantId =
+      profile?.role === "super_admin" && selectedTenantScope
+        ? selectedTenantScope
+        : profile?.tenant_id || "";
     return {
       ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
-      ...(profile?.tenant_id ? { "x-tenant-id": profile.tenant_id } : {}),
+      ...(effectiveTenantId ? { "x-tenant-id": effectiveTenantId } : {}),
       ...(profile?.id ? { "x-user-id": profile.id } : {}),
     };
   }
@@ -263,10 +274,11 @@ export default function CampaignSettingsTab({
     setSavingHidePhone(true);
     try {
       const checkedVal = Boolean(nextChecked);
+      const previousVal = Boolean(currentCampaign?.hide_phone_numbers);
       onPatchCampaign?.({ hide_phone_numbers: checkedVal });
 
       if (session?.access_token) {
-        await safeJsonFetch("/api/projects", {
+        const res = await safeJsonFetch("/api/projects", {
           method: "PATCH",
           headers: buildAuthHeaders(),
           body: JSON.stringify({
@@ -277,6 +289,11 @@ export default function CampaignSettingsTab({
             ...tenantPayloadExtra(),
           }),
         });
+        if (!res.ok) {
+          onPatchCampaign?.({ hide_phone_numbers: previousVal });
+          onNotify?.(res.data?.error || "Failed to update phone visibility setting.");
+          return;
+        }
       }
 
       onNotify?.(`Hide phone number ${checkedVal ? "Enabled" : "Disabled"}.`);
@@ -348,7 +365,8 @@ export default function CampaignSettingsTab({
 
   async function handleSaveDispositionEdit(e, disp) {
     e.preventDefault();
-    if (!effectiveCanManage || !disp?.id || !editingDispForm.name.trim() || !currentCampaign?.id) return;
+    if (!effectiveCanManage || !disp?.id || !editingDispForm.name.trim() || !currentCampaign?.id)
+      return;
     const updatedName = editingDispForm.name.trim();
     const updatedSecondary = editingDispForm.secondaryText
       .split(",")
@@ -524,6 +542,10 @@ export default function CampaignSettingsTab({
 
   async function handleQuickAddToField() {
     if (!effectiveCanManage) return;
+    if (hasToFieldInCampaign) {
+      onNotify?.('"To" field already exists in this campaign.');
+      return;
+    }
     await createCampaignFieldRecord({
       label: "To",
       fieldKey: "to",
@@ -548,7 +570,8 @@ export default function CampaignSettingsTab({
 
   async function handleSaveCampaignFieldEdit(e, cf) {
     e.preventDefault();
-    if (!effectiveCanManage || !cf?.id || !editingFieldForm.label.trim() || !currentCampaign?.id) return;
+    if (!effectiveCanManage || !cf?.id || !editingFieldForm.label.trim() || !currentCampaign?.id)
+      return;
     const cleanLabel = editingFieldForm.label.trim();
     const cleanKey = toKey(editingFieldForm.field_key || cleanLabel) || cf.field_key;
     const parsedOptions = ["select", "radio"].includes(editingFieldForm.field_type)
@@ -628,7 +651,7 @@ export default function CampaignSettingsTab({
 
     if (session?.access_token) {
       for (const uf of updatedFields) {
-        await safeJsonFetch("/api/call-config", {
+        const res = await safeJsonFetch("/api/call-config", {
           method: "PATCH",
           headers: buildAuthHeaders(),
           body: JSON.stringify({
@@ -641,6 +664,10 @@ export default function CampaignSettingsTab({
             ...tenantPayloadExtra(),
           }),
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || `Failed to save flags for "${uf.label}".`);
+          return;
+        }
       }
     }
 
@@ -928,7 +955,7 @@ export default function CampaignSettingsTab({
     );
 
     if (session?.access_token) {
-      await safeJsonFetch("/api/leads", {
+      const res = await safeJsonFetch("/api/leads", {
         method: "POST",
         headers: buildAuthHeaders(),
         body: JSON.stringify({
@@ -947,6 +974,10 @@ export default function CampaignSettingsTab({
           ...tenantPayloadExtra(),
         }),
       });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || `Failed to submit "${activeForm.name}".`);
+        return;
+      }
     }
 
     setFormValues({ customer_name: "", phone: "", dynamic: {} });
