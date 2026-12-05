@@ -1,2482 +1,1433 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { safeJsonFetch } from "@/lib/crmHelpers";
+import { parseCsvRows, safeJsonFetch } from "@/lib/crmHelpers";
+import {
+  buildLeadCsvSample,
+  getTenantSampleUserIds,
+} from "@/lib/leadSampleHelpers";
 
-const CALL_ALLOWED_ROLES = new Set([
-  "supervisor",
-  "sv",
-  "team_leader",
-  "team_lead",
-  "tl",
-  "agent",
-  "telecaller",
-]);
-
-function canRoleMakePendingCalls(role) {
-  const normalized = String(role || "").trim().toLowerCase();
-  return CALL_ALLOWED_ROLES.has(normalized);
-}
-
-function getCustomFields(lead) {
-  return lead?.custom_fields && typeof lead.custom_fields === "object"
-    ? lead.custom_fields
-    : {};
-}
-
-function getSecondaryDisposition(lead) {
-  const cf = getCustomFields(lead);
-  return (
-    lead?.secondary_disposition ||
-    lead?.sub_disposition ||
-    cf?.secondary_disposition ||
-    cf?.sub_disposition ||
-    ""
-  );
-}
-
-function extractSecondaryOptions(disp) {
-  const raw = Array.isArray(disp?.secondary_options)
-    ? disp.secondary_options
-    : Array.isArray(disp?.sub_dispositions)
-    ? disp.sub_dispositions
-    : typeof disp?.secondary_options === "string"
-    ? disp.secondary_options.split(",")
-    : typeof disp?.sub_dispositions === "string"
-    ? disp.sub_dispositions.split(",")
-    : [];
-  return raw.map((s) => String(s || "").trim()).filter(Boolean);
-}
-
-function getSavedFormDataMap(lead) {
-  const cf = getCustomFields(lead);
-  if (cf.call_form_data && typeof cf.call_form_data === "object") {
-    return cf.call_form_data;
-  }
-  if (cf.form_responses && typeof cf.form_responses === "object") {
-    return cf.form_responses;
-  }
-  return {};
-}
-
-function getUploadTypeLabel(lead) {
-  const cf = getCustomFields(lead);
-  const raw = String(
-    lead?.upload_type ||
-      lead?.ingestion_type ||
-      lead?.entry_type ||
-      cf?.upload_type ||
-      cf?.ingestion_type ||
-      cf?.entry_type ||
-      lead?.source ||
-      ""
-  )
+function toKey(raw) {
+  return String(raw || "")
     .trim()
-    .toLowerCase();
-
-  if (
-    raw.includes("api") ||
-    raw.includes("webhook") ||
-    raw.includes("ingest") ||
-    raw.includes("rest")
-  ) {
-    return "API";
-  }
-  if (
-    raw.includes("csv") ||
-    raw.includes("excel") ||
-    raw.includes("xls") ||
-    raw.includes("xlsx") ||
-    raw.includes("file") ||
-    raw.includes("upload") ||
-    raw.includes("bulk")
-  ) {
-    return "CSV";
-  }
-  if (raw.includes("manual") || raw.includes("ui") || raw.includes("form")) {
-    return "Manual";
-  }
-  return raw ? raw.toUpperCase() : "Manual";
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
 }
 
-function formatCreatedDateTime(lead) {
-  const raw =
-    lead?.created_at ||
-    lead?.createdAt ||
-    getCustomFields(lead)?.created_at ||
-    "";
-  if (!raw) return "—";
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return String(raw);
-  return parsed.toLocaleString();
-}
-
-function formatFollowUpLabel(lead) {
-  if (!lead?.follow_up_at) return "";
-  const d = new Date(lead.follow_up_at);
-  if (Number.isNaN(d.getTime())) return String(lead.follow_up_at);
-  return d.toLocaleString();
-}
-
-function toLocalDateTimeInputValue(dateOrMs = Date.now()) {
-  const d = new Date(dateOrMs);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
-}
-
-function dispositionNeedsFollowUp(dispObj, dispName) {
-  if (dispObj && typeof dispObj.requires_followup === "boolean") {
-    return dispObj.requires_followup;
+function escapeCsvCell(val) {
+  const str = val === null || val === undefined ? "" : String(val);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
   }
-  const lower = String(dispName || "").toLowerCase();
-  return (
-    lower.includes("follow") ||
-    lower.includes("call back") ||
-    lower.includes("callback")
+  return str;
+}
+
+function getDigits(val) {
+  return String(val || "").replace(/\D/g, "");
+}
+
+function buildDefaultTwoLeadPayload(teamUsers = []) {
+  const { firstUserId, secondUserId } = getTenantSampleUserIds(teamUsers);
+  return JSON.stringify(
+    {
+      leads: [
+        {
+          name: "Rahul Sharma",
+          phone: "9876543210",
+          email: "rahul@example.com",
+          serial_number: "SN-1001",
+          user_id: firstUserId,
+        },
+        {
+          name: "Priya Nair",
+          phone: "9876543211",
+          email: "priya@example.com",
+          serial_number: "SN-1002",
+          user_id: secondUserId,
+        },
+      ],
+    },
+    null,
+    2
   );
 }
 
-function getInteractionHistory(lead) {
-  const cf = getCustomFields(lead);
-  const rawList = Array.isArray(lead?.call_history)
-    ? lead.call_history
-    : Array.isArray(lead?.interactions)
-    ? lead.interactions
-    : Array.isArray(cf?.call_history)
-    ? cf.call_history
-    : [];
+function extractComparableRecord(rowObj, uniqueKey) {
+  const cf =
+    rowObj.custom_fields && typeof rowObj.custom_fields === "object"
+      ? rowObj.custom_fields
+      : {};
+  const payload = {
+    name: String(rowObj.name || "").trim(),
+    phone: getDigits(rowObj.phone) || String(rowObj.phone || "").trim(),
+    email: String(rowObj.email || "").trim().toLowerCase(),
+    notes: String(rowObj.notes || "").trim(),
+    user_id: String(rowObj.user_id || "").trim(),
+    custom_fields: cf,
+  };
+  const uniqueVal =
+    uniqueKey === "phone"
+      ? getDigits(rowObj.phone)
+      : uniqueKey === "email"
+      ? String(rowObj.email || "").trim().toLowerCase()
+      : uniqueKey === "name"
+      ? String(rowObj.name || "").trim().toLowerCase()
+      : String(rowObj[uniqueKey] ?? cf[uniqueKey] ?? "")
+          .trim()
+          .toLowerCase();
 
-  if (rawList.length > 0) {
-    return rawList.map((entry, idx) => ({
-      id: entry?.id || `hist-${idx}`,
-      timestamp: entry?.timestamp || entry?.called_at || entry?.created_at || "",
-      disposition: entry?.disposition || "—",
-      secondaryDisposition:
-        entry?.secondary_disposition || entry?.sub_disposition || "",
-      comment: entry?.comment || entry?.remark || entry?.notes || "—",
-      duration: entry?.duration || entry?.call_duration || "—",
-      details: entry?.details || entry?.info || "",
-    }));
-  }
-
-  if (lead?.last_called_at || lead?.disposition || lead?.notes) {
-    return [
-      {
-        id: `hist-latest-${lead?.id || "0"}`,
-        timestamp: lead.last_called_at || lead.updated_at || "",
-        disposition: lead.disposition || "—",
-        secondaryDisposition: getSecondaryDisposition(lead),
-        comment: lead.notes || cf?.remark || "—",
-        duration: lead.call_duration || cf?.call_duration || "—",
-        details: cf?.call_details || "",
-      },
-    ];
-  }
-
-  return [];
+  return {
+    uniqueVal,
+    signature: JSON.stringify(payload),
+    payload,
+  };
 }
 
-function maskPhone(phone) {
-  const raw = String(phone || "");
-  if (!raw) return "—";
-  const digits = raw.replace(/\D/g, "");
-  if (digits.length <= 4) return "****";
-  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+function normalizeDbLog(row) {
+  return {
+    id: row.id,
+    fileName: row.file_name || row.fileName || "upload.csv",
+    uploadedByName: row.uploaded_by_name || row.uploadedByName || "Unknown",
+    uploadedByRole: row.uploaded_by_role || row.uploadedByRole || "staff",
+    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
+    status: row.status || "Imported",
+    uniqueKey: row.unique_key || row.uniqueKey || "phone",
+    headers: Array.isArray(row.headers) ? row.headers : [],
+    rawRows: Array.isArray(row.raw_rows) ? row.raw_rows : row.rawRows || [],
+    columnMapping:
+      row.column_mapping && typeof row.column_mapping === "object"
+        ? row.column_mapping
+        : row.columnMapping || {},
+    summary:
+      row.summary && typeof row.summary === "object"
+        ? row.summary
+        : { total: 0, created: 0, updated: 0, errors: 0, noChange: 0 },
+    rows: Array.isArray(row.rows) ? row.rows : [],
+  };
 }
 
-function isClosedOrCompletedLead(lead, nowMs = Date.now()) {
-  if (!lead) return true;
-  if (lead?.is_deleted === true || lead?.is_closed === true) return true;
-  if (lead?.follow_up_at) {
-    const fuMs = new Date(lead.follow_up_at).getTime();
-    if (!Number.isNaN(fuMs) && fuMs > nowMs) return true;
-  }
-  const st = String(lead?.status || "").trim().toLowerCase();
-  if (
-    ["closed", "converted", "completed", "won", "lost", "archived", "deleted"].includes(
-      st
-    )
-  ) {
-    return true;
-  }
-  const disp = String(lead?.disposition || "").trim().toLowerCase();
-  return disp === "close" || disp === "closed";
-}
+const fieldLabelStyle = {
+  display: "grid",
+  gap: 5,
+  fontSize: 12,
+  fontWeight: 700,
+  color: "#334155",
+};
 
-function isFollowUpLead(lead) {
-  if (!lead) return false;
-  const st = String(lead.status || "").toLowerCase();
-  const disp = String(lead.disposition || "").toLowerCase();
-  return (
-    Boolean(lead.follow_up_at) ||
-    st === "follow_up" ||
-    disp.includes("call back") ||
-    disp.includes("callback")
-  );
-}
+const fieldInputStyle = {
+  width: "100%",
+  padding: "9px 11px",
+  borderRadius: 8,
+  border: "1px solid #cbd5e1",
+  background: "#f8fafc",
+  color: "#0f172a",
+  fontSize: 13,
+  fontWeight: 500,
+  boxSizing: "border-box",
+};
 
-function isFreshUnattendedLead(lead) {
-  if (!lead) return false;
-  if (isFollowUpLead(lead)) return false;
-  const st = String(lead.status || "new").toLowerCase();
-  const hasCalledAt = Boolean(lead.last_called_at);
-  return !hasCalledAt && !lead.disposition && st === "new";
-}
-
-function isPendingCallLead(lead, nowMs = Date.now()) {
-  if (!lead || isClosedOrCompletedLead(lead, nowMs)) return false;
-  return true;
-}
-
-function sortContinuousQueue(list, currentUserId, nowMs) {
-  return [...list].sort((a, b) => {
-    const aAssignedToMe =
-      currentUserId && String(a?.assigned_to || "") === String(currentUserId) ? 0 : 1;
-    const bAssignedToMe =
-      currentUserId && String(b?.assigned_to || "") === String(currentUserId) ? 0 : 1;
-    if (aAssignedToMe !== bAssignedToMe) return aAssignedToMe - bAssignedToMe;
-
-    const aOverdue =
-      a?.follow_up_at && new Date(a.follow_up_at).getTime() <= nowMs ? 0 : 1;
-    const bOverdue =
-      b?.follow_up_at && new Date(b.follow_up_at).getTime() <= nowMs ? 0 : 1;
-    if (aOverdue !== bOverdue) return aOverdue - bOverdue;
-
-    const aFu = a?.follow_up_at
-      ? new Date(a.follow_up_at).getTime()
-      : Number.POSITIVE_INFINITY;
-    const bFu = b?.follow_up_at
-      ? new Date(b.follow_up_at).getTime()
-      : Number.POSITIVE_INFINITY;
-    if (aFu !== bFu) return aFu - bFu;
-
-    const aCreated = a?.created_at ? new Date(a.created_at).getTime() : 0;
-    const bCreated = b?.created_at ? new Date(b.created_at).getTime() : 0;
-    return aCreated - bCreated;
-  });
-}
-
-export default function CampaignPendingCallsTab({
+export default function CampaignProspectsTab({
   session,
   profile,
   selectedTenantScope,
   campaign,
   teamUsers = [],
   callFields = [],
-  dispositions = [],
-  forms = [],
   campaignLeads = [],
-  pendingCallLeads,
-  onAllocateLeadToUser,
   isAgent,
-  hidePhoneNumbers = false,
   onReloadAll,
   onNotify,
-  onDialLead,
-  onPatchLeads,
 }) {
-  const canCall = useMemo(() => canRoleMakePendingCalls(profile?.role), [profile?.role]);
+  const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
 
-  const isAgentLike =
-    Boolean(isAgent) ||
-    ["agent", "telecaller"].includes(String(profile?.role || "").toLowerCase());
+  const canDeleteImportLog = [
+    "super_admin",
+    "admin",
+    "tenant_admin",
+  ].includes(profile?.role);
 
-  const canEditPrimaryPhone =
-    !isAgentLike &&
-    !hidePhoneNumbers &&
-    ["supervisor", "sv", "team_leader", "team_lead", "tl"].includes(
-      String(profile?.role || "").toLowerCase()
-    );
+  const [leadForm, setLeadForm] = useState({
+    name: "",
+    phone: "",
+    email: "",
+    notes: "",
+    assigned_to: "",
+    custom_fields: {},
+  });
 
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const [queueFilter, setQueueFilter] = useState("all");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [selectedAssigneeFilter, setSelectedAssigneeFilter] = useState("all");
-  const [selectedDispositionFilter, setSelectedDispositionFilter] = useState("all");
-  const [selectedUploadTypeFilter, setSelectedUploadTypeFilter] = useState("all");
-  const [customFieldFilters, setCustomFieldFilters] = useState({});
+  const [activeFileName, setActiveFileName] = useState("");
+  const [activeBatchId, setActiveBatchId] = useState(null);
+  const [csvHeaders, setCsvHeaders] = useState([]);
+  const [csvRawRows, setCsvRawRows] = useState([]);
+  const [columnMapping, setColumnMapping] = useState({});
+  const [uniqueFieldKey, setUniqueFieldKey] = useState("phone");
+  const [importingRows, setImportingRows] = useState(false);
 
-  const [sessionActive, setSessionActive] = useState(false);
-  const [activeCallLeadId, setActiveCallLeadId] = useState(null);
-  const [hydratedLeadId, setHydratedLeadId] = useState(null);
+  const [importLogs, setImportLogs] = useState([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [selectedLogId, setSelectedLogId] = useState(null);
+  const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
 
-  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
-
-  const [leadNameVal, setLeadNameVal] = useState("");
-  const [editingName, setEditingName] = useState(false);
-  const [primaryPhoneVal, setPrimaryPhoneVal] = useState("");
-  const [editingPrimaryPhone, setEditingPrimaryPhone] = useState(false);
-  const [secondaryNumbers, setSecondaryNumbers] = useState([]);
-  const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
-  const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
-  const [callTargetPhone, setCallTargetPhone] = useState("");
-  const [callPlacedForLead, setCallPlacedForLead] = useState(false);
-
-  const [customFieldEdits, setCustomFieldEdits] = useState({});
-  const [editingFieldKeys, setEditingFieldKeys] = useState({});
-  const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
-
-  const [selectedDisposition, setSelectedDisposition] = useState("");
-  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
-  const [followUpDateTime, setFollowUpDateTime] = useState("");
-  const [remark, setRemark] = useState("");
-  const [dynamicFormValues, setDynamicFormValues] = useState({});
-  const [validationError, setValidationError] = useState("");
-  const [savingCall, setSavingCall] = useState(false);
+  const [apiSamplePayload, setApiSamplePayload] = useState(() =>
+    buildDefaultTwoLeadPayload(teamUsers)
+  );
+  const [apiPayloadCustomized, setApiPayloadCustomized] = useState(false);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowTick(Date.now());
-    }, 5000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!apiPayloadCustomized) {
+      setApiSamplePayload(buildDefaultTwoLeadPayload(teamUsers));
+    }
+  }, [teamUsers, campaign?.id, apiPayloadCustomized]);
 
-  const minAllowedFollowUpInput = useMemo(
-    () => toLocalDateTimeInputValue(nowTick),
-    [nowTick]
-  );
+  const loadImportLogsFromDb = useCallback(async () => {
+    if (!session?.access_token || !campaign?.id) return;
+    setLoadingLogs(true);
+    try {
+      const res = await safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+        {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        }
+      );
+      if (res.ok && Array.isArray(res.data?.logs)) {
+        setImportLogs(res.data.logs.map(normalizeDbLog));
+      }
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, [session?.access_token, campaign?.id]);
 
-  const campaignDispositions = useMemo(() => {
-    const list = [];
-    const seen = new Set();
-    for (const d of dispositions || []) {
-      const name =
-        typeof d === "string" ? d.trim() : String(d?.name || "").trim();
-      if (name && !seen.has(name.toLowerCase())) {
-        seen.add(name.toLowerCase());
-        list.push({
-          name,
-          requires_followup: Boolean(d?.requires_followup),
-          secondary_options: extractSecondaryOptions(d),
+  useEffect(() => {
+    loadImportLogsFromDb();
+  }, [loadImportLogsFromDb]);
+
+  const uniqueKeyOptions = useMemo(() => {
+    const base = [
+      { key: "phone", label: "Phone Number (phone)" },
+      { key: "email", label: "Email (email)" },
+      { key: "name", label: "Customer Name (name)" },
+      { key: "serial_number", label: "Serial Number (serial_number)" },
+    ];
+    const seen = new Set(base.map((o) => o.key));
+    for (const cf of callFields || []) {
+      if (cf?.field_key && !seen.has(cf.field_key)) {
+        seen.add(cf.field_key);
+        base.push({
+          key: cf.field_key,
+          label: `${cf.label || cf.field_key} (${cf.field_key})`,
         });
       }
     }
-    return list;
-  }, [dispositions]);
-
-  const displayedCustomFields = useMemo(() => {
-    return (callFields || []).filter((cf) => cf?.is_displayed !== false);
+    return base;
   }, [callFields]);
 
-  const allPendingLeads = useMemo(() => {
-    const sourceList = Array.isArray(pendingCallLeads)
-      ? pendingCallLeads
-      : campaignLeads;
-    return (sourceList || []).filter((lead) => {
-      if (!lead || lead.is_deleted) return false;
-      if (
-        isAgentLike &&
-        profile?.id &&
-        lead.assigned_to &&
-        String(lead.assigned_to) !== String(profile.id)
-      ) {
-        return false;
+  const selectedLog = useMemo(
+    () => importLogs.find((item) => item.id === selectedLogId) || null,
+    [importLogs, selectedLogId]
+  );
+
+  const errorRowsInSelectedLog = useMemo(() => {
+    if (!selectedLog || !Array.isArray(selectedLog.rows)) return [];
+    return selectedLog.rows.filter((r) => r.status === "Error");
+  }, [selectedLog]);
+
+  function buildAutoMapping(headers = []) {
+    const stdMap = {
+      name: "std:name",
+      customer_name: "std:name",
+      full_name: "std:name",
+      first_name: "std:name",
+      phone: "std:phone",
+      customer_number: "std:phone",
+      mobile: "std:phone",
+      mobile_phone: "std:phone",
+      email: "std:email",
+      notes: "std:notes",
+      remark: "std:notes",
+      user_id: "std:user_id",
+      userid: "std:user_id",
+      agent_user_id: "std:user_id",
+      handler: "std:user_id",
+    };
+    const fieldKeys = new Set((callFields || []).map((f) => f.field_key));
+    const nextMap = {};
+    for (const h of headers) {
+      const k = toKey(h);
+      if (stdMap[k]) nextMap[h] = { target: stdMap[k], newFieldName: h };
+      else if (fieldKeys.has(k)) nextMap[h] = { target: `custom:${k}`, newFieldName: h };
+      else nextMap[h] = { target: "new_field", newFieldName: h };
+    }
+    return nextMap;
+  }
+
+  async function saveImportLogToDb(payload) {
+    if (!session?.access_token || !campaign?.id) return null;
+    const res = await safeJsonFetch(
+      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          ...payload,
+          tenant_id:
+            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+        }),
       }
-      return isPendingCallLead(lead, nowTick);
-    });
-  }, [pendingCallLeads, campaignLeads, isAgentLike, profile?.id, nowTick]);
+    );
+    if (res.ok && res.data?.log) {
+      return normalizeDbLog(res.data.log);
+    }
+    return null;
+  }
 
-  const counts = useMemo(() => {
-    let followUps = 0;
-    let overdue = 0;
-    let fresh = 0;
-    let unassignedFresh = 0;
+  function handleCsvFileChange(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const parsed = parseCsvRows(String(reader.result || ""));
+      const nextMap = buildAutoMapping(parsed.headers);
+      const batchId = `staged_${Date.now()}`;
 
-    for (const l of allPendingLeads) {
-      if (isFollowUpLead(l)) {
-        followUps += 1;
-        if (l.follow_up_at && new Date(l.follow_up_at).getTime() <= nowTick) {
-          overdue += 1;
+      setActiveFileName(file.name);
+      setActiveBatchId(batchId);
+      setCsvHeaders(parsed.headers);
+      setCsvRawRows(parsed.rows);
+      setColumnMapping(nextMap);
+      setSelectedLogId(batchId);
+      setSelectedErrorRowNums([]);
+
+      const pendingEntry = {
+        id: batchId,
+        fileName: file.name,
+        uploadedByName: profile?.full_name || profile?.email || "User",
+        uploadedByRole: profile?.role || "staff",
+        createdAt: new Date().toISOString(),
+        status: "Pending Mapping",
+        uniqueKey: uniqueFieldKey,
+        headers: parsed.headers,
+        rawRows: parsed.rows,
+        columnMapping: nextMap,
+        summary: {
+          total: parsed.rows.length,
+          created: 0,
+          updated: 0,
+          errors: 0,
+          noChange: 0,
+        },
+        rows: [],
+      };
+      setImportLogs((prev) => [
+        pendingEntry,
+        ...prev.filter((item) => item.status !== "Pending Mapping"),
+      ]);
+      onNotify?.(
+        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import.`
+      );
+    };
+    reader.readAsText(file);
+  }
+
+  function handleCancelStagedUpload() {
+    setImportLogs((prev) => prev.filter((item) => item.id !== activeBatchId));
+    setActiveFileName("");
+    setActiveBatchId(null);
+    setCsvHeaders([]);
+    setCsvRawRows([]);
+    setColumnMapping({});
+    setSelectedLogId(null);
+    setSelectedErrorRowNums([]);
+  }
+
+  function handleSelectPreviousImport(entry) {
+    setSelectedLogId(entry.id);
+    setSelectedErrorRowNums([]);
+    if (entry.status === "Pending Mapping") {
+      setActiveFileName(entry.fileName);
+      setActiveBatchId(entry.id);
+      setCsvHeaders(entry.headers || []);
+      setCsvRawRows(entry.rawRows || []);
+      setColumnMapping(entry.columnMapping || buildAutoMapping(entry.headers || []));
+      if (entry.uniqueKey) setUniqueFieldKey(entry.uniqueKey);
+    }
+  }
+
+  async function handleDeleteImportLog(entryId) {
+    if (!canDeleteImportLog || !campaign?.id) return;
+    if (String(entryId).startsWith("staged_")) {
+      setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
+      return;
+    }
+
+    if (session?.access_token) {
+      const res = await safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs?log_id=${encodeURIComponent(
+          entryId
+        )}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${session.access_token}` },
         }
-      } else if (isFreshUnattendedLead(l)) {
-        fresh += 1;
-        if (!l.assigned_to) {
-          unassignedFresh += 1;
-        }
+      );
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to delete import log.");
+        return;
       }
     }
 
-    return {
-      total: allPendingLeads.length,
-      followUps,
-      overdue,
-      fresh,
-      unassignedFresh,
-    };
-  }, [allPendingLeads, nowTick]);
+    setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
+    if (selectedLogId === entryId) {
+      setSelectedLogId(null);
+      setSelectedErrorRowNums([]);
+    }
+    onNotify?.("Deleted import log from database.");
+  }
 
-  const filteredSessionLeads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const activeCfEntries = Object.entries(customFieldFilters).filter(
-      ([, v]) => String(v || "").trim() !== ""
-    );
-
-    const list = allPendingLeads.filter((lead) => {
-      if (queueFilter === "follow_up" && !isFollowUpLead(lead)) return false;
-      if (queueFilter === "fresh" && !isFreshUnattendedLead(lead)) return false;
-      if (queueFilter === "overdue") {
-        if (!lead.follow_up_at || new Date(lead.follow_up_at).getTime() > nowTick) {
-          return false;
-        }
-      }
-      if (selectedAssigneeFilter !== "all") {
-        if (selectedAssigneeFilter === "__unassigned__" && lead.assigned_to) {
-          return false;
-        }
-        if (
-          selectedAssigneeFilter !== "__unassigned__" &&
-          String(lead.assigned_to || "") !== String(selectedAssigneeFilter)
-        ) {
-          return false;
-        }
-      }
-      if (selectedDispositionFilter !== "all") {
-        if (
-          selectedDispositionFilter === "__none__" &&
-          String(lead.disposition || "").trim()
-        ) {
-          return false;
-        }
-        if (
-          selectedDispositionFilter !== "__none__" &&
-          String(lead.disposition || "").toLowerCase() !==
-            selectedDispositionFilter.toLowerCase()
-        ) {
-          return false;
-        }
-      }
-      if (selectedUploadTypeFilter !== "all") {
-        if (getUploadTypeLabel(lead) !== selectedUploadTypeFilter) return false;
-      }
-      if (activeCfEntries.length > 0) {
-        const cf = getCustomFields(lead);
-        for (const [key, filterVal] of activeCfEntries) {
-          const rawLeadVal =
-            key in lead && lead[key] !== undefined && lead[key] !== null
-              ? lead[key]
-              : cf[key] ?? "";
-          if (
-            !String(rawLeadVal || "")
-              .toLowerCase()
-              .includes(String(filterVal).trim().toLowerCase())
-          ) {
-            return false;
+  async function handleImportCsv(e) {
+    e.preventDefault();
+    if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
+    setImportingRows(true);
+    try {
+      const newFields = [];
+      for (const h of csvHeaders) {
+        const entry = columnMapping[h];
+        if (entry?.target === "new_field") {
+          const cleanKey = toKey(entry.newFieldName || h);
+          if (cleanKey) {
+            newFields.push({
+              field_key: cleanKey,
+              label: String(entry.newFieldName || h).trim(),
+              field_type: "text",
+            });
           }
         }
       }
-      if (q) {
-        const nameMatch = String(lead.name || "").toLowerCase().includes(q);
-        const phoneMatch = hidePhoneNumbers
-          ? false
-          : String(lead.phone || "").toLowerCase().includes(q);
-        const dispMatch = String(lead.disposition || "").toLowerCase().includes(q);
-        const secDispMatch = String(getSecondaryDisposition(lead) || "")
-          .toLowerCase()
-          .includes(q);
-        if (!nameMatch && !phoneMatch && !dispMatch && !secDispMatch) {
-          return false;
+
+      const mappedRows = csvRawRows.map((rawRow, idx) => {
+        const rowObj = {
+          _row_number: idx + 1,
+          _raw: rawRow,
+          custom_fields: {},
+        };
+        for (const h of csvHeaders) {
+          const val = rawRow[h];
+          const entry = columnMapping[h] || { target: "ignore" };
+          if (entry.target === "ignore") continue;
+          if (entry.target.startsWith("std:")) {
+            rowObj[entry.target.replace("std:", "")] = val;
+          } else if (entry.target.startsWith("custom:")) {
+            const cKey = entry.target.replace("custom:", "");
+            if (val !== "") rowObj.custom_fields[cKey] = val;
+          } else if (entry.target === "new_field") {
+            const nKey = toKey(entry.newFieldName || h);
+            if (nKey && val !== "") rowObj.custom_fields[nKey] = val;
+          }
+        }
+        return rowObj;
+      });
+
+      const existingByUnique = new Map();
+      for (const existing of campaignLeads || []) {
+        const exComp = extractComparableRecord(existing, uniqueFieldKey);
+        if (exComp.uniqueVal && !existingByUnique.has(exComp.uniqueVal)) {
+          existingByUnique.set(exComp.uniqueVal, existing);
         }
       }
-      return true;
-    });
 
-    return sortContinuousQueue(list, isAgentLike ? profile?.id : null, nowTick);
-  }, [
-    allPendingLeads,
-    queueFilter,
-    nowTick,
-    selectedAssigneeFilter,
-    selectedDispositionFilter,
-    selectedUploadTypeFilter,
-    customFieldFilters,
-    searchQuery,
-    hidePhoneNumbers,
-    isAgentLike,
-    profile?.id,
-  ]);
+      const validRowsToSend = [];
+      const rowAuditList = [];
+      let createdCount = 0;
+      let updatedCount = 0;
+      let noChangeCount = 0;
+      let errorCount = 0;
 
-  const activeCallLead = useMemo(() => {
-    if (!activeCallLeadId) return null;
-    return (
-      filteredSessionLeads.find((l) => l.id === activeCallLeadId) ||
-      allPendingLeads.find((l) => l.id === activeCallLeadId) ||
-      null
-    );
-  }, [activeCallLeadId, filteredSessionLeads, allPendingLeads]);
+      for (const r of mappedRows) {
+        const rawPhone = String(r.phone || "").trim();
+        const phoneDigits = getDigits(rawPhone);
+        const comp = extractComparableRecord(r, uniqueFieldKey);
+        const hasName = Boolean(String(r.name || "").trim());
 
-  const hydrateLeadWorkspace = useCallback(
-    (lead) => {
-      if (!lead) return;
-      const cf = getCustomFields(lead);
-      const savedFormData = getSavedFormDataMap(lead);
-      const nextEdits = {};
-      for (const item of displayedCustomFields) {
-        const key = item.field_key || item.key;
-        if (key) {
-          nextEdits[key] =
-            key in lead && lead[key] !== undefined && lead[key] !== null
-              ? lead[key]
-              : cf[key] ?? "";
+        if ((rawPhone || uniqueFieldKey === "phone") && phoneDigits.length !== 10) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: rawPhone,
+            email: r.email || "",
+            status: "Error",
+            errorReason: `Invalid phone "${rawPhone || "empty"}" (${phoneDigits.length} digits; must be 10 digits).`,
+          });
+          continue;
+        }
+
+        if (!comp.uniqueVal) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: rawPhone,
+            email: r.email || "",
+            status: "Error",
+            errorReason: `Missing unique value for "${uniqueFieldKey}".`,
+          });
+          continue;
+        }
+
+        if (!hasName && phoneDigits.length !== 10) {
+          errorCount += 1;
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: rawPhone,
+            email: r.email || "",
+            status: "Error",
+            errorReason: "Customer name or valid 10-digit phone is required.",
+          });
+          continue;
+        }
+
+        const matchedLead = existingByUnique.get(comp.uniqueVal);
+        if (!matchedLead) {
+          createdCount += 1;
+          validRowsToSend.push(r);
+          rowAuditList.push({
+            rowNumber: r._row_number,
+            raw: r._raw,
+            name: r.name || "",
+            phone: rawPhone,
+            email: r.email || "",
+            status: "Created",
+            errorReason: "",
+          });
+        } else {
+          const prevComp = extractComparableRecord(matchedLead, uniqueFieldKey);
+          if (prevComp.signature === comp.signature) {
+            noChangeCount += 1;
+            rowAuditList.push({
+              rowNumber: r._row_number,
+              raw: r._raw,
+              name: r.name || matchedLead.name || "",
+              phone: rawPhone || matchedLead.phone || "",
+              email: r.email || matchedLead.email || "",
+              status: "No Change",
+              errorReason: "",
+            });
+          } else {
+            updatedCount += 1;
+            validRowsToSend.push(r);
+            rowAuditList.push({
+              rowNumber: r._row_number,
+              raw: r._raw,
+              name: r.name || matchedLead.name || "",
+              phone: rawPhone || matchedLead.phone || "",
+              email: r.email || matchedLead.email || "",
+              status: "Updated",
+              errorReason: "",
+            });
+          }
         }
       }
-      const existingSecondary = Array.isArray(lead.secondary_phones)
-        ? lead.secondary_phones
-        : Array.isArray(cf.secondary_phones)
-        ? cf.secondary_phones
-        : [];
 
-      setProspectDetailsOpen(false);
-      setActiveCallLeadId(lead.id);
-      setHydratedLeadId(lead.id);
-      setLeadNameVal(lead.name || "");
-      setEditingName(false);
-      setPrimaryPhoneVal(lead.phone || "");
-      setEditingPrimaryPhone(false);
-      setSecondaryNumbers(existingSecondary);
-      setAddingSecondaryPhone(false);
-      setNewSecondaryPhoneInput("");
-      setCallTargetPhone(lead.phone || "");
-      setCallPlacedForLead(false);
-      setCustomFieldEdits(nextEdits);
-      setEditingFieldKeys({});
-      setExpandedHistoryIds({});
-
-      const matchedDispObj =
-        campaignDispositions.find(
-          (d) =>
-            d.name.toLowerCase() === String(lead.disposition || "").toLowerCase()
-        ) || null;
-      const initialDisp = matchedDispObj ? matchedDispObj.name : "";
-      setSelectedDisposition(initialDisp);
-
-      const savedSec = String(getSecondaryDisposition(lead) || "");
-      const availableSec = extractSecondaryOptions(matchedDispObj);
-      setSelectedSecondaryDisposition(
-        availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
-      );
-
-      const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
-      const existingFuInput = lead.follow_up_at
-        ? toLocalDateTimeInputValue(lead.follow_up_at)
-        : "";
-      const nowInput = toLocalDateTimeInputValue(Date.now());
-      if (needsFu) {
-        setFollowUpDateTime(
-          existingFuInput && existingFuInput >= nowInput
-            ? existingFuInput
-            : nowInput
-        );
-      } else {
-        setFollowUpDateTime(existingFuInput || "");
-      }
-
-      setRemark(String(cf.remark || lead.notes || ""));
-      setDynamicFormValues(savedFormData);
-      setValidationError("");
-    },
-    [displayedCustomFields, campaignDispositions]
-  );
-
-  const ensureAgentAllocationIfNeeded = useCallback(
-    async (lead) => {
-      if (!lead || !isAgentLike || !profile?.id) return lead;
-      if (lead.assigned_to && String(lead.assigned_to) === String(profile.id)) {
-        return lead;
-      }
-      if (onAllocateLeadToUser) {
-        return onAllocateLeadToUser(lead, { silentReload: true });
-      }
-      const patched = { ...lead, assigned_to: profile.id };
-      onPatchLeads?.([lead.id], { assigned_to: profile.id });
-      if (session?.access_token) {
-        await safeJsonFetch("/api/leads", {
-          method: "PATCH",
+      if (validRowsToSend.length > 0) {
+        const res = await safeJsonFetch("/api/leads/upload", {
+          method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${session.access_token}`,
           },
           body: JSON.stringify({
-            id: lead.id,
-            lead_ids: [lead.id],
-            assigned_to: profile.id,
+            project_id: campaign.id,
+            tenant_id:
+              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            unique_field: uniqueFieldKey,
+            new_fields: newFields,
+            rows: validRowsToSend.map(({ _raw, ...rest }) => rest),
           }),
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "CSV import failed.");
+          return;
+        }
       }
-      return patched;
-    },
-    [isAgentLike, profile?.id, onAllocateLeadToUser, onPatchLeads, session?.access_token]
-  );
 
-  function exitCallingSession() {
-    setSessionActive(false);
-    setActiveCallLeadId(null);
-    setHydratedLeadId(null);
-    setValidationError("");
+      const fileName =
+        activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
+      const summaryObj = {
+        total: mappedRows.length,
+        created: createdCount,
+        updated: updatedCount,
+        errors: errorCount,
+        noChange: noChangeCount,
+      };
+
+      const savedDbLog = await saveImportLogToDb({
+        file_name: fileName,
+        status: "Imported",
+        unique_key: uniqueFieldKey,
+        summary: summaryObj,
+        rows: rowAuditList,
+        headers: csvHeaders,
+        raw_rows: csvRawRows,
+        column_mapping: columnMapping,
+      });
+
+      const completedEntry = savedDbLog || {
+        id: `imp_${Date.now()}`,
+        fileName,
+        uploadedByName: profile?.full_name || profile?.email || "User",
+        uploadedByRole: profile?.role || "staff",
+        createdAt: new Date().toISOString(),
+        status: "Imported",
+        uniqueKey: uniqueFieldKey,
+        headers: csvHeaders,
+        rawRows: csvRawRows,
+        columnMapping,
+        summary: summaryObj,
+        rows: rowAuditList,
+      };
+
+      setImportLogs((prev) => [
+        completedEntry,
+        ...prev.filter((item) => item.id !== activeBatchId),
+      ]);
+      setSelectedLogId(completedEntry.id);
+      setSelectedErrorRowNums(
+        rowAuditList.filter((r) => r.status === "Error").map((r) => r.rowNumber)
+      );
+
+      setActiveFileName("");
+      setActiveBatchId(null);
+      setCsvHeaders([]);
+      setCsvRawRows([]);
+      setColumnMapping({});
+
+      onNotify?.(
+        `Imported "${completedEntry.fileName}" — Total: ${summaryObj.total}, Created: ${summaryObj.created}, Updated: ${summaryObj.updated}, Errors: ${summaryObj.errors}, No Change: ${summaryObj.noChange}.`
+      );
+      await onReloadAll?.();
+      await loadImportLogsFromDb();
+    } finally {
+      setImportingRows(false);
+    }
   }
 
-  useEffect(() => {
-    if (!sessionActive) return;
-    if (filteredSessionLeads.length === 0) {
-      exitCallingSession();
+  function handleDownloadFailedRowsCsv() {
+    const chosenRows = errorRowsInSelectedLog.filter((r) =>
+      selectedErrorRowNums.includes(r.rowNumber)
+    );
+    const targetRows = chosenRows.length > 0 ? chosenRows : errorRowsInSelectedLog;
+    if (targetRows.length === 0) {
+      onNotify?.("No failed rows available to download.");
       return;
     }
-    if (!activeCallLead) {
-      const first = filteredSessionLeads[0];
-      ensureAgentAllocationIfNeeded(first);
-      hydrateLeadWorkspace(first);
+
+    const headers = [
+      ...(selectedLog?.headers && selectedLog.headers.length > 0
+        ? selectedLog.headers
+        : ["name", "phone", "email"]),
+      "error_reason",
+    ];
+
+    const lines = [
+      headers.map(escapeCsvCell).join(","),
+      ...targetRows.map((r) =>
+        headers
+          .map((h) => {
+            if (h === "error_reason") return escapeCsvCell(r.errorReason || "Validation failed");
+            return escapeCsvCell(r.raw?.[h] ?? r[h] ?? "");
+          })
+          .join(",")
+      ),
+    ];
+
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    const baseName = String(selectedLog?.fileName || "failed_records").replace(/\.csv$/i, "");
+    link.download = `${baseName}_failed_records.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify?.(`Downloaded ${targetRows.length} failed record(s) for re-upload.`);
+  }
+
+  function handleDownloadSampleWithUserId() {
+    const csv = buildLeadCsvSample(teamUsers);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const safeSlug = String(campaign?.name || "campaign")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_");
+    link.href = url;
+    link.download = `${safeSlug}_sample_leads.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify?.("Downloaded sample CSV including user_id column.");
+  }
+
+  async function handleCopy(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify?.(`Copied ${label}.`);
+    } catch {
+      onNotify?.(`Unable to copy ${label} automatically.`);
+    }
+  }
+
+  async function handleAddSingle(e) {
+    e.preventDefault();
+    if (!session?.access_token || !campaign?.id) return;
+    if (getDigits(leadForm.phone).length !== 10) {
+      onNotify?.("Phone number must be exactly 10 digits.");
       return;
     }
-    if (hydratedLeadId !== activeCallLead.id) {
-      ensureAgentAllocationIfNeeded(activeCallLead);
-      hydrateLeadWorkspace(activeCallLead);
-    }
-  }, [
-    sessionActive,
-    filteredSessionLeads,
-    activeCallLead,
-    hydratedLeadId,
-    hydrateLeadWorkspace,
-    ensureAgentAllocationIfNeeded,
-  ]);
-
-  const selectedDispositionObj = useMemo(() => {
-    return (
-      campaignDispositions.find(
-        (d) =>
-          d.name.toLowerCase() ===
-          String(selectedDisposition || "").toLowerCase()
-      ) || null
-    );
-  }, [campaignDispositions, selectedDisposition]);
-
-  const secondaryDispositionOptions = useMemo(() => {
-    return extractSecondaryOptions(selectedDispositionObj);
-  }, [selectedDispositionObj]);
-
-  const showFollowUpField = useMemo(() => {
-    if (!selectedDisposition) return false;
-    return dispositionNeedsFollowUp(
-      selectedDispositionObj,
-      selectedDisposition
-    );
-  }, [selectedDisposition, selectedDispositionObj]);
-
-  const matchedForms = useMemo(() => {
-    if (!selectedDisposition) return [];
-    const targetLower = String(selectedDisposition).trim().toLowerCase();
-    return (forms || []).filter((fm) => {
-      const linked = Array.isArray(fm.linked_dispositions)
-        ? fm.linked_dispositions
-        : [];
-      return linked.some(
-        (item) => String(item || "").trim().toLowerCase() === targetLower
-      );
+    const res = await safeJsonFetch("/api/leads", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        ...leadForm,
+        assigned_to: leadForm.assigned_to || null,
+        source: "manual",
+        project_id: campaign.id,
+        tenant_id:
+          profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+      }),
     });
-  }, [forms, selectedDisposition]);
+    if (!res.ok) {
+      onNotify?.(res.data?.error || "Failed to add prospect.");
+      return;
+    }
+    setLeadForm({
+      name: "",
+      phone: "",
+      email: "",
+      notes: "",
+      assigned_to: "",
+      custom_fields: {},
+    });
+    onNotify?.(`Added prospect "${res.data.lead?.name || leadForm.name}".`);
+    await onReloadAll?.();
+  }
 
-  if (!canCall) {
-    return (
-      <section
+  if (isAgent) {
+    return null;
+  }
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const campaignIngestUrl = campaign?.id
+    ? `${origin}/api/campaigns/${campaign.id}/ingest`
+    : "/api/campaigns/<campaign_id>/ingest";
+
+  const curlCommand = (() => {
+    let compact = apiSamplePayload.replace(/\s+/g, " ").trim();
+    try {
+      compact = JSON.stringify(JSON.parse(apiSamplePayload));
+    } catch {
+      // keep trimmed payload
+    }
+    return `curl --location --request POST '${campaignIngestUrl}' --header 'Content-Type: application/json' --data-raw '${compact}'`;
+  })();
+
+  return (
+    <div style={{ display: "grid", gap: 14 }}>
+      <div
         style={{
-          padding: 18,
+          padding: 12,
+          border: "1px solid #cbd5e1",
           borderRadius: 10,
-          border: "1px solid #e2e8f0",
-          background: "#f8fafc",
-          color: "#475569",
-          fontSize: 13,
+          background: "#ffffff",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 10,
         }}
       >
-        Only TL, SV, and Agent can make a call.
-      </section>
-    );
-  }
-
-  async function handleStartCallingSession() {
-    if (!canCall) return;
-    const candidateList =
-      filteredSessionLeads.length > 0 ? filteredSessionLeads : allPendingLeads;
-    if (candidateList.length === 0) {
-      onNotify?.("No pending calls available in this campaign.");
-      return;
-    }
-    const firstLead = await ensureAgentAllocationIfNeeded(candidateList[0]);
-    setSessionActive(true);
-    hydrateLeadWorkspace(firstLead || candidateList[0]);
-  }
-
-  function handleAddSecondaryPhone(e) {
-    e?.preventDefault?.();
-    const trimmed = newSecondaryPhoneInput.trim();
-    if (!trimmed) return;
-    if (!secondaryNumbers.includes(trimmed)) {
-      setSecondaryNumbers((prev) => [...prev, trimmed]);
-    }
-    setCallTargetPhone(trimmed);
-    setNewSecondaryPhoneInput("");
-    setAddingSecondaryPhone(false);
-  }
-
-  async function handlePlaceCall(phoneToDial) {
-    if (!activeCallLead || !phoneToDial || !canCall) return;
-    const allocatedLead = await ensureAgentAllocationIfNeeded(activeCallLead);
-    setCallTargetPhone(phoneToDial);
-    setCallPlacedForLead(true);
-    onDialLead?.({
-      ...(allocatedLead || activeCallLead),
-      phone: phoneToDial,
-      assigned_to: isAgentLike && profile?.id ? profile.id : activeCallLead.assigned_to,
-    });
-  }
-
-  function applyQuickFollowUpOffset(hoursToAdd) {
-    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
-    setFollowUpDateTime(toLocalDateTimeInputValue(target));
-    setValidationError("");
-  }
-
-  async function persistLeadCallUpdate(lead, mode, stopAfterSave = false) {
-    if (!lead || !canCall) return false;
-
-    if (mode === "save") {
-      if (showFollowUpField && !followUpDateTime) {
-        setValidationError(
-          `Disposition "${selectedDisposition}" requires a follow-up date and time.`
-        );
-        return false;
-      }
-
-      if (showFollowUpField && followUpDateTime) {
-        const selectedFuMs = new Date(followUpDateTime).getTime();
-        const earliestAllowedMs = new Date(
-          toLocalDateTimeInputValue(Date.now())
-        ).getTime();
-        if (Number.isNaN(selectedFuMs) || selectedFuMs < earliestAllowedMs) {
-          setValidationError(
-            "Backdated follow-ups are not allowed. Select current time or a future time."
-          );
-          return false;
-        }
-      }
-    }
-
-    setValidationError("");
-    setSavingCall(true);
-    try {
-      const effectiveFollowUpIso =
-        mode === "save" && showFollowUpField && followUpDateTime
-          ? new Date(followUpDateTime).toISOString()
-          : lead.follow_up_at || null;
-
-      const isCloseDisp =
-        mode === "save" &&
-        String(selectedDisposition || "").trim().toLowerCase() === "close";
-
-      const isFollowUpDisp =
-        mode === "save" &&
-        (Boolean(effectiveFollowUpIso) ||
-          String(selectedDisposition || "").toLowerCase().includes("follow") ||
-          String(selectedDisposition || "").toLowerCase().includes("call back") ||
-          String(selectedDisposition || "").toLowerCase().includes("callback"));
-
-      const nextStatus =
-        mode === "skip"
-          ? lead.status || "new"
-          : isCloseDisp
-          ? "closed"
-          : isFollowUpDisp
-          ? "follow_up"
-          : selectedDisposition
-          ? "contacted"
-          : "contacted";
-
-      const nextAssignedTo =
-        isAgentLike && profile?.id ? profile.id : lead.assigned_to || null;
-
-      const existingCustom = getCustomFields(lead);
-      const existingHistory = getInteractionHistory(lead);
-      const cleanedFormData = Object.fromEntries(
-        Object.entries(dynamicFormValues || {}).filter(
-          ([k, v]) =>
-            Boolean(k) &&
-            v !== undefined &&
-            v !== null &&
-            String(v).trim() !== ""
-        )
-      );
-      const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
-
-      const newHistoryEntry = {
-        id: `call-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        disposition:
-          mode === "skip"
-            ? "Skipped"
-            : selectedDisposition || lead.disposition || "—",
-        secondary_disposition:
-          mode === "skip" ? "" : selectedSecondaryDisposition || "",
-        sub_disposition:
-          mode === "skip" ? "" : selectedSecondaryDisposition || "",
-        comment:
-          mode === "skip"
-            ? remark.trim() || "Skipped in calling queue"
-            : remark.trim() || "—",
-        duration: existingCustom.call_duration || "—",
-        phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
-        form_data:
-          mode === "save" && Object.keys(cleanedFormData).length > 0
-            ? cleanedFormData
-            : undefined,
-      };
-
-      const mergedCustom = {
-        ...existingCustom,
-        ...customFieldEdits,
-        secondary_phones: secondaryNumbers,
-        ...(mode === "save"
-          ? {
-              secondary_disposition: selectedSecondaryDisposition || "",
-              sub_disposition: selectedSecondaryDisposition || "",
-            }
-          : {}),
-        ...(remark.trim() ? { remark: remark.trim() } : {}),
-        ...(mode === "save" && Object.keys(cleanedFormData).length > 0
-          ? {
-              call_form_data: {
-                ...(existingCustom.call_form_data || {}),
-                ...cleanedFormData,
-              },
-              form_responses: {
-                ...(existingCustom.form_responses || {}),
-                ...cleanedFormData,
-              },
-              ...(activeFormNames.length > 0
-                ? { form_name: activeFormNames.join(", ") }
-                : {}),
-              ...cleanedFormData,
-            }
-          : {}),
-        call_history: [newHistoryEntry, ...existingHistory],
-      };
-
-      const patchPayload = {
-        name: leadNameVal.trim() || lead.name,
-        phone: canEditPrimaryPhone
-          ? primaryPhoneVal.trim() || lead.phone
-          : lead.phone,
-        assigned_to: nextAssignedTo,
-        status: nextStatus,
-        disposition:
-          mode === "save"
-            ? selectedDisposition || lead.disposition || null
-            : lead.disposition || null,
-        secondary_disposition:
-          mode === "save"
-            ? selectedSecondaryDisposition || null
-            : getSecondaryDisposition(lead) || null,
-        sub_disposition:
-          mode === "save"
-            ? selectedSecondaryDisposition || null
-            : getSecondaryDisposition(lead) || null,
-        follow_up_at:
-          mode === "save"
-            ? showFollowUpField
-              ? effectiveFollowUpIso
-              : null
-            : lead.follow_up_at || null,
-        last_called_at: new Date().toISOString(),
-        notes: remark.trim() || lead.notes || null,
-        custom_fields: mergedCustom,
-      };
-
-      if (session?.access_token) {
-        await safeJsonFetch("/api/leads", {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            id: lead.id,
-            lead_ids: [lead.id],
-            ...patchPayload,
-            ...(profile?.role === "super_admin" && selectedTenantScope
-              ? { tenant_id: selectedTenantScope }
-              : {}),
-          }),
-        });
-      }
-
-      onPatchLeads?.([lead.id], patchPayload);
-
-      const currentIdx = filteredSessionLeads.findIndex((l) => l.id === lead.id);
-      const remaining = filteredSessionLeads.filter((l) => l.id !== lead.id);
-
-      const displayLabel =
-        patchPayload.name ||
-        (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone);
-
-      if (mode === "save") {
-        onNotify?.(
-          stopAfterSave
-            ? `Saved and stopped calling session after "${displayLabel}".`
-            : `Saved call for "${displayLabel}". Moving to next lead...`
-        );
-        if (stopAfterSave) {
-          exitCallingSession();
-        } else if (remaining.length > 0) {
-          const nextLead = await ensureAgentAllocationIfNeeded(remaining[0]);
-          hydrateLeadWorkspace(nextLead || remaining[0]);
-        } else {
-          onNotify?.("All pending leads in this calling session are completed.");
-          exitCallingSession();
-        }
-      } else {
-        onNotify?.(`Skipped "${displayLabel}". Moving to next lead...`);
-        if (filteredSessionLeads.length > 1) {
-          const nextIdx = (currentIdx + 1) % filteredSessionLeads.length;
-          const nextLead = await ensureAgentAllocationIfNeeded(
-            filteredSessionLeads[nextIdx]
-          );
-          hydrateLeadWorkspace(nextLead || filteredSessionLeads[nextIdx]);
-        } else {
-          exitCallingSession();
-        }
-      }
-
-      await onReloadAll?.();
-      return true;
-    } finally {
-      setSavingCall(false);
-    }
-  }
-
-  if (sessionActive && activeCallLead) {
-    const currentIndex = filteredSessionLeads.findIndex(
-      (l) => l.id === activeCallLead.id
-    );
-    const positionLabel =
-      currentIndex >= 0
-        ? `Call ${currentIndex + 1} of ${filteredSessionLeads.length}`
-        : `Active Call`;
-    const existingCustom = getCustomFields(activeCallLead);
-    const savedFormData = getSavedFormDataMap(activeCallLead);
-    const allHistory = getInteractionHistory(activeCallLead);
-    const latestThreeHistory = allHistory.slice(0, 3);
-    const uploadTypeText = getUploadTypeLabel(activeCallLead);
-    const createdAtText = formatCreatedDateTime(activeCallLead);
-    const activeFollowUpLabel = formatFollowUpLabel(activeCallLead);
-
-    return (
-      <section style={{ display: "grid", gap: 14 }}>
-        <div
-          style={{
-            padding: "12px 16px",
-            borderRadius: 10,
-            border: "1px solid #cbd5e1",
-            background: "#f8fafc",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 8,
-            fontSize: 12.5,
-          }}
-        >
-          <div>
-            Continuous Calling Session · <strong>{positionLabel}</strong> (
-            {filteredSessionLeads.length} remaining in queue)
-          </div>
-          <button
-            type="button"
-            onClick={exitCallingSession}
-            style={{
-              padding: "5px 11px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              color: "#334155",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
+        <label style={{ fontSize: 12, fontWeight: 700 }}>
+          Lead Action:{" "}
+          <select
+            value={prospectMode}
+            onChange={(e) => setProspectMode(e.target.value)}
+            style={{ padding: "6px 10px", borderRadius: 7, fontWeight: 600 }}
           >
-            Cancel Session
-          </button>
-        </div>
+            <option value="add_new">Add New</option>
+            <option value="upload_csv">Upload CSV</option>
+            <option value="api">API</option>
+          </select>
+        </label>
+      </div>
 
+      {prospectMode === "add_new" && (
         <div
           style={{
-            padding: 18,
-            borderRadius: 10,
+            padding: 20,
             border: "1px solid #cbd5e1",
+            borderRadius: 12,
             background: "#ffffff",
             display: "grid",
             gap: 16,
+            maxWidth: 820,
           }}
         >
           <div
             style={{
               display: "flex",
               justifyContent: "space-between",
-              alignItems: "flex-start",
+              alignItems: "baseline",
               flexWrap: "wrap",
-              gap: 10,
+              gap: 8,
+              paddingBottom: 12,
+              borderBottom: "1px solid #e2e8f0",
             }}
           >
-            <div style={{ display: "grid", gap: 4 }}>
-              <h3
-                style={{
-                  margin: 0,
-                  fontSize: 20,
-                  fontWeight: 700,
-                  color: "#0f172a",
-                }}
-              >
-                {leadNameVal || activeCallLead.name || "Unnamed Prospect"}
-              </h3>
-              {activeFollowUpLabel && (
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 700,
-                    color: "#b45309",
-                  }}
-                >
-                  Follow-up scheduled for: {activeFollowUpLabel}
-                </div>
-              )}
+            <div>
+              <h4 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
+                Add New Prospect — {campaign.name}
+              </h4>
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 3 }}>
+                Enter prospect contact details and optional campaign fields below.
+              </div>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setProspectDetailsOpen((prev) => !prev)}
-              style={{
-                padding: "6px 12px",
-                borderRadius: 7,
-                border: "1px solid #86efac",
-                background: prospectDetailsOpen ? "#dcfce7" : "#f0fdf4",
-                color: "#166534",
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {prospectDetailsOpen
-                ? "Hide Prospect Details ▲"
-                : "Show Prospect Details ▼"}
-            </button>
+            <span style={{ fontSize: 11, color: "#64748b" }}>
+              <strong style={{ color: "#dc2626" }}>*</strong> Required fields
+            </span>
           </div>
 
-          {prospectDetailsOpen && (
+          <form onSubmit={handleAddSingle} style={{ display: "grid", gap: 16 }}>
             <div
               style={{
-                border: "1px solid #bbf7d0",
-                borderRadius: 8,
-                overflow: "hidden",
-                background: "#ffffff",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                gap: 14,
               }}
             >
-              <div
+              <label style={fieldLabelStyle}>
+                <span>
+                  Name <span style={{ color: "#dc2626" }}>*</span>
+                </span>
+                <input
+                  type="text"
+                  placeholder="Enter customer name"
+                  value={leadForm.name}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, name: e.target.value }))}
+                  required
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>
+                  Phone Number (10 digits) <span style={{ color: "#dc2626" }}>*</span>
+                </span>
+                <input
+                  type="tel"
+                  placeholder="Enter 10-digit number"
+                  value={leadForm.phone}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, phone: e.target.value }))}
+                  required
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>Email</span>
+                <input
+                  type="email"
+                  placeholder="name@example.com"
+                  value={leadForm.email}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, email: e.target.value }))}
+                  style={fieldInputStyle}
+                />
+              </label>
+
+              <label style={fieldLabelStyle}>
+                <span>Assigned To</span>
+                <select
+                  value={leadForm.assigned_to}
+                  onChange={(e) => setLeadForm((f) => ({ ...f, assigned_to: e.target.value }))}
+                  style={fieldInputStyle}
+                >
+                  <option value="">Unassigned Pool</option>
+                  {teamUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.full_name || u.email} ({u.user_id || "—"})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {(callFields || []).map((cf) => (
+                <label key={cf.id || cf.field_key} style={fieldLabelStyle}>
+                  <span>{cf.label}</span>
+                  <input
+                    type="text"
+                    placeholder={`Enter ${cf.label.toLowerCase()}`}
+                    disabled={cf.is_editable === false}
+                    value={leadForm.custom_fields[cf.field_key] || ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLeadForm((f) => ({
+                        ...f,
+                        custom_fields: { ...f.custom_fields, [cf.field_key]: val },
+                      }));
+                    }}
+                    style={{
+                      ...fieldInputStyle,
+                      ...(cf.is_editable === false
+                        ? { background: "#f1f5f9", color: "#94a3b8", cursor: "not-allowed" }
+                        : {}),
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <label style={fieldLabelStyle}>
+              <span>Notes</span>
+              <textarea
+                rows={3}
+                placeholder="Add context, call notes, or remarks..."
+                value={leadForm.notes}
+                onChange={(e) => setLeadForm((f) => ({ ...f, notes: e.target.value }))}
+                style={{ ...fieldInputStyle, resize: "vertical" }}
+              />
+            </label>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 10,
+                paddingTop: 6,
+                borderTop: "1px solid #f1f5f9",
+              }}
+            >
+              <button
+                type="submit"
                 style={{
-                  padding: "8px 14px",
-                  background: "#dcfce7",
-                  color: "#166534",
+                  padding: "9px 18px",
+                  borderRadius: 8,
+                  border: "1px solid #15803d",
+                  background: "#16a34a",
+                  color: "#ffffff",
                   fontWeight: 700,
                   fontSize: 13,
+                  cursor: "pointer",
                 }}
               >
-                Prospect details
+                Save Prospect
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {prospectMode === "upload_csv" && (
+        <div style={{ display: "grid", gap: 16 }}>
+          <div
+            style={{
+              padding: 16,
+              border: "1px solid #cbd5e1",
+              borderRadius: 10,
+              background: "#ffffff",
+              display: "grid",
+              gap: 12,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 10,
+              }}
+            >
+              <div>
+                <h4 style={{ margin: 0 }}>Import Prospects — {campaign.name}</h4>
+                <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                  Validates 10-digit phone numbers and unique parameter to classify Created, Updated,
+                  No Change, or Error rows.
+                </div>
               </div>
 
-              <div
+              <label style={{ fontSize: 12, fontWeight: 700 }}>
+                Unique Key:{" "}
+                <select
+                  value={uniqueFieldKey}
+                  onChange={(e) => setUniqueFieldKey(e.target.value)}
+                  style={{ padding: "5px 9px", borderRadius: 6, fontWeight: 600 }}
+                >
+                  {uniqueKeyOptions.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <input type="file" accept=".csv,text/csv" onChange={handleCsvFileChange} />
+              <button
+                type="button"
+                onClick={handleDownloadSampleWithUserId}
+                style={{ padding: "6px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
+              >
+                Download Sample CSV
+              </button>
+            </div>
+
+            {csvHeaders.length > 0 && (
+              <form
+                onSubmit={handleImportCsv}
                 style={{
-                  padding: 14,
+                  paddingTop: 10,
+                  borderTop: "1px solid #e2e8f0",
                   display: "grid",
                   gap: 10,
-                  fontSize: 13,
                 }}
               >
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>Name</strong>
-                  {editingName ? (
+                <div style={{ fontSize: 13, fontWeight: 700 }}>
+                  Column Mapping — {activeFileName} ({csvRawRows.length} rows)
+                </div>
+
+                {csvHeaders.map((h) => {
+                  const entry = columnMapping[h] || { target: "ignore", newFieldName: h };
+                  return (
                     <div
+                      key={h}
                       style={{
                         display: "flex",
                         gap: 8,
                         alignItems: "center",
                         flexWrap: "wrap",
+                        fontSize: 12,
                       }}
                     >
-                      <input
-                        type="text"
-                        value={leadNameVal}
-                        onChange={(e) => setLeadNameVal(e.target.value)}
-                        style={{
-                          padding: "5px 8px",
-                          borderRadius: 6,
-                          border: "1px solid #cbd5e1",
-                          minWidth: 200,
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setEditingName(false)}
-                        style={{
-                          padding: "4px 10px",
-                          borderRadius: 6,
-                          border: "1px solid #cbd5e1",
-                          background: "#f8fafc",
-                          fontSize: 12,
-                          cursor: "pointer",
-                        }}
-                      >
-                        Done
-                      </button>
-                    </div>
-                  ) : (
-                    <div
-                      style={{
-                        display: "flex",
-                        gap: 10,
-                        alignItems: "center",
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span>{leadNameVal || "—"}</span>
-                      <button
-                        type="button"
-                        onClick={() => setEditingName(true)}
-                        style={{
-                          padding: "2px 8px",
-                          borderRadius: 5,
-                          border: "1px solid #cbd5e1",
-                          background: "#f8fafc",
-                          color: "#0f766e",
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                        }}
-                      >
-                        edit
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>Source</strong>
-                  <span>{activeCallLead.source || "—"}</span>
-                </div>
-
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>Upload Type</strong>
-                  <span style={{ color: "#0f172a", fontWeight: 600 }}>
-                    {uploadTypeText}
-                  </span>
-                </div>
-
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>Created At</strong>
-                  <span>{createdAtText}</span>
-                </div>
-
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "150px 1fr",
-                    gap: 10,
-                  }}
-                >
-                  <strong style={{ color: "#334155" }}>Follow-Up Detail</strong>
-                  <span
-                    style={{
-                      color: activeFollowUpLabel ? "#b45309" : "#64748b",
-                      fontWeight: activeFollowUpLabel ? 700 : 400,
-                    }}
-                  >
-                    {activeFollowUpLabel
-                      ? `Follow-up on ${activeFollowUpLabel}`
-                      : "No follow-up set"}
-                  </span>
-                </div>
-
-                <div
-                  style={{
-                    marginTop: 4,
-                    paddingTop: 10,
-                    borderTop: "1px solid #e2e8f0",
-                    display: "grid",
-                    gap: 10,
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 700,
-                      color: "#475569",
-                    }}
-                  >
-                    Custom Fields
-                  </div>
-
-                  {displayedCustomFields.map((cf, cfIdx) => {
-                    const key = cf.field_key || cf.key || `custom_${cfIdx}`;
-                    const editable = cf.is_editable !== false;
-                    const isEditingThis = Boolean(editable && editingFieldKeys[key]);
-                    const currentVal =
-                      key in customFieldEdits
-                        ? customFieldEdits[key]
-                        : existingCustom[key] ?? "";
-                    const isPhoneField =
-                      key === "phone" ||
-                      String(cf.label || "").toLowerCase().includes("phone");
-
-                    return (
-                      <div
-                        key={cf.id || key}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "150px 1fr",
-                          alignItems: "center",
-                          gap: 10,
-                        }}
-                      >
-                        <strong style={{ color: "#334155" }}>
-                          {cf.label || key}
-                        </strong>
-
-                        {isEditingThis && !(hidePhoneNumbers && isPhoneField) ? (
-                          <div
-                            style={{
-                              display: "flex",
-                              gap: 8,
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            {cf.field_type === "select" ? (
-                              <select
-                                value={currentVal}
-                                onChange={(e) =>
-                                  setCustomFieldEdits((prev) => ({
-                                    ...prev,
-                                    [key]: e.target.value,
-                                  }))
-                                }
-                                style={{
-                                  padding: "5px 8px",
-                                  borderRadius: 6,
-                                  border: "1px solid #cbd5e1",
-                                }}
-                              >
-                                <option value="">-- Select --</option>
-                                {(cf.options || []).map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                type={
-                                  cf.field_type === "number"
-                                    ? "number"
-                                    : cf.field_type === "date"
-                                    ? "date"
-                                    : "text"
-                                }
-                                value={currentVal}
-                                onChange={(e) =>
-                                  setCustomFieldEdits((prev) => ({
-                                    ...prev,
-                                    [key]: e.target.value,
-                                  }))
-                                }
-                                style={{
-                                  padding: "5px 8px",
-                                  borderRadius: 6,
-                                  border: "1px solid #cbd5e1",
-                                  minWidth: 180,
-                                }}
-                              />
-                            )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditingFieldKeys((prev) => ({
-                                  ...prev,
-                                  [key]: false,
-                                }))
-                              }
-                              style={{
-                                padding: "4px 10px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                background: "#f8fafc",
-                                fontSize: 12,
-                                cursor: "pointer",
-                              }}
-                            >
-                              Done
-                            </button>
-                          </div>
-                        ) : (
-                          <div
-                            style={{
-                              display: "flex",
-                              gap: 10,
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <span>
-                              {currentVal !== ""
-                                ? hidePhoneNumbers && isPhoneField
-                                  ? maskPhone(currentVal)
-                                  : String(currentVal)
-                                : "N/A"}
-                            </span>
-                            {editable && !(hidePhoneNumbers && isPhoneField) && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setEditingFieldKeys((prev) => ({
-                                    ...prev,
-                                    [key]: true,
-                                  }))
-                                }
-                                style={{
-                                  padding: "2px 8px",
-                                  borderRadius: 5,
-                                  border: "1px solid #cbd5e1",
-                                  background: "#f8fafc",
-                                  color: "#0f766e",
-                                  fontSize: 11.5,
-                                  fontWeight: 600,
-                                  cursor: "pointer",
-                                }}
-                              >
-                                edit
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-
-                  {displayedCustomFields.length === 0 && (
-                    <div style={{ fontSize: 12, color: "#64748b" }}>
-                      No custom fields configured for this campaign.
-                    </div>
-                  )}
-
-                  {Object.keys(savedFormData).length > 0 && (
-                    <div
-                      style={{
-                        marginTop: 4,
-                        paddingTop: 8,
-                        borderTop: "1px dashed #cbd5e1",
-                        display: "grid",
-                        gap: 6,
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontSize: 12,
-                          fontWeight: 700,
-                          color: "#0f766e",
-                        }}
-                      >
-                        Saved Form Data
-                        {existingCustom.form_name
-                          ? ` (${existingCustom.form_name})`
-                          : ""}
-                      </div>
-                      {Object.entries(savedFormData).map(([fk, fv]) => (
-                        <div
-                          key={fk}
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "150px 1fr",
-                            gap: 10,
-                          }}
-                        >
-                          <strong style={{ color: "#334155" }}>{fk}</strong>
-                          <span>
-                            {hidePhoneNumbers &&
-                            fk.toLowerCase().includes("phone")
-                              ? maskPhone(fv)
-                              : String(fv)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div style={{ display: "grid", gap: 6 }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
-              <strong style={{ fontSize: 13, color: "#0f172a" }}>History</strong>
-              <span style={{ fontSize: 11.5, color: "#64748b" }}>
-                {allHistory.length} total interaction(s) · showing latest{" "}
-                {Math.min(3, allHistory.length)} (click to expand)
-              </span>
-            </div>
-
-            {latestThreeHistory.length > 0 ? (
-              <div style={{ display: "grid", gap: 6 }}>
-                {latestThreeHistory.map((item) => {
-                  const isOpen = Boolean(expandedHistoryIds[item.id]);
-                  const formattedDate = item.timestamp
-                    ? new Date(item.timestamp).toLocaleString()
-                    : "Recent interaction";
-                  return (
-                    <div
-                      key={item.id}
-                      style={{
-                        borderRadius: 7,
-                        border: "1px solid #bae6fd",
-                        background: "#f0f9ff",
-                        overflow: "hidden",
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedHistoryIds((prev) => ({
+                      <code style={{ minWidth: 140 }}>{h}</code>
+                      <span>→</span>
+                      <select
+                        value={entry.target}
+                        onChange={(e) =>
+                          setColumnMapping((prev) => ({
                             ...prev,
-                            [item.id]: !prev[item.id],
+                            [h]: { ...entry, target: e.target.value },
                           }))
                         }
-                        style={{
-                          width: "100%",
-                          padding: "8px 12px",
-                          background: "transparent",
-                          border: "none",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 8,
-                          color: "#0369a1",
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                          textAlign: "left",
-                          cursor: "pointer",
-                        }}
                       >
-                        <span>
-                          {formattedDate} · <strong>{item.disposition}</strong>
-                          {item.secondaryDisposition
-                            ? ` (${item.secondaryDisposition})`
-                            : ""}
-                        </span>
-                        <span>
-                          {isOpen ? "Hide details ▲" : "View details ▼"}
-                        </span>
-                      </button>
-
-                      {isOpen && (
-                        <div
-                          style={{
-                            padding: "8px 12px 10px",
-                            borderTop: "1px solid #bae6fd",
-                            background: "#ffffff",
-                            fontSize: 12,
-                            color: "#334155",
-                            display: "grid",
-                            gap: 4,
-                          }}
-                        >
-                          <div>
-                            <strong>Disposition:</strong>{" "}
-                            {item.disposition || "—"}
-                          </div>
-                          {item.secondaryDisposition && (
-                            <div>
-                              <strong>Secondary Disposition:</strong>{" "}
-                              {item.secondaryDisposition}
-                            </div>
-                          )}
-                          <div>
-                            <strong>Comment / Remark:</strong>{" "}
-                            {item.comment || "—"}
-                          </div>
-                          <div>
-                            <strong>Call Duration:</strong>{" "}
-                            {item.duration || "—"}
-                          </div>
-                          {item.details && (
-                            <div>
-                              <strong>Call Info:</strong> {item.details}
-                            </div>
-                          )}
-                        </div>
+                        <option value="std:name">Customer Name</option>
+                        <option value="std:phone">Phone</option>
+                        <option value="std:email">Email</option>
+                        <option value="std:user_id">Assigned User ID (user_id)</option>
+                        <option value="std:notes">Notes</option>
+                        {(callFields || []).map((cf) => (
+                          <option key={cf.id || cf.field_key} value={`custom:${cf.field_key}`}>
+                            {cf.label} ({cf.field_key})
+                          </option>
+                        ))}
+                        <option value="new_field">Create New Field</option>
+                        <option value="ignore">Ignore</option>
+                      </select>
+                      {entry.target === "new_field" && (
+                        <input
+                          placeholder="New field label"
+                          value={entry.newFieldName || h}
+                          onChange={(e) =>
+                            setColumnMapping((prev) => ({
+                              ...prev,
+                              [h]: { ...entry, newFieldName: e.target.value },
+                            }))
+                          }
+                          style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
                       )}
                     </div>
                   );
                 })}
-              </div>
-            ) : (
-              <div
-                style={{
-                  padding: "8px 12px",
-                  borderRadius: 7,
-                  background: "#f8fafc",
-                  border: "1px solid #e2e8f0",
-                  color: "#64748b",
-                  fontSize: 12,
-                }}
-              >
-                No previous call history for this prospect.
-              </div>
-            )}
-          </div>
 
-          <div style={{ display: "grid", gap: 8 }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
-              <strong style={{ fontSize: 13, color: "#0f172a" }}>Call</strong>
-              <button
-                type="button"
-                onClick={() => setAddingSecondaryPhone((prev) => !prev)}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                  background: "#f8fafc",
-                  color: "#0f172a",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                {addingSecondaryPhone
-                  ? "Close Secondary Number"
-                  : "+ Add Another Number"}
-              </button>
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                gap: 10,
-                alignItems: "center",
-                flexWrap: "wrap",
-                fontSize: 13,
-              }}
-            >
-              {canEditPrimaryPhone && editingPrimaryPhone ? (
-                <>
-                  <input
-                    type="tel"
-                    value={primaryPhoneVal}
-                    onChange={(e) => {
-                      setPrimaryPhoneVal(e.target.value);
-                      setCallTargetPhone(e.target.value);
-                    }}
-                    style={{
-                      padding: "5px 8px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      minWidth: 160,
-                    }}
-                  />
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
                   <button
-                    type="button"
-                    onClick={() => setEditingPrimaryPhone(false)}
+                    type="submit"
+                    disabled={importingRows}
                     style={{
-                      padding: "4px 10px",
+                      padding: "7px 14px",
                       borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      background: "#f8fafc",
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
                       fontSize: 12,
                       cursor: "pointer",
                     }}
                   >
-                    Done
+                    {importingRows ? "Uploading..." : "Upload"}
                   </button>
-                </>
-              ) : (
-                <>
-                  <span>
-                    {primaryPhoneVal
-                      ? hidePhoneNumbers
-                        ? maskPhone(primaryPhoneVal)
-                        : primaryPhoneVal
-                      : "No primary number"}
-                  </span>
-                  {primaryPhoneVal && (
-                    <button
-                      type="button"
-                      onClick={() => handlePlaceCall(primaryPhoneVal)}
-                      style={{
-                        padding: "6px 14px",
-                        borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Dialing ${
-                            hidePhoneNumbers
-                              ? maskPhone(primaryPhoneVal)
-                              : primaryPhoneVal
-                          } (Ready)`
-                        : `Call ${
-                            hidePhoneNumbers
-                              ? maskPhone(primaryPhoneVal)
-                              : primaryPhoneVal
-                          }`}
-                    </button>
-                  )}
-                  {canEditPrimaryPhone && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingPrimaryPhone(true)}
-                      style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #cbd5e1",
-                        background: "#f8fafc",
-                        color: "#334155",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      edit number
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-
-            {secondaryNumbers.map((secNum, idx) => (
-              <div
-                key={`${secNum}-${idx}`}
-                style={{
-                  display: "flex",
-                  gap: 10,
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  fontSize: 13,
-                }}
-              >
-                <span>
-                  {hidePhoneNumbers ? maskPhone(secNum) : secNum}{" "}
-                  <span style={{ fontSize: 11.5, color: "#64748b" }}>
-                    (Secondary)
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handlePlaceCall(secNum)}
-                  style={{
-                    padding: "5px 12px",
-                    borderRadius: 6,
-                    border: "1px solid #15803d",
-                    background: "#16a34a",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  {callPlacedForLead && callTargetPhone === secNum
-                    ? `Dialing ${
-                        hidePhoneNumbers ? maskPhone(secNum) : secNum
-                      } (Ready)`
-                    : `Call ${
-                        hidePhoneNumbers ? maskPhone(secNum) : secNum
-                      }`}
-                </button>
-              </div>
-            ))}
-
-            {addingSecondaryPhone && (
-              <div
-                style={{
-                  display: "flex",
-                  gap: 8,
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  marginTop: 2,
-                }}
-              >
-                <input
-                  type="tel"
-                  placeholder="Enter additional phone number..."
-                  value={newSecondaryPhoneInput}
-                  onChange={(e) => setNewSecondaryPhoneInput(e.target.value)}
-                  style={{
-                    padding: "6px 10px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    minWidth: 210,
-                    fontSize: 12.5,
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={handleAddSecondaryPhone}
-                  style={{
-                    padding: "6px 12px",
-                    borderRadius: 6,
-                    border: "1px solid #1d4ed8",
-                    background: "#2563eb",
-                    color: "#ffffff",
-                    fontWeight: 600,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  Add Number
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div style={{ display: "grid", gap: 8 }}>
-            <strong style={{ fontSize: 13, color: "#0f172a" }}>
-              Disposition
-            </strong>
-            {campaignDispositions.length > 0 ? (
-              <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
-                {campaignDispositions.map((disp) => (
-                  <label
-                    key={disp.name}
+                  <button
+                    type="button"
+                    onClick={handleCancelStagedUpload}
                     style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 8,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <input
-                      type="radio"
-                      name="queue_disposition"
-                      value={disp.name}
-                      checked={selectedDisposition === disp.name}
-                      onChange={(e) => {
-                        const nextDisp = e.target.value;
-                        setSelectedDisposition(nextDisp);
-                        const nextObj = campaignDispositions.find(
-                          (d) =>
-                            d.name.toLowerCase() === nextDisp.toLowerCase()
-                        );
-                        const nextSecList = extractSecondaryOptions(nextObj);
-                        setSelectedSecondaryDisposition(nextSecList[0] || "");
-                        setValidationError("");
-                        const needsFu = dispositionNeedsFollowUp(
-                          nextObj,
-                          nextDisp
-                        );
-                        if (needsFu) {
-                          const nowStr = toLocalDateTimeInputValue(Date.now());
-                          setFollowUpDateTime((prev) =>
-                            prev && prev >= nowStr ? prev : nowStr
-                          );
-                        }
-                      }}
-                    />
-                    <span>{disp.name}</span>
-                  </label>
-                ))}
-              </div>
-            ) : (
-              <div
-                style={{
-                  padding: "8px 12px",
-                  borderRadius: 7,
-                  background: "#fef2f2",
-                  border: "1px solid #fecaca",
-                  color: "#991b1b",
-                  fontSize: 12.5,
-                }}
-              >
-                No disposition configured for this campaign.
-              </div>
-            )}
-
-            {secondaryDispositionOptions.length > 0 && (
-              <label
-                style={{
-                  marginTop: 6,
-                  maxWidth: 320,
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: "#334155",
-                  display: "grid",
-                  gap: 4,
-                }}
-              >
-                <span>Secondary Disposition ({selectedDisposition})</span>
-                <select
-                  value={selectedSecondaryDisposition}
-                  onChange={(e) =>
-                    setSelectedSecondaryDisposition(e.target.value)
-                  }
-                  style={{
-                    padding: "6px 10px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    background: "#ffffff",
-                    fontSize: 13,
-                  }}
-                >
-                  {secondaryDispositionOptions.map((secOpt) => (
-                    <option key={secOpt} value={secOpt}>
-                      {secOpt}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-
-          {matchedForms.length > 0 && (
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 8,
-                border: "1px solid #cbd5e1",
-                background: "#f8fafc",
-                display: "grid",
-                gap: 10,
-              }}
-            >
-              <strong style={{ fontSize: 13, color: "#0f172a" }}>Form</strong>
-              {matchedForms.map((fm) => (
-                <div key={fm.id} style={{ display: "grid", gap: 8 }}>
-                  <div
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: 700,
-                      color: "#334155",
-                    }}
-                  >
-                    {fm.name}
-                  </div>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns:
-                        "repeat(auto-fit, minmax(190px, 1fr))",
-                      gap: 10,
-                    }}
-                  >
-                    {(fm.fields || []).map((ff) => {
-                      const val = dynamicFormValues[ff.key] ?? "";
-                      if (ff.field_type === "select") {
-                        return (
-                          <label
-                            key={ff.key}
-                            style={{ fontSize: 12, fontWeight: 600 }}
-                          >
-                            {ff.label}
-                            <select
-                              value={val}
-                              onChange={(e) =>
-                                setDynamicFormValues((prev) => ({
-                                  ...prev,
-                                  [ff.key]: e.target.value,
-                                }))
-                              }
-                              style={{
-                                width: "100%",
-                                marginTop: 4,
-                                padding: "6px 8px",
-                                borderRadius: 6,
-                                border: "1px solid #cbd5e1",
-                                background: "#ffffff",
-                              }}
-                            >
-                              <option value="">-- Select --</option>
-                              {(ff.options || []).map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                        );
-                      }
-                      if (ff.field_type === "radio") {
-                        return (
-                          <div
-                            key={ff.key}
-                            style={{ fontSize: 12, fontWeight: 600 }}
-                          >
-                            <div>{ff.label}</div>
-                            <div
-                              style={{
-                                display: "flex",
-                                gap: 10,
-                                flexWrap: "wrap",
-                                marginTop: 4,
-                              }}
-                            >
-                              {(ff.options || []).map((opt) => (
-                                <label
-                                  key={opt}
-                                  style={{ fontWeight: 400, cursor: "pointer" }}
-                                >
-                                  <input
-                                    type="radio"
-                                    name={`queue_form_${fm.id}_${ff.key}`}
-                                    checked={val === opt}
-                                    onChange={() =>
-                                      setDynamicFormValues((prev) => ({
-                                        ...prev,
-                                        [ff.key]: opt,
-                                      }))
-                                    }
-                                  />{" "}
-                                  {opt}
-                                </label>
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      }
-                      return (
-                        <label
-                          key={ff.key}
-                          style={{ fontSize: 12, fontWeight: 600 }}
-                        >
-                          {ff.label}
-                          <input
-                            type={
-                              ff.field_type === "number"
-                                ? "number"
-                                : ff.field_type === "date"
-                                ? "date"
-                                : "text"
-                            }
-                            value={val}
-                            onChange={(e) =>
-                              setDynamicFormValues((prev) => ({
-                                ...prev,
-                                [ff.key]: e.target.value,
-                              }))
-                            }
-                            style={{
-                              width: "100%",
-                              marginTop: 4,
-                              padding: "6px 8px",
-                              borderRadius: 6,
-                              border: "1px solid #cbd5e1",
-                              background: "#ffffff",
-                              boxSizing: "border-box",
-                            }}
-                          />
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-              gap: 12,
-              alignItems: "start",
-            }}
-          >
-            {showFollowUpField && (
-              <div
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: validationError
-                    ? "1px solid #dc2626"
-                    : "1px solid #fde68a",
-                  background: "#fffbeb",
-                  display: "grid",
-                  gap: 6,
-                }}
-              >
-                <label
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 700,
-                    color: "#334155",
-                  }}
-                >
-                  Future Follow-Up Date &amp; Time * (Current or Future Only)
-                  <input
-                    type="datetime-local"
-                    min={minAllowedFollowUpInput}
-                    value={followUpDateTime}
-                    onChange={(e) => {
-                      const picked = e.target.value;
-                      const earliest = toLocalDateTimeInputValue(Date.now());
-                      if (picked && picked < earliest) {
-                        setFollowUpDateTime(earliest);
-                        setValidationError(
-                          "Cannot pick a past date/time. Reset to current time."
-                        );
-                        return;
-                      }
-                      setFollowUpDateTime(picked);
-                      setValidationError("");
-                    }}
-                    style={{
-                      width: "100%",
-                      marginTop: 4,
-                      padding: "6px 8px",
+                      padding: "7px 12px",
                       borderRadius: 6,
                       border: "1px solid #cbd5e1",
                       background: "#ffffff",
-                      boxSizing: "border-box",
+                      fontSize: 12,
+                      cursor: "pointer",
                     }}
-                  />
-                </label>
-
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {[
-                    { label: "+1h", hours: 1 },
-                    { label: "+3h", hours: 3 },
-                    { label: "+24h", hours: 24 },
-                  ].map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => applyQuickFollowUpOffset(preset.hours)}
-                      style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #cbd5e1",
-                        background: "#ffffff",
-                        color: "#0f172a",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
+                  >
+                    Cancel
+                  </button>
                 </div>
-              </div>
+              </form>
             )}
-
-            <label
-              style={{ fontSize: 12.5, fontWeight: 700, color: "#334155" }}
-            >
-              Remark
-              <input
-                type="text"
-                placeholder="Enter call remark..."
-                value={remark}
-                onChange={(e) => setRemark(e.target.value)}
-                style={{
-                  width: "100%",
-                  marginTop: 4,
-                  padding: "6px 8px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                  boxSizing: "border-box",
-                }}
-              />
-            </label>
           </div>
 
-          {validationError && (
+          {selectedLog && selectedLog.status === "Imported" && (
             <div
-              role="alert"
               style={{
-                padding: "8px 12px",
-                borderRadius: 7,
-                border: "1px solid #fca5a5",
-                background: "#fef2f2",
-                color: "#b91c1c",
-                fontSize: 12.5,
-                fontWeight: 700,
+                padding: 16,
+                border: "1px solid #cbd5e1",
+                borderRadius: 10,
+                background: "#ffffff",
+                display: "grid",
+                gap: 12,
               }}
             >
-              {validationError}
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <h4 style={{ margin: 0 }}>Import Summary — {selectedLog.fileName}</h4>
+                  <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                    Uploaded by <strong>{selectedLog.uploadedByName}</strong> (
+                    <code>{selectedLog.uploadedByRole}</code>) · Unique key:{" "}
+                    <code>{selectedLog.uniqueKey || "phone"}</code>
+                  </div>
+                </div>
+
+                {errorRowsInSelectedLog.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadFailedRowsCsv}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #b91c1c",
+                      background: "#dc2626",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    ⬇ Download Selected Failed CSV (
+                    {selectedErrorRowNums.length > 0
+                      ? selectedErrorRowNums.length
+                      : errorRowsInSelectedLog.length}
+                    )
+                  </button>
+                )}
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  gap: 16,
+                  flexWrap: "wrap",
+                  fontSize: 13,
+                  fontWeight: 600,
+                }}
+              >
+                <span>Total: {selectedLog.summary?.total ?? 0}</span>
+                <span style={{ color: "#15803d" }}>
+                  Created: {selectedLog.summary?.created ?? 0}
+                </span>
+                <span style={{ color: "#1d4ed8" }}>
+                  Updated: {selectedLog.summary?.updated ?? 0}
+                </span>
+                <span style={{ color: "#b91c1c" }}>
+                  Errors: {selectedLog.summary?.errors ?? 0}
+                </span>
+                <span style={{ color: "#475569" }}>
+                  No Change: {selectedLog.summary?.noChange ?? 0}
+                </span>
+              </div>
+
+              <table
+                border="1"
+                cellPadding="7"
+                style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}
+              >
+                <thead>
+                  <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                    <th style={{ width: 32 }}>Pick</th>
+                    <th>#</th>
+                    <th>Name</th>
+                    <th>Phone</th>
+                    <th>Email</th>
+                    <th>Status</th>
+                    <th>Error Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(selectedLog.rows || []).map((r) => {
+                    const isErr = r.status === "Error";
+                    return (
+                      <tr key={r.rowNumber}>
+                        <td style={{ textAlign: "center" }}>
+                          {isErr ? (
+                            <input
+                              type="checkbox"
+                              checked={selectedErrorRowNums.includes(r.rowNumber)}
+                              onChange={() =>
+                                setSelectedErrorRowNums((prev) =>
+                                  prev.includes(r.rowNumber)
+                                    ? prev.filter((x) => x !== r.rowNumber)
+                                    : [...prev, r.rowNumber]
+                                )
+                              }
+                            />
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td>{r.rowNumber}</td>
+                        <td>{r.name || "—"}</td>
+                        <td>{r.phone || "—"}</td>
+                        <td>{r.email || "—"}</td>
+                        <td>
+                          <strong>{r.status}</strong>
+                        </td>
+                        <td style={{ color: isErr ? "#b91c1c" : "#64748b" }}>
+                          {r.errorReason || "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
 
           <div
             style={{
-              paddingTop: 12,
-              borderTop: "1px solid #e2e8f0",
-              display: "flex",
-              gap: 8,
-              flexWrap: "wrap",
+              padding: 16,
+              border: "1px solid #cbd5e1",
+              borderRadius: 10,
+              background: "#ffffff",
+              display: "grid",
+              gap: 10,
             }}
           >
-            <button
-              type="button"
-              disabled={savingCall}
-              onClick={() => persistLeadCallUpdate(activeCallLead, "save", false)}
-              style={{
-                padding: "7px 16px",
-                borderRadius: 6,
-                border: "1px solid #047857",
-                background: "#059669",
-                color: "#ffffff",
-                fontWeight: 700,
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
-            >
-              {savingCall ? "Saving..." : "Save & Next"}
-            </button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h4 style={{ margin: 0 }}>Previous Imports</h4>
+              <button
+                type="button"
+                disabled={loadingLogs}
+                onClick={loadImportLogsFromDb}
+                style={{ padding: "5px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
+              >
+                {loadingLogs ? "Loading..." : "Refresh History"}
+              </button>
+            </div>
+            <div style={{ fontSize: 12, color: "#64748b" }}>
+              Displaying <strong>{importLogs.length}</strong> prospect upload(s) for{" "}
+              <strong>{campaign.name}</strong> across all campaign staff.
+            </div>
 
-            <button
-              type="button"
-              disabled={savingCall}
-              onClick={() => persistLeadCallUpdate(activeCallLead, "save", true)}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 6,
-                border: "1px solid #0f766e",
-                background: "#f0fdfa",
-                color: "#0f766e",
-                fontWeight: 700,
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
+            <table
+              border="1"
+              cellPadding="8"
+              style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
             >
-              Save &amp; Stop
-            </button>
-
-            <button
-              type="button"
-              disabled={savingCall}
-              onClick={() => persistLeadCallUpdate(activeCallLead, "skip", false)}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 6,
-                border: "1px solid #ea580c",
-                background: "#f97316",
-                color: "#ffffff",
-                fontWeight: 700,
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
-            >
-              Skip &amp; Next
-            </button>
-
-            <button
-              type="button"
-              disabled={savingCall}
-              onClick={exitCallingSession}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 6,
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                color: "#475569",
-                fontWeight: 600,
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
-            >
-              Cancel
-            </button>
+              <thead>
+                <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                  <th>File</th>
+                  <th>Uploaded By</th>
+                  <th>Created</th>
+                  <th>Summary</th>
+                  <th>Status</th>
+                  {canDeleteImportLog && <th>Action</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {importLogs.map((entry) => {
+                  const isImported = entry.status === "Imported";
+                  return (
+                    <tr key={entry.id}>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPreviousImport(entry)}
+                          style={{
+                            background: "transparent",
+                            border: "none",
+                            padding: 0,
+                            color: "#047857",
+                            fontWeight: 700,
+                            textDecoration: "underline",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {entry.fileName}
+                        </button>
+                      </td>
+                      <td>
+                        <strong>{entry.uploadedByName}</strong>{" "}
+                        <span style={{ fontSize: 11, color: "#64748b" }}>
+                          ({entry.uploadedByRole})
+                        </span>
+                      </td>
+                      <td>{new Date(entry.createdAt).toLocaleString()}</td>
+                      <td>
+                        {isImported
+                          ? `Total ${entry.summary?.total ?? 0} | Created ${
+                              entry.summary?.created ?? 0
+                            } | Updated ${entry.summary?.updated ?? 0} | Errors ${
+                              entry.summary?.errors ?? 0
+                            } | No Change ${entry.summary?.noChange ?? 0}`
+                          : `${entry.rawRows?.length ?? 0} row(s) awaiting mapping`}
+                      </td>
+                      <td>
+                        <span
+                          style={{
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: isImported ? "#dcfce7" : "#fef3c7",
+                            color: isImported ? "#166534" : "#92400e",
+                          }}
+                        >
+                          {entry.status}
+                        </span>
+                      </td>
+                      {canDeleteImportLog && (
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteImportLog(entry.id)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#b91c1c",
+                              fontWeight: 600,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+                {importLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={canDeleteImportLog ? "6" : "5"} style={{ color: "#64748b" }}>
+                      No previous CSV uploads recorded in the database for this campaign yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
-      </section>
-    );
-  }
+      )}
 
-  const sessionCount =
-    filteredSessionLeads.length > 0
-      ? filteredSessionLeads.length
-      : allPendingLeads.length;
-
-  return (
-    <section style={{ display: "grid", gap: 14 }}>
-      <div
-        style={{
-          padding: "14px 16px",
-          borderRadius: 10,
-          border: "1px solid #cbd5e1",
-          background: "#ffffff",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "grid", gap: 3 }}>
-          <h3
-            style={{
-              margin: 0,
-              fontSize: 16,
-              fontWeight: 700,
-              color: "#0f172a",
-            }}
-          >
-            Continuous Calling Session — {campaign?.name || "Campaign"}
-          </h3>
-          <div style={{ fontSize: 12, color: "#64748b" }}>
-            {counts.total} pending ({counts.followUps} follow-ups,{" "}
-            {counts.overdue} due/overdue, {counts.fresh} fresh
-            {counts.unassignedFresh > 0
-              ? `, ${counts.unassignedFresh} unassigned fresh`
-              : ""}
-            ). Use <strong>Prospect Browse</strong> for manual preview calling.
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleStartCallingSession}
-          disabled={sessionCount === 0}
-          style={{
-            padding: "8px 16px",
-            borderRadius: 8,
-            border: "1px solid #15803d",
-            background: sessionCount === 0 ? "#94a3b8" : "#16a34a",
-            color: "#ffffff",
-            fontWeight: 700,
-            fontSize: 13,
-            cursor: sessionCount === 0 ? "not-allowed" : "pointer",
-          }}
-        >
-          Start Calling ({sessionCount})
-        </button>
-      </div>
-
-      <div
-        style={{
-          padding: "12px 14px",
-          borderRadius: 10,
-          border: "1px solid #e2e8f0",
-          background: "#f8fafc",
-          display: "grid",
-          gap: 10,
-        }}
-      >
+      {prospectMode === "api" && (
         <div
           style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
+            padding: 14,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+            display: "grid",
             gap: 10,
+            maxWidth: 680,
           }}
         >
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {[
-              { id: "all", label: `All (${counts.total})` },
-              { id: "follow_up", label: `Follow-Ups (${counts.followUps})` },
-              { id: "overdue", label: `Due / Overdue (${counts.overdue})` },
-              { id: "fresh", label: `Fresh (${counts.fresh})` },
-            ].map((pill) => {
-              const active = queueFilter === pill.id;
-              return (
-                <button
-                  key={pill.id}
-                  type="button"
-                  onClick={() => setQueueFilter(pill.id)}
-                  style={{
-                    padding: "6px 12px",
-                    borderRadius: 999,
-                    border: active ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
-                    background: active ? "#2563eb" : "#ffffff",
-                    color: active ? "#ffffff" : "#334155",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  {pill.label}
-                </button>
-              );
-            })}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <h4 style={{ margin: 0 }}>API Ingest — {campaign.name}</h4>
           </div>
-
+          <div style={{ fontSize: 12, color: "#64748b" }}>
+            Send leads directly from your external tool or system via POST.{" "}
+            <code>user_id</code> is optional per lead; sample uses this campaign&apos;s member IDs.
+          </div>
           <div
             style={{
               display: "flex",
               gap: 8,
               flexWrap: "wrap",
               alignItems: "center",
+              fontSize: 12,
             }}
           >
-            {!isAgentLike && (
-              <select
-                aria-label="Filter by handler"
-                value={selectedAssigneeFilter}
-                onChange={(e) => setSelectedAssigneeFilter(e.target.value)}
-                style={{
-                  padding: "6px 10px",
-                  borderRadius: 7,
-                  border: "1px solid #cbd5e1",
-                  background: "#ffffff",
-                  fontSize: 12,
-                }}
-              >
-                <option value="all">All Handlers</option>
-                <option value="__unassigned__">Unassigned</option>
-                {(teamUsers || []).map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.full_name || u.email}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            <select
-              aria-label="Filter by disposition"
-              value={selectedDispositionFilter}
-              onChange={(e) => setSelectedDispositionFilter(e.target.value)}
+            <code>POST {campaignIngestUrl}</code>
+            <button
+              type="button"
+              onClick={() => handleCopy(curlCommand, "POST cURL command")}
               style={{
-                padding: "6px 10px",
-                borderRadius: 7,
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                fontSize: 12,
+                padding: "4px 10px",
+                borderRadius: 6,
+                border: "1px solid #1d4ed8",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontWeight: 700,
+                cursor: "pointer",
               }}
             >
-              <option value="all">All Dispositions</option>
-              <option value="__none__">No Disposition</option>
-              {campaignDispositions.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by upload type"
-              value={selectedUploadTypeFilter}
-              onChange={(e) => setSelectedUploadTypeFilter(e.target.value)}
-              style={{
-                padding: "6px 10px",
-                borderRadius: 7,
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                fontSize: 12,
-              }}
-            >
-              <option value="all">All Upload Types</option>
-              <option value="CSV">CSV</option>
-              <option value="API">API</option>
-              <option value="Manual">Manual</option>
-            </select>
-
-            <input
-              type="search"
-              placeholder="Search name, phone, disposition..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              style={{
-                padding: "6px 10px",
-                borderRadius: 7,
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                fontSize: 12,
-                minWidth: 190,
-              }}
-            />
+              📋 Copy cURL (POST)
+            </button>
           </div>
+          <textarea
+            rows={10}
+            value={apiSamplePayload}
+            onChange={(e) => {
+              setApiPayloadCustomized(true);
+              setApiSamplePayload(e.target.value);
+            }}
+            style={{
+              padding: 8,
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+              fontFamily: "monospace",
+              fontSize: 12,
+            }}
+          />
         </div>
-
-        {displayedCustomFields.length > 0 && (
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              flexWrap: "wrap",
-              alignItems: "center",
-              paddingTop: 4,
-              borderTop: "1px dashed #cbd5e1",
-            }}
-          >
-            <span style={{ fontSize: 11.5, fontWeight: 700, color: "#475569" }}>
-              Custom Field Filters:
-            </span>
-            {displayedCustomFields.slice(0, 4).map((cf, idx) => {
-              const key = cf.field_key || cf.key || `cf_${idx}`;
-              return (
-                <input
-                  key={cf.id || key}
-                  type="text"
-                  placeholder={cf.label || key}
-                  value={customFieldFilters[key] || ""}
-                  onChange={(e) =>
-                    setCustomFieldFilters((prev) => ({
-                      ...prev,
-                      [key]: e.target.value,
-                    }))
-                  }
-                  style={{
-                    padding: "5px 9px",
-                    borderRadius: 6,
-                    border: "1px solid #cbd5e1",
-                    background: "#ffffff",
-                    fontSize: 12,
-                    minWidth: 140,
-                  }}
-                />
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </section>
+      )}
+    </div>
   );
 }
