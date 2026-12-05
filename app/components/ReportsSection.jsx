@@ -5,6 +5,8 @@ import { getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 const COMPLETED_STATUSES = new Set(["closed", "completed", "converted", "won", "settled"]);
 const OPEN_STATUSES = new Set([
@@ -98,6 +100,24 @@ function formatDuration(sec) {
   const mins = Math.floor(total / 60);
   const rem = total % 60;
   return `${mins}m ${rem}s`;
+}
+
+function formatHhMmSs(seconds) {
+  const sec = Math.max(0, Math.round(Number(seconds || 0)));
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(rem).padStart(
+    2,
+    "0"
+  )}`;
+}
+
+function formatClock(tsValue) {
+  if (!tsValue) return "-";
+  const d = new Date(tsValue);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function extractCustomFormEntries(callRow = {}, linkedLead = null) {
@@ -236,12 +256,6 @@ function exportMultiSheetWorkbook(filename, sheets = []) {
   triggerDownload(blob, filename);
 }
 
-/**
- * Downward hierarchy visibility:
- * - Admin (tenant_admin, admin, super_admin, etc.): sees all tenant users
- * - Agent: sees only self
- * - Supervisor / TL / Manager: sees self + all descendants top-to-bottom (e.g. SV -> TL -> Agent)
- */
 function resolveHierarchyVisibleUsers(allUsers = [], callerProfile = null) {
   const users = Array.isArray(allUsers) ? allUsers : [];
   if (!callerProfile?.id) return users;
@@ -268,6 +282,36 @@ function resolveHierarchyVisibleUsers(allUsers = [], callerProfile = null) {
   return users.filter((u) => allowedIds.has(String(u.id)));
 }
 
+function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inactive" }) {
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        padding: "3px 9px",
+        borderRadius: 999,
+        fontSize: 11.5,
+        fontWeight: 700,
+        background: active ? "#dcfce7" : "#fee2e2",
+        color: active ? "#166534" : "#991b1b",
+        border: `1px solid ${active ? "#86efac" : "#fca5a5"}`,
+      }}
+    >
+      <span
+        style={{
+          width: 9,
+          height: 9,
+          borderRadius: "50%",
+          background: active ? "#16a34a" : "#dc2626",
+          display: "inline-block",
+        }}
+      />
+      {active ? activeLabel : inactiveLabel}
+    </span>
+  );
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -286,13 +330,15 @@ export default function ReportsSection({
   const [minDurationFilter, setMinDurationFilter] = useState("0");
   const [onlyScheduledFollowups, setOnlyScheduledFollowups] = useState(false);
 
+  const [trackingFilter, setTrackingFilter] = useState("all");
+  const [trackingSearch, setTrackingSearch] = useState("");
+
   const [datePreset, setDatePreset] = useState("all_time");
   const [previousDayDate, setPreviousDayDate] = useState(getDefaultPreviousDayYmd);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [callSearch, setCallSearch] = useState("");
 
-  // Scheduled export state
   const scheduleStorageKey = useMemo(() => {
     const tKey = profile?.tenant_id || "global";
     const uKey = profile?.id || "anon";
@@ -662,6 +708,131 @@ export default function ReportsSection({
     activeRange,
     scopedLeads,
   ]);
+
+  // Graphical Agent Tracking Report (Today login count, 15m/1h green/red status, first/last call, connected/not-connected, talktime)
+  const agentTrackingReport = useMemo(() => {
+    const today = getIstDayBounds(0);
+    const nowMs = Date.now();
+    const rawLogs = Array.isArray(callLogs) ? callLogs : [];
+
+    const scopedUsers = visibleUsers.filter((u) => {
+      if (!u?.id) return false;
+      if (selectedUserId !== "all" && selectedUserId !== "__unassigned__") {
+        return String(u.id) === String(selectedUserId);
+      }
+      return true;
+    });
+
+    const rows = scopedUsers.map((u) => {
+      const uid = String(u.id);
+      const userTodayCalls = rawLogs.filter((c) => {
+        const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+        const actorId = String(
+          c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+        );
+        if (actorId !== uid) return false;
+        if (selectedProjectId !== "all") {
+          const pid = String(c.project_id || linkedLead?.project_id || "");
+          if (pid !== String(selectedProjectId)) return false;
+        }
+        return inDateRange(c.created_at, today.start, today.end);
+      });
+
+      const callTimes = userTodayCalls
+        .map((c) => new Date(c.created_at).getTime())
+        .filter((t) => !Number.isNaN(t))
+        .sort((a, b) => a - b);
+
+      const firstCallMs = callTimes.length > 0 ? callTimes[0] : null;
+      const lastCallMs = callTimes.length > 0 ? callTimes[callTimes.length - 1] : null;
+
+      const lastSeenTodayMs =
+        u.last_seen_at && inDateRange(u.last_seen_at, today.start, today.end)
+          ? new Date(u.last_seen_at).getTime()
+          : 0;
+      const lastLoginTodayMs =
+        u.last_login_at && inDateRange(u.last_login_at, today.start, today.end)
+          ? new Date(u.last_login_at).getTime()
+          : 0;
+
+      const latestActivityMs = Math.max(lastCallMs || 0, lastSeenTodayMs, lastLoginTodayMs);
+
+      const loggedInToday =
+        callTimes.length > 0 ||
+        lastSeenTodayMs > 0 ||
+        lastLoginTodayMs > 0 ||
+        uid === String(profile?.id || "");
+
+      const active15Min = latestActivityMs > 0 && nowMs - latestActivityMs <= FIFTEEN_MIN_MS;
+      const active1Hour = latestActivityMs > 0 && nowMs - latestActivityMs <= ONE_HOUR_MS;
+
+      const connectedCalls = userTodayCalls.filter((c) => isConnectedCallRow(c)).length;
+      const totalCalls = userTodayCalls.length;
+      const notConnectedCalls = Math.max(0, totalCalls - connectedCalls);
+      const totalTalktime = userTodayCalls.reduce(
+        (sum, c) => sum + Number(c.duration_seconds || 0),
+        0
+      );
+
+      return {
+        user_id: uid,
+        user_code: u.user_id || "-",
+        email: u.email || "-",
+        name: u.full_name || u.email || uid,
+        role: u.role || "agent",
+        loggedInToday,
+        active15Min,
+        active1Hour,
+        firstCallAt: firstCallMs ? new Date(firstCallMs).toISOString() : null,
+        lastCallAt: lastCallMs ? new Date(lastCallMs).toISOString() : null,
+        totalCalls,
+        connectedCalls,
+        notConnectedCalls,
+        totalTalktime,
+      };
+    });
+
+    const totalCount = rows.length;
+    const loggedInCount = rows.filter((r) => r.loggedInToday).length;
+    const notLoggedInCount = Math.max(0, totalCount - loggedInCount);
+    const active15Count = rows.filter((r) => r.active15Min).length;
+    const active1hCount = rows.filter((r) => r.active1Hour).length;
+    const inactive1hCount = Math.max(0, totalCount - active1hCount);
+
+    return {
+      rows: rows.sort(
+        (a, b) =>
+          Number(b.active15Min) - Number(a.active15Min) ||
+          Number(b.active1Hour) - Number(a.active1Hour) ||
+          Number(b.loggedInToday) - Number(a.loggedInToday) ||
+          a.name.localeCompare(b.name)
+      ),
+      totalCount,
+      loggedInCount,
+      notLoggedInCount,
+      active15Count,
+      active1hCount,
+      inactive1hCount,
+    };
+  }, [visibleUsers, callLogs, leadById, selectedUserId, selectedProjectId, profile?.id]);
+
+  const filteredTrackingRows = useMemo(() => {
+    const q = trackingSearch.trim().toLowerCase();
+    return agentTrackingReport.rows.filter((r) => {
+      if (trackingFilter === "logged_in" && !r.loggedInToday) return false;
+      if (trackingFilter === "not_logged_in" && r.loggedInToday) return false;
+      if (trackingFilter === "active_15m" && !r.active15Min) return false;
+      if (trackingFilter === "active_1h" && !r.active1Hour) return false;
+      if (trackingFilter === "inactive" && r.active1Hour) return false;
+      if (!q) return true;
+      return (
+        String(r.name || "").toLowerCase().includes(q) ||
+        String(r.email || "").toLowerCase().includes(q) ||
+        String(r.user_code || "").toLowerCase().includes(q) ||
+        String(r.role || "").toLowerCase().includes(q)
+      );
+    });
+  }, [agentTrackingReport.rows, trackingFilter, trackingSearch]);
 
   const customFormFieldKeys = useMemo(() => {
     const keys = new Set();
@@ -1093,8 +1264,52 @@ export default function ReportsSection({
 
     exportMultiSheetWorkbook(`${customPrefix}-${dateStamp}.xls`, [
       {
+        name: "Agent Tracking",
+        headers: [
+          "User ID",
+          "Name",
+          "Email",
+          "Role",
+          "Logged In Today",
+          "Last 15 Mins",
+          "Last 1 Hour",
+          "First Call Time",
+          "Last Call Time",
+          "Connected Calls",
+          "Not Connected Calls",
+          "Total Talktime",
+        ],
+        rows: agentTrackingReport.rows.map((r) => [
+          r.user_code,
+          r.name,
+          r.email,
+          r.role,
+          r.loggedInToday ? "Yes" : "No",
+          r.active15Min ? "Green" : "Red",
+          r.active1Hour ? "Green" : "Red",
+          r.firstCallAt ? formatClock(r.firstCallAt) : "-",
+          r.lastCallAt ? formatClock(r.lastCallAt) : "-",
+          r.connectedCalls,
+          r.notConnectedCalls,
+          formatHhMmSs(r.totalTalktime),
+        ]),
+      },
+      {
         name: "Summary & Hierarchy",
-        headers: ["User ID", "Name", "Role", "Assigned Leads", "Open", "Pending", "Completed", "Total Calls", "Connected", "Connect %", "Talk Time (s)", "Avg Duration (s)"],
+        headers: [
+          "User ID",
+          "Name",
+          "Role",
+          "Assigned Leads",
+          "Open",
+          "Pending",
+          "Completed",
+          "Total Calls",
+          "Connected",
+          "Connect %",
+          "Talk Time (s)",
+          "Avg Duration (s)",
+        ],
         rows: agentBreakdown.map((r) => [
           r.user_code,
           r.name,
@@ -1117,7 +1332,19 @@ export default function ReportsSection({
       },
       {
         name: "Campaign-Wise",
-        headers: ["Campaign", "Total Leads", "Today Added", "Yesterday Added", "Assigned", "Unassigned", "Open", "Pending", "Completed", "Total Calls", "Connected Calls"],
+        headers: [
+          "Campaign",
+          "Total Leads",
+          "Today Added",
+          "Yesterday Added",
+          "Assigned",
+          "Unassigned",
+          "Open",
+          "Pending",
+          "Completed",
+          "Total Calls",
+          "Connected Calls",
+        ],
         rows: campaignBreakdown.map((r) => [
           r.campaign_name,
           r.total_leads,
@@ -1134,7 +1361,19 @@ export default function ReportsSection({
       },
       {
         name: "Source-Wise",
-        headers: ["Source", "Today Added", "Yesterday Added", "Previous Day", "Selected Period", "Total Leads", "Assigned", "Unassigned", "Open", "Pending", "Completed"],
+        headers: [
+          "Source",
+          "Today Added",
+          "Yesterday Added",
+          "Previous Day",
+          "Selected Period",
+          "Total Leads",
+          "Assigned",
+          "Unassigned",
+          "Open",
+          "Pending",
+          "Completed",
+        ],
         rows: sourceBreakdown.map((r) => [
           r.source,
           r.today_added,
@@ -1151,7 +1390,14 @@ export default function ReportsSection({
       },
       {
         name: "Dispositions",
-        headers: ["Disposition", "Total Calls", "Share %", "Connected Calls", "Not Connected Calls", "Avg Duration (s)"],
+        headers: [
+          "Disposition",
+          "Total Calls",
+          "Share %",
+          "Connected Calls",
+          "Not Connected Calls",
+          "Avg Duration (s)",
+        ],
         rows: dispositionBreakdown.map((r) => [
           r.disposition,
           r.total_calls,
@@ -1163,7 +1409,18 @@ export default function ReportsSection({
       },
       {
         name: "Call Logs",
-        headers: ["Time", "Lead", "Phone", "Campaign", "Source", "User", "Status", "Disposition", "Duration (s)", "Notes"],
+        headers: [
+          "Time",
+          "Lead",
+          "Phone",
+          "Campaign",
+          "Source",
+          "User",
+          "Status",
+          "Disposition",
+          "Duration (s)",
+          "Notes",
+        ],
         rows: normalizedCallRecords.map((c) => {
           const u = c.user_id ? userById[c.user_id] : null;
           return [
@@ -1196,11 +1453,14 @@ export default function ReportsSection({
     setCustomStart("");
     setCustomEnd("");
     setCallSearch("");
+    setTrackingFilter("all");
+    setTrackingSearch("");
   }
 
   function handleAddSchedule(e) {
     e.preventDefault();
-    const trimmedName = scheduleName.trim() || `${scheduleFrequency.toUpperCase()} Report (${scheduleTimeIst} IST)`;
+    const trimmedName =
+      scheduleName.trim() || `${scheduleFrequency.toUpperCase()} Report (${scheduleTimeIst} IST)`;
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: trimmedName,
@@ -1277,6 +1537,10 @@ export default function ReportsSection({
 
   const reportTabs = [
     { id: "overview", label: "Overview & Summary" },
+    {
+      id: "agent_tracking",
+      label: `Agent Tracking (${agentTrackingReport.loggedInCount}/${agentTrackingReport.totalCount} Logged In)`,
+    },
     { id: "campaign", label: `Campaign-Wise (${campaignBreakdown.length})` },
     {
       id: "agent",
@@ -1309,6 +1573,15 @@ export default function ReportsSection({
     return "Showing report for your downward hierarchy scope";
   }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length]);
 
+  const trackingChartSeries = [
+    { label: "Logged In Today", count: agentTrackingReport.loggedInCount, color: "#2563eb" },
+    { label: "Active (15m)", count: agentTrackingReport.active15Count, color: "#16a34a" },
+    { label: "Active (1h)", count: agentTrackingReport.active1hCount, color: "#0d9488" },
+    { label: "Inactive (1h)", count: agentTrackingReport.inactive1hCount, color: "#dc2626" },
+    { label: "Not Logged In", count: agentTrackingReport.notLoggedInCount, color: "#64748b" },
+  ];
+  const trackingMax = Math.max(1, agentTrackingReport.totalCount);
+
   return (
     <section>
       <div
@@ -1322,7 +1595,7 @@ export default function ReportsSection({
         }}
       >
         <div>
-          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 5</h3>
+          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 6</h3>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{hierarchySubtitle}</div>
         </div>
 
@@ -1669,6 +1942,246 @@ export default function ReportsSection({
           </div>
         ))}
       </div>
+
+      {activeReportTab === "agent_tracking" && (
+        <div style={{ marginBottom: 22 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <div>
+              <h4 style={{ margin: 0 }}>
+                📊 Graphical Agent Tracking &amp; Daily Calling Activity Report (00:00 – 23:59)
+              </h4>
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                Agents logged in today: <strong>{agentTrackingReport.loggedInCount}</strong> of{" "}
+                <strong>{agentTrackingReport.totalCount}</strong> · Green = active within window · Red = inactive / not active
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <input
+                type="text"
+                placeholder="Search agent name or email..."
+                value={trackingSearch}
+                onChange={(e) => setTrackingSearch(e.target.value)}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 12,
+                  minWidth: 190,
+                }}
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  exportRowsToCsv(
+                    `agent-tracking-${dateStamp}.csv`,
+                    [
+                      "User ID",
+                      "Name",
+                      "Email",
+                      "Role",
+                      "Logged In Today",
+                      "Last 15 Mins",
+                      "Last 1 Hour",
+                      "First Call Time",
+                      "Last Call Time",
+                      "Connected Calls",
+                      "Not Connected Calls",
+                      "Total Talktime",
+                    ],
+                    filteredTrackingRows.map((r) => [
+                      r.user_code,
+                      r.name,
+                      r.email,
+                      r.role,
+                      r.loggedInToday ? "Yes" : "No",
+                      r.active15Min ? "Green" : "Red",
+                      r.active1Hour ? "Green" : "Red",
+                      r.firstCallAt ? formatClock(r.firstCallAt) : "-",
+                      r.lastCallAt ? formatClock(r.lastCallAt) : "-",
+                      r.connectedCalls,
+                      r.notConnectedCalls,
+                      formatHhMmSs(r.totalTalktime),
+                    ])
+                  )
+                }
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid #0f766e",
+                  background: "#0d9488",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                ⬇️ Export Tracking CSV
+              </button>
+            </div>
+          </div>
+
+          {/* Quick filter chips */}
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 14 }}>
+            {[
+              { id: "all", label: `Displaying all ${agentTrackingReport.totalCount} users` },
+              { id: "logged_in", label: `Logged In Today (${agentTrackingReport.loggedInCount})` },
+              { id: "active_15m", label: `Active Last 15m (${agentTrackingReport.active15Count})` },
+              { id: "active_1h", label: `Active Last 1h (${agentTrackingReport.active1hCount})` },
+              { id: "inactive", label: `Not Active 1h (${agentTrackingReport.inactive1hCount})` },
+              { id: "not_logged_in", label: `Not Logged In (${agentTrackingReport.notLoggedInCount})` },
+            ].map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setTrackingFilter(chip.id)}
+                style={{
+                  padding: "5px 10px",
+                  borderRadius: 7,
+                  border: trackingFilter === chip.id ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+                  background: trackingFilter === chip.id ? "#2563eb" : "#ffffff",
+                  color: trackingFilter === chip.id ? "#ffffff" : "#334155",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Graphical SVG Bar Chart for Today's Agent Login & Activity */}
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 10,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              marginBottom: 16,
+            }}
+          >
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a", marginBottom: 6 }}>
+              Agent Login &amp; Activity Summary Graph ({agentTrackingReport.loggedInCount} /{" "}
+              {agentTrackingReport.totalCount} Logged In Today)
+            </div>
+            <svg
+              viewBox="0 0 620 210"
+              role="img"
+              aria-label="Graphical agent login and activity report"
+              style={{ width: "100%", maxWidth: 720, height: "auto", display: "block" }}
+            >
+              <line x1="145" y1="14" x2="145" y2="188" stroke="#cbd5e1" strokeWidth="1.5" />
+              <line x1="145" y1="188" x2="590" y2="188" stroke="#cbd5e1" strokeWidth="1.5" />
+              {trackingChartSeries.map((item, index) => {
+                const y = 20 + index * 34;
+                const width = Math.max(4, Math.round((item.count / trackingMax) * 365));
+                return (
+                  <g key={item.label}>
+                    <text
+                      x="135"
+                      y={y + 13}
+                      textAnchor="end"
+                      fontSize="12"
+                      fontWeight="600"
+                      fill="#334155"
+                    >
+                      {item.label}
+                    </text>
+                    <rect x="152" y={y} width={width} height="18" rx="4" fill={item.color} />
+                    <text
+                      x={160 + width}
+                      y={y + 13}
+                      fontSize="12"
+                      fontWeight="700"
+                      fill="#0f172a"
+                    >
+                      {item.count} / {agentTrackingReport.totalCount}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          {/* Agent Tracking Table */}
+          <div style={{ overflowX: "auto" }}>
+            <table
+              border="1"
+              cellPadding="8"
+              style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+            >
+              <thead>
+                <tr style={{ background: "#f1f5f9" }}>
+                  <th>User / Email</th>
+                  <th>Role</th>
+                  <th>Today Login</th>
+                  <th>Call Activity in Last 15 Mins</th>
+                  <th>Call Activity in Last 1 Hour</th>
+                  <th>First Call Time</th>
+                  <th>Last Call Time</th>
+                  <th>Connected Calls</th>
+                  <th>Not-Connected Calls</th>
+                  <th>Total Talktime</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredTrackingRows.map((row) => (
+                  <tr key={row.user_id}>
+                    <td>
+                      <div>
+                        <strong>{row.name}</strong>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "#64748b" }}>{row.email}</div>
+                    </td>
+                    <td>{row.role}</td>
+                    <td>
+                      <StatusIndicator
+                        active={row.loggedInToday}
+                        activeLabel="Logged In"
+                        inactiveLabel="Not Logged In"
+                      />
+                    </td>
+                    <td>
+                      <StatusIndicator
+                        active={row.active15Min}
+                        activeLabel="Active (15m)"
+                        inactiveLabel="Inactive"
+                      />
+                    </td>
+                    <td>
+                      <StatusIndicator
+                        active={row.active1Hour}
+                        activeLabel="Active (1h)"
+                        inactiveLabel="Inactive"
+                      />
+                    </td>
+                    <td>{formatClock(row.firstCallAt)}</td>
+                    <td>{formatClock(row.lastCallAt)}</td>
+                    <td>{row.connectedCalls}</td>
+                    <td>{row.notConnectedCalls}</td>
+                    <td>{formatHhMmSs(row.totalTalktime)}</td>
+                  </tr>
+                ))}
+                {filteredTrackingRows.length === 0 && (
+                  <tr>
+                    <td colSpan="10">No users match the selected tracking filter.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {activeReportTab === "scheduled_exports" && (
         <div style={{ marginBottom: 20 }}>
