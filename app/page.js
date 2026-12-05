@@ -1509,6 +1509,7 @@ export default function HomePage() {
             reportData={reportData}
             profile={profile}
             leads={scopedLeads}
+            callLogs={scopedCallLogs}
             teamUsers={hierarchyOnlyTeamUsers}
             activeProjects={visibleAllProjects}
             session={session}
