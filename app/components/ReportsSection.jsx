@@ -100,6 +100,35 @@ function formatDuration(sec) {
   return `${mins}m ${rem}s`;
 }
 
+function extractCustomFormEntries(callRow = {}, linkedLead = null) {
+  const entries = {};
+  const candidates = [
+    callRow?.form_data,
+    callRow?.custom_fields,
+    callRow?.form_values,
+    callRow?.responses,
+    callRow?.metadata?.form_data,
+    callRow?.metadata?.custom_fields,
+    linkedLead?.form_data,
+    linkedLead?.custom_fields,
+  ];
+
+  for (const obj of candidates) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+    for (const [rawKey, rawVal] of Object.entries(obj)) {
+      const key = String(rawKey || "").trim();
+      if (!key) continue;
+      if (rawVal === undefined || rawVal === null || rawVal === "") continue;
+      if (entries[key] === undefined) {
+        entries[key] =
+          typeof rawVal === "object" ? JSON.stringify(rawVal) : String(rawVal);
+      }
+    }
+  }
+
+  return entries;
+}
+
 function exportRowsToCsv(filename, headers, rows) {
   const escapeCell = (val) => {
     const str = val === null || val === undefined ? "" : String(val);
@@ -318,7 +347,7 @@ export default function ReportsSection({
 
     if (rawLogs.length > 0) {
       return rawLogs
-        .map((c) => {
+        .map((c, idx) => {
           const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
           const actorId =
             c.agent_id ||
@@ -330,8 +359,10 @@ export default function ReportsSection({
           const projectId = c.project_id || linkedLead?.project_id || "";
           const source = String(c.source || linkedLead?.source || "").trim();
           const durationSeconds = Number(c.duration_seconds || 0);
+          const customFormData = extractCustomFormEntries(c, linkedLead);
           return {
-            id: c.id || `${c.phone}-${c.created_at}`,
+            id: c.id || `${c.phone || "call"}-${c.created_at || idx}`,
+            lead_id: c.lead_id || linkedLead?.id || "",
             created_at: c.created_at,
             phone: c.phone || linkedLead?.phone || "-",
             lead_name: linkedLead?.name || c.lead_name || "-",
@@ -342,7 +373,9 @@ export default function ReportsSection({
             status: c.status || "-",
             disposition: c.disposition || "-",
             duration_seconds: durationSeconds,
+            follow_up_at: c.follow_up_at || linkedLead?.follow_up_at || "",
             notes: c.notes || "-",
+            custom_form_data: customFormData,
             connected: isConnectedCallRow(c),
           };
         })
@@ -382,6 +415,7 @@ export default function ReportsSection({
         const dur = Number(l.call_duration || l.custom_fields?.call_duration || 0) || 0;
         derived.push({
           id: l.id,
+          lead_id: l.id,
           created_at: callTime,
           phone: l.phone || "-",
           lead_name: l.name || "-",
@@ -392,7 +426,9 @@ export default function ReportsSection({
           status: st,
           disposition: l.disposition || "-",
           duration_seconds: dur,
+          follow_up_at: l.follow_up_at || "",
           notes: l.notes || "-",
+          custom_form_data: extractCustomFormEntries({}, l),
           connected: !isNotConnectedDisposition(l.disposition),
         });
       }
@@ -412,6 +448,39 @@ export default function ReportsSection({
     activeRange,
     scopedLeads,
   ]);
+
+  const customFormFieldKeys = useMemo(() => {
+    const keys = new Set();
+    for (const rec of normalizedCallRecords) {
+      for (const k of Object.keys(rec.custom_form_data || {})) {
+        keys.add(k);
+      }
+    }
+    return Array.from(keys).sort((a, b) => a.localeCompare(b));
+  }, [normalizedCallRecords]);
+
+  const transactionRows = useMemo(() => {
+    return normalizedCallRecords.map((c) => {
+      const u = c.user_id ? userById[c.user_id] : null;
+      return {
+        transaction_id: c.id,
+        call_time: c.created_at ? new Date(c.created_at).toLocaleString() : "-",
+        lead_id: c.lead_id || "-",
+        lead_name: c.lead_name || "-",
+        phone: c.phone || "-",
+        campaign_name: c.project_id ? projectNameById[c.project_id] || c.project_id : "-",
+        source: c.source || "-",
+        user_name: u ? u.full_name || u.user_id || u.email : "-",
+        user_role: u?.role || "-",
+        call_status: c.status || "-",
+        disposition_outcome: c.disposition || "-",
+        duration_seconds: c.duration_seconds || 0,
+        follow_up_at: c.follow_up_at ? new Date(c.follow_up_at).toLocaleString() : "-",
+        notes: c.notes || "-",
+        custom_form_data: c.custom_form_data || {},
+      };
+    });
+  }, [normalizedCallRecords, userById, projectNameById]);
 
   const sourceBreakdown = useMemo(() => {
     const today = getIstDayBounds(0);
@@ -735,6 +804,9 @@ export default function ReportsSection({
       const u = c.user_id ? userById[c.user_id] : null;
       const userName = u ? `${u.full_name || ""} ${u.user_id || ""} ${u.email || ""}` : "";
       const campName = c.project_id ? projectNameById[c.project_id] || "" : "";
+      const customText = Object.entries(c.custom_form_data || {})
+        .map(([k, v]) => `${k} ${v}`)
+        .join(" ");
       return (
         String(c.phone || "").toLowerCase().includes(q) ||
         String(c.lead_name || "").toLowerCase().includes(q) ||
@@ -742,12 +814,57 @@ export default function ReportsSection({
         String(c.status || "").toLowerCase().includes(q) ||
         String(c.notes || "").toLowerCase().includes(q) ||
         userName.toLowerCase().includes(q) ||
-        campName.toLowerCase().includes(q)
+        campName.toLowerCase().includes(q) ||
+        customText.toLowerCase().includes(q)
       );
     });
   }, [normalizedCallRecords, callSearch, userById, projectNameById]);
 
   const { summary, dispositions, leadStatuses, recentCalls } = computedStats;
+  const dateStamp = new Date().toISOString().slice(0, 10);
+
+  function handleDownloadTransactionsAndFormCsv(rowsToExport = transactionRows) {
+    const baseHeaders = [
+      "Transaction ID",
+      "Call Time",
+      "Lead ID",
+      "Lead Name",
+      "Phone",
+      "Campaign",
+      "Source",
+      "User",
+      "Role",
+      "Call Status",
+      "Disposition Outcome",
+      "Duration (s)",
+      "Follow-Up At",
+      "Notes",
+    ];
+    const dynamicHeaders = customFormFieldKeys.map((k) => `Form: ${k}`);
+    const csvRows = rowsToExport.map((r) => [
+      r.transaction_id,
+      r.call_time,
+      r.lead_id,
+      r.lead_name,
+      r.phone,
+      r.campaign_name,
+      r.source,
+      r.user_name,
+      r.user_role,
+      r.call_status,
+      r.disposition_outcome,
+      r.duration_seconds,
+      r.follow_up_at,
+      r.notes,
+      ...customFormFieldKeys.map((k) => r.custom_form_data?.[k] ?? ""),
+    ]);
+
+    exportRowsToCsv(
+      `call-transactions-disposition-form-${dateStamp}.csv`,
+      [...baseHeaders, ...dynamicHeaders],
+      csvRows
+    );
+  }
 
   const cards = [
     { label: "Total Calls", value: summary.total_calls, icon: "📞", bg: "#eff6ff", border: "#bfdbfe" },
@@ -779,6 +896,10 @@ export default function ReportsSection({
     },
     { id: "source", label: `Source-Wise (${sourceBreakdown.length})` },
     { id: "disposition", label: `Dispositions (${dispositionBreakdown.length})` },
+    {
+      id: "transactions",
+      label: `Transaction & Form Detail (${transactionRows.length})`,
+    },
     { id: "call_logs", label: `Call Logs (${normalizedCallRecords.length})` },
     { id: "workload", label: "Workload & Funnel" },
   ];
@@ -799,8 +920,6 @@ export default function ReportsSection({
     return "Showing report for your downward hierarchy scope";
   }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length]);
 
-  const dateStamp = new Date().toISOString().slice(0, 10);
-
   return (
     <section>
       <div
@@ -814,11 +933,28 @@ export default function ReportsSection({
         }}
       >
         <div>
-          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 3</h3>
+          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 4</h3>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{hierarchySubtitle}</div>
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            onClick={() => handleDownloadTransactionsAndFormCsv(transactionRows)}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 7,
+              border: "1px solid #0f766e",
+              background: "#0d9488",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12.5,
+              cursor: "pointer",
+            }}
+          >
+            ⬇️ Download Transaction + Form CSV ({transactionRows.length})
+          </button>
+
           <select
             value={datePreset}
             onChange={(e) => setDatePreset(e.target.value)}
@@ -1000,6 +1136,104 @@ export default function ReportsSection({
           </div>
         ))}
       </div>
+
+      {activeReportTab === "transactions" && (
+        <div style={{ marginBottom: 20 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 8,
+              marginBottom: 8,
+            }}
+          >
+            <div>
+              <h4 style={{ margin: 0 }}>
+                🧾 Call Transaction, Disposition &amp; Custom Form Detail ({transactionRows.length})
+              </h4>
+              <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                Each row preserves an individual call transaction with its disposition outcome and captured custom form fields.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleDownloadTransactionsAndFormCsv(transactionRows)}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Export All Transactions + Form Fields CSV
+            </button>
+          </div>
+
+          <div style={{ overflowX: "auto" }}>
+            <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+              <thead>
+                <tr style={{ background: "#f1f5f9" }}>
+                  <th>Transaction ID</th>
+                  <th>Call Time</th>
+                  <th>Lead</th>
+                  <th>Phone</th>
+                  <th>Campaign</th>
+                  <th>User</th>
+                  <th>Disposition Outcome</th>
+                  <th>Duration</th>
+                  <th>Custom Form Fields &amp; Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {transactionRows.slice(0, 100).map((row) => {
+                  const formEntries = Object.entries(row.custom_form_data || {});
+                  return (
+                    <tr key={row.transaction_id}>
+                      <td>{row.transaction_id}</td>
+                      <td>{row.call_time}</td>
+                      <td>{row.lead_name}</td>
+                      <td><strong>{row.phone}</strong></td>
+                      <td>{row.campaign_name}</td>
+                      <td>{row.user_name}</td>
+                      <td><strong>{row.disposition_outcome}</strong></td>
+                      <td>{row.duration_seconds}s</td>
+                      <td>
+                        {formEntries.length > 0 ? (
+                          <div>
+                            {formEntries.map(([k, v]) => (
+                              <div key={k}>
+                                <strong>{k}:</strong> {v}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <span>-</span>
+                        )}
+                        {row.notes && row.notes !== "-" && (
+                          <div style={{ color: "#475569", marginTop: 4 }}>
+                            <strong>Notes:</strong> {row.notes}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {transactionRows.length === 0 && (
+                  <tr>
+                    <td colSpan="9">No call transactions available for the selected filters.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {activeReportTab === "campaign" && (
         <div style={{ marginBottom: 20 }}>
