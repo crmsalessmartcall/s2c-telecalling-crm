@@ -1,159 +1,124 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import {
-  buildWhatsAppUrl,
-  isMobileBrowser,
-  normalizePhoneForWhatsApp,
-  renderWhatsAppTemplate,
-} from "@/app/components/whatsapp/whatsappHelpers";
+import React, { useEffect, useMemo, useState } from "react";
+import { buildWhatsAppUrl } from "./whatsappHelpers";
 
-const FALLBACK_TEMPLATE = {
-  id: "__default__",
-  name: "Standard Greeting",
-  body: "Hi {{name}}, regarding your inquiry for {{amount}} — please let us know a good time to connect.",
-};
+function replacePlaceholders(templateText, lead = {}) {
+  const firstName = String(lead.name || lead.full_name || "there").trim().split(/\s+/)[0] || "there";
+  const fullName = String(lead.name || lead.full_name || "there").trim() || "there";
+  const phone = String(lead.phone || lead.mobile || "").trim();
+  const campaignName = String(lead.campaign_name || lead.project_name || "").trim();
+
+  return String(templateText || "")
+    .replace(/\{\{\s*name\s*\}\}/gi, fullName)
+    .replace(/\{\{\s*first_name\s*\}\}/gi, firstName)
+    .replace(/\{\{\s*phone\s*\}\}/gi, phone)
+    .replace(/\{\{\s*campaign\s*\}\}/gi, campaignName);
+}
 
 export default function QuickContactActions({
   lead = {},
   templates = [],
-  useTelephony = false,
-  onCallInitiated,
-  onWhatsAppOpened,
+  hidePhone = false,
+  defaultCountryCode = "91",
+  onLogActivity = null,
 }) {
-  const campaignTemplates = useMemo(() => {
-    const pid = String(lead?.project_id || "");
-    const scoped = (templates || []).filter(
-      (t) => !pid || !t.project_id || String(t.project_id) === pid
-    );
-    return scoped.length > 0 ? scoped : [FALLBACK_TEMPLATE];
-  }, [templates, lead?.project_id]);
+  const rawPhone = lead?.phone || lead?.mobile || "";
+  const hasPhone = Boolean(String(rawPhone || "").replace(/\D/g, ""));
 
-  const [selectedTemplateId, setSelectedTemplateId] = useState("");
-  const [copiedNotice, setCopiedNotice] = useState("");
+  const availableTemplates = useMemo(
+    () => (Array.isArray(templates) ? templates.filter(Boolean) : []),
+    [templates]
+  );
+
+  const [selectedTemplateId, setSelectedTemplateId] = useState(
+    () => availableTemplates[0]?.id || ""
+  );
+  const [statusMessage, setStatusMessage] = useState("");
 
   useEffect(() => {
-    const def = campaignTemplates.find((t) => t.is_default) || campaignTemplates[0];
-    if (def && !campaignTemplates.some((t) => String(t.id) === String(selectedTemplateId))) {
-      setSelectedTemplateId(String(def.id));
+    if (!availableTemplates.length) {
+      setSelectedTemplateId("");
+      return;
     }
-  }, [campaignTemplates, selectedTemplateId]);
+    const stillExists = availableTemplates.some((t) => String(t.id) === String(selectedTemplateId));
+    if (!stillExists) {
+      setSelectedTemplateId(availableTemplates[0].id);
+    }
+  }, [availableTemplates, selectedTemplateId]);
 
   const activeTemplate = useMemo(
     () =>
-      campaignTemplates.find((t) => String(t.id) === String(selectedTemplateId)) ||
-      campaignTemplates[0] ||
-      FALLBACK_TEMPLATE,
-    [campaignTemplates, selectedTemplateId]
+      availableTemplates.find((t) => String(t.id) === String(selectedTemplateId)) ||
+      availableTemplates[0] ||
+      null,
+    [availableTemplates, selectedTemplateId]
   );
 
-  const renderedMessage = useMemo(
-    () => renderWhatsAppTemplate(activeTemplate.body, lead),
-    [activeTemplate.body, lead]
-  );
-
-  const waPhone = normalizePhoneForWhatsApp(lead?.phone);
-  const telPhone = String(lead?.phone || "").replace(/[^+\d]/g, "");
-
-  async function handleWhatsAppClick() {
-    if (!waPhone) {
-      alert("Valid customer phone number is missing.");
+  const handleCallClick = () => {
+    if (!hasPhone) {
+      setStatusMessage("No valid phone number available for this lead.");
       return;
     }
 
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(renderedMessage);
-        setCopiedNotice("Copied & opened");
-        setTimeout(() => setCopiedNotice(""), 2500);
-      }
-    } catch {
-      // Clipboard may be blocked on some mobile browsers; wa.me URL still carries text
-    }
+    const digitsOnly = String(rawPhone).replace(/\D/g, "");
+    const telTarget = digitsOnly.length === 10 ? `+${defaultCountryCode}${digitsOnly}` : `+${digitsOnly}`;
 
-    const mobile = isMobileBrowser();
-    const url = buildWhatsAppUrl(waPhone, renderedMessage, mobile);
-
-    if (typeof onWhatsAppOpened === "function") {
-      onWhatsAppOpened({
-        lead,
-        template: activeTemplate,
-        message: renderedMessage,
-        phone: waPhone,
-        url,
+    setStatusMessage("");
+    if (typeof onLogActivity === "function") {
+      onLogActivity({
+        type: "call",
+        leadId: lead?.id,
+        phone: rawPhone,
       });
     }
 
-    if (mobile) {
-      window.location.href = url;
-    } else {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
-  }
+    window.location.href = `tel:${telTarget}`;
+  };
 
-  function handleCallClick() {
-    if (!telPhone) {
-      alert("Customer phone number is missing.");
+  const handleWhatsAppClick = () => {
+    if (!hasPhone) {
+      setStatusMessage("No valid WhatsApp phone number available for this lead.");
       return;
     }
 
-    const startedAt = new Date().toISOString();
-    const mobile = isMobileBrowser();
+    const bodyText = activeTemplate?.body || activeTemplate?.message || activeTemplate?.content || "";
+    const resolvedMessage = bodyText ? replacePlaceholders(bodyText, lead) : "";
+    const url = buildWhatsAppUrl(rawPhone, resolvedMessage, false, defaultCountryCode);
 
-    if (typeof onCallInitiated === "function") {
-      onCallInitiated({
-        lead,
-        phone: telPhone,
-        startedAt,
-        mode: useTelephony ? "telephony" : mobile ? "mobile" : "desktop",
+    if (!url) {
+      setStatusMessage("Unable to build WhatsApp link from this phone number.");
+      return;
+    }
+
+    setStatusMessage("");
+    if (typeof onLogActivity === "function") {
+      onLogActivity({
+        type: "whatsapp",
+        leadId: lead?.id,
+        templateId: activeTemplate?.id || null,
+        phone: rawPhone,
       });
     }
 
-    if (useTelephony) return;
-
-    if (mobile) {
-      window.location.href = `tel:${telPhone}`;
-    } else {
-      alert(`Laptop detected: Please call ${telPhone} (${lead?.name || "Customer"}) from your mobile phone.`);
-    }
-  }
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
 
   return (
-    <div style={{ display: "inline-flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-      <button
-        type="button"
-        onClick={handleCallClick}
-        style={{
-          padding: "6px 12px",
-          borderRadius: 7,
-          border: "1px solid #1d4ed8",
-          background: "#2563eb",
-          color: "#ffffff",
-          fontWeight: 700,
-          fontSize: 12.5,
-          cursor: "pointer",
-        }}
-      >
-        📞 Call
-      </button>
-
-      {campaignTemplates.length > 1 && (
+    <div className="flex flex-wrap items-center gap-2">
+      {availableTemplates.length > 0 && (
         <select
-          value={String(activeTemplate.id)}
-          onChange={(e) => setSelectedTemplateId(e.target.value)}
-          title="Select WhatsApp Template"
-          style={{
-            padding: "5px 8px",
-            borderRadius: 7,
-            border: "1px solid #cbd5e1",
-            background: "#ffffff",
-            fontSize: 12,
-            maxWidth: 165,
+          value={selectedTemplateId}
+          onChange={(e) => {
+            setSelectedTemplateId(e.target.value);
+            setStatusMessage("");
           }}
+          aria-label="Select WhatsApp template"
+          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 focus:border-slate-500 focus:outline-none"
         >
-          {campaignTemplates.map((tpl) => (
-            <option key={tpl.id} value={String(tpl.id)}>
-              {tpl.name}
+          {availableTemplates.map((tpl) => (
+            <option key={tpl.id} value={tpl.id}>
+              {tpl.name || tpl.title || "Template"}
             </option>
           ))}
         </select>
@@ -161,24 +126,26 @@ export default function QuickContactActions({
 
       <button
         type="button"
-        onClick={handleWhatsAppClick}
-        title={renderedMessage}
-        style={{
-          padding: "6px 12px",
-          borderRadius: 7,
-          border: "1px solid #15803d",
-          background: "#16a34a",
-          color: "#ffffff",
-          fontWeight: 700,
-          fontSize: 12.5,
-          cursor: "pointer",
-        }}
+        onClick={handleCallClick}
+        disabled={!hasPhone}
+        className="rounded bg-slate-800 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
       >
-        💬 WhatsApp
+        {hidePhone ? "Call Lead" : `Call (${rawPhone || "N/A"})`}
       </button>
 
-      {copiedNotice && (
-        <span style={{ fontSize: 11.5, color: "#15803d", fontWeight: 600 }}>{copiedNotice}</span>
+      <button
+        type="button"
+        onClick={handleWhatsAppClick}
+        disabled={!hasPhone}
+        className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        WhatsApp
+      </button>
+
+      {statusMessage && (
+        <span className="text-xs text-amber-700" role="status">
+          {statusMessage}
+        </span>
       )}
     </div>
   );
