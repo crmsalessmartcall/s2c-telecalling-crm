@@ -364,7 +364,7 @@ export async function GET(req) {
         item.completed_leads += 1;
       }
     }
-
+    fetch("/api/reports?project_id=931ba163-b1cd-4e35-962b-4b4d7833b71e").then(async r => console.log(r.status, await r.text()));
     const sourceBreakdown = Array.from(sourceMap.values()).sort(
       (a, b) => b.filtered_leads - a.filtered_leads || b.total_leads - a.total_leads
     );
