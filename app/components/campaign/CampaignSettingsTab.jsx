@@ -3,7 +3,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
+// Inside your Campaign Settings / Campaign Detail tab
+import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 
+<CampaignWhatsAppTemplatesTab
+  projectId={activeCampaign.id}
+  customFields={activeCampaign.custom_fields || []}
+  authHeaders={authHeaders}
+/>;
 function toKey(raw) {
   const cleaned = String(raw || "")
     .trim()
