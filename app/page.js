@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import {
@@ -95,6 +95,21 @@ const ADMIN_ROLES = new Set([
   "provisioning",
   "platform_ops",
 ]);
+
+const REPORTING_ROLES = new Set([
+  "super_admin",
+  "admin",
+  "tenant_admin",
+  "supervisor",
+  "team_leader",
+  "team_lead",
+  "manager",
+  "billing",
+  "support",
+  "noc",
+  "platform_ops",
+]);
+
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = [
   "inactive",
@@ -103,6 +118,37 @@ const ARCHIVED_STATUSES = [
   "completed",
   "disabled",
 ];
+
+class SectionErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { errorMessage: "" };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { errorMessage: error?.message || "Failed to render section." };
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <div
+          style={{
+            padding: 16,
+            borderRadius: 10,
+            border: "1px solid #fecaca",
+            background: "#fef2f2",
+            color: "#991b1b",
+            fontSize: 13,
+          }}
+        >
+          <strong>Report Render Error:</strong> {this.state.errorMessage}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function resolveVisibleTabsForProfile(prof) {
   if (!prof?.role) return ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
@@ -133,7 +179,6 @@ export function resolveVisibleTabsForProfile(prof) {
     resolved = resolved.filter((t) => !customHidden.has(t));
   }
 
-  // Tenant Admin does not carry a calling license and must not access Dialer
   if (isTenantAdminRole(prof.role)) {
     resolved = resolved.filter((t) => t !== "Dialer");
   }
@@ -548,25 +593,6 @@ export default function HomePage() {
         currentProfile?.role === "super_admin" ||
         currentProfile?.role === "provisioning" ||
         isGlobalStaffProfile(currentProfile);
-      const reportingRoles = new Set([
-        "super_admin",
-        "admin",
-        "tenant_admin",
-        "supervisor",
-        "team_leader",
-        "team_lead",
-        "manager",
-        "billing",
-        "support",
-        "noc",
-        "platform_ops",
-        ]);
-  const hasExplicitViewReports = hasPermission(profile, "view_reports");
-  const explicitlyDeniedReports = profile?.permissions?.view_reports === false;
-  const canViewReports =
-    !isProvisioning &&
-    !explicitlyDeniedReports &&
-    (isSuperAdmin || hasExplicitViewReports || reportingRoles.has(String(profile?.role || "").toLowerCase()));
 
       const repParams = new URLSearchParams();
       if (projectId && projectId !== "all") {
@@ -1127,8 +1153,14 @@ export default function HomePage() {
   const canDeleteProject = DELETE_PROJECT_ROLES.has(profile.role);
   const canViewProspectBrowse =
     isSuperAdmin || hasPermission(profile, "prospect_browse");
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const explicitlyDeniedReports = profile?.permissions?.view_reports === false;
   const canViewReports =
-    !isProvisioning && (isSuperAdmin || hasPermission(profile, "view_reports"));
+    !isProvisioning &&
+    !explicitlyDeniedReports &&
+    (isSuperAdmin ||
+      hasPermission(profile, "view_reports") ||
+      REPORTING_ROLES.has(normalizedRole));
 
   return (
     <div
@@ -1472,14 +1504,16 @@ export default function HomePage() {
       )}
 
       {effectiveActiveTab === "Reports" && canViewReports && (
-        <ReportsSection
-          reportData={reportData}
-          profile={profile}
-          leads={scopedLeads}
-          teamUsers={hierarchyOnlyTeamUsers}
-          activeProjects={visibleAllProjects}
-          session={session}
-        />
+        <SectionErrorBoundary>
+          <ReportsSection
+            reportData={reportData}
+            profile={profile}
+            leads={scopedLeads}
+            teamUsers={hierarchyOnlyTeamUsers}
+            activeProjects={visibleAllProjects}
+            session={session}
+          />
+        </SectionErrorBoundary>
       )}
 
       {effectiveActiveTab === "Profile" && (
