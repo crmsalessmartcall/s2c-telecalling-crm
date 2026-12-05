@@ -7,10 +7,10 @@ import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 
 <CampaignWhatsAppTemplatesTab
-  projectId={activeCampaign.id}
-  customFields={activeCampaign.custom_fields || []}
-  authHeaders={authHeaders}
-/>;
+  projectId={project?.id}
+  customFields={customFields || project?.custom_fields || []}
+  authHeaders={authHeaders || {}}
+/>
 export default function CampaignSettingsTab({ project, customFields, authHeaders })
 function toKey(raw) {
   const cleaned = String(raw || "")
