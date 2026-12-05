@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -129,6 +129,17 @@ function extractCustomFormEntries(callRow = {}, linkedLead = null) {
   return entries;
 }
 
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 function exportRowsToCsv(filename, headers, rows) {
   const escapeCell = (val) => {
     const str = val === null || val === undefined ? "" : String(val);
@@ -145,14 +156,84 @@ function exportRowsToCsv(filename, headers, rows) {
   const blob = new Blob(["\uFEFF" + lines.join("\n")], {
     type: "text/csv;charset=utf-8;",
   });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  triggerDownload(blob, filename);
+}
+
+function escapeXml(val) {
+  const str = val === null || val === undefined ? "" : String(val);
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function sanitizeSheetName(name, fallback = "Sheet") {
+  const cleaned = String(name || fallback)
+    .replace(/[\\/?*[\]:]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 31);
+  return cleaned || fallback;
+}
+
+function exportMultiSheetWorkbook(filename, sheets = []) {
+  const worksheetXml = sheets
+    .map((sheet) => {
+      const safeName = escapeXml(sanitizeSheetName(sheet.name, "Report"));
+      const allRows = [sheet.headers || [], ...(sheet.rows || [])];
+      const rowsXml = allRows
+        .map((row, rIdx) => {
+          const isHeader = rIdx === 0;
+          const cellsXml = (row || [])
+            .map((cell) => {
+              const raw = cell === null || cell === undefined ? "" : String(cell);
+              const isNum =
+                !isHeader &&
+                raw.trim() !== "" &&
+                !/^[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{2,4}/.test(raw.trim()) &&
+                !/^[+-]?0[0-9]+/.test(raw.trim()) &&
+                Number.isFinite(Number(raw)) &&
+                String(Number(raw)) === raw.trim();
+              const cellType = isNum ? "Number" : "String";
+              const styleAttr = isHeader ? ' ss:StyleID="HeaderStyle"' : "";
+              return `<Cell${styleAttr}><Data ss:Type="${cellType}">${escapeXml(raw)}</Data></Cell>`;
+            })
+            .join("");
+          return `<Row>${cellsXml}</Row>`;
+        })
+        .join("");
+
+      return `<Worksheet ss:Name="${safeName}"><Table>${rowsXml}</Table></Worksheet>`;
+    })
+    .join("");
+
+  const workbookXml = `<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:html="http://www.w3.org/TR/REC-html40">
+  <Styles>
+    <Style ss:ID="Default" ss:Name="Normal">
+      <Alignment ss:Vertical="Center"/>
+      <Font ss:FontName="Calibri" ss:Size="11"/>
+    </Style>
+    <Style ss:ID="HeaderStyle">
+      <Alignment ss:Vertical="Center"/>
+      <Font ss:FontName="Calibri" ss:Size="11" ss:Bold="1" ss:Color="#0F172A"/>
+      <Interior ss:Color="#E2E8F0" ss:Pattern="Solid"/>
+    </Style>
+  </Styles>
+  ${worksheetXml}
+</Workbook>`;
+
+  const blob = new Blob([workbookXml], {
+    type: "application/vnd.ms-excel;charset=utf-8;",
+  });
+  triggerDownload(blob, filename);
 }
 
 /**
@@ -199,11 +280,55 @@ export default function ReportsSection({
   const [selectedUserId, setSelectedUserId] = useState("all");
   const [selectedProjectId, setSelectedProjectId] = useState("all");
   const [selectedSource, setSelectedSource] = useState("all");
+  const [selectedDisposition, setSelectedDisposition] = useState("all");
+  const [selectedCallConnectivity, setSelectedCallConnectivity] = useState("all");
+  const [selectedStatus, setSelectedStatus] = useState("all");
+  const [minDurationFilter, setMinDurationFilter] = useState("0");
+  const [onlyScheduledFollowups, setOnlyScheduledFollowups] = useState(false);
+
   const [datePreset, setDatePreset] = useState("all_time");
   const [previousDayDate, setPreviousDayDate] = useState(getDefaultPreviousDayYmd);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [callSearch, setCallSearch] = useState("");
+
+  // Scheduled export state
+  const scheduleStorageKey = useMemo(() => {
+    const tKey = profile?.tenant_id || "global";
+    const uKey = profile?.id || "anon";
+    return `s2c_report_schedules_${tKey}_${uKey}`;
+  }, [profile?.tenant_id, profile?.id]);
+
+  const [schedules, setSchedules] = useState([]);
+  const [scheduleName, setScheduleName] = useState("");
+  const [scheduleFrequency, setScheduleFrequency] = useState("daily");
+  const [scheduleTimeIst, setScheduleTimeIst] = useState("09:00");
+  const [scheduleFormat, setScheduleFormat] = useState("multisheet_xls");
+  const [scheduleNotice, setScheduleNotice] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = window.localStorage.getItem(scheduleStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setSchedules(parsed);
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }, [scheduleStorageKey]);
+
+  const persistSchedules = (nextList) => {
+    setSchedules(nextList);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(scheduleStorageKey, JSON.stringify(nextList));
+      } catch {
+        // Ignore storage write errors
+      }
+    }
+  };
 
   const role = String(profile?.role || "").trim().toLowerCase();
   const isTenantAdmin = isTenantAdminRole(role);
@@ -263,6 +388,35 @@ export default function ReportsSection({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [leads, reportData]);
 
+  const dispositionOptions = useMemo(() => {
+    const set = new Set();
+    for (const c of callLogs || []) {
+      const d = String(c?.disposition || "").trim();
+      if (d && d !== "-") set.add(d);
+    }
+    for (const l of leads || []) {
+      const d = String(l?.disposition || "").trim();
+      if (d && d !== "-") set.add(d);
+    }
+    for (const k of Object.keys(reportData?.dispositions || {})) {
+      if (k && k !== "-") set.add(String(k));
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [callLogs, leads, reportData?.dispositions]);
+
+  const statusOptions = useMemo(() => {
+    const set = new Set();
+    for (const l of leads || []) {
+      const s = String(l?.status || "").trim();
+      if (s) set.add(s);
+    }
+    for (const c of callLogs || []) {
+      const s = String(c?.status || "").trim();
+      if (s) set.add(s);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [leads, callLogs]);
+
   const activeRange = useMemo(() => {
     const today = getIstDayBounds(0);
     if (datePreset === "today") return today;
@@ -318,9 +472,33 @@ export default function ReportsSection({
           return false;
         }
       }
+      if (
+        selectedDisposition !== "all" &&
+        String(l.disposition || "").trim().toLowerCase() !==
+          selectedDisposition.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        selectedStatus !== "all" &&
+        String(l.status || "").trim().toLowerCase() !== selectedStatus.toLowerCase()
+      ) {
+        return false;
+      }
+      if (onlyScheduledFollowups && !l.follow_up_at) {
+        return false;
+      }
       return true;
     });
-  }, [hierarchyLeads, selectedProjectId, selectedUserId, isFullTenantViewer]);
+  }, [
+    hierarchyLeads,
+    selectedProjectId,
+    selectedUserId,
+    isFullTenantViewer,
+    selectedDisposition,
+    selectedStatus,
+    onlyScheduledFollowups,
+  ]);
 
   const sourceScopedLeads = useMemo(() => {
     if (selectedSource === "all") return userAndProjectScopedLeads;
@@ -344,6 +522,8 @@ export default function ReportsSection({
         : Array.isArray(reportData?.recent_calls)
         ? reportData.recent_calls
         : [];
+
+    const minDur = Math.max(0, Number(minDurationFilter || 0));
 
     if (rawLogs.length > 0) {
       return rawLogs
@@ -400,6 +580,31 @@ export default function ReportsSection({
           ) {
             return false;
           }
+          if (
+            selectedDisposition !== "all" &&
+            String(c.disposition || "").trim().toLowerCase() !==
+              selectedDisposition.toLowerCase()
+          ) {
+            return false;
+          }
+          if (selectedCallConnectivity === "connected" && !c.connected) {
+            return false;
+          }
+          if (selectedCallConnectivity === "not_connected" && c.connected) {
+            return false;
+          }
+          if (
+            selectedStatus !== "all" &&
+            String(c.status || "").trim().toLowerCase() !== selectedStatus.toLowerCase()
+          ) {
+            return false;
+          }
+          if (minDur > 0 && Number(c.duration_seconds || 0) < minDur) {
+            return false;
+          }
+          if (onlyScheduledFollowups && !c.follow_up_at) {
+            return false;
+          }
           if (!inDateRange(c.created_at, activeRange.start, activeRange.end)) {
             return false;
           }
@@ -413,6 +618,10 @@ export default function ReportsSection({
       const callTime = l.last_called_at || l.created_at;
       if (l.last_called_at || (st !== "new" && l.disposition)) {
         const dur = Number(l.call_duration || l.custom_fields?.call_duration || 0) || 0;
+        const connected = !isNotConnectedDisposition(l.disposition);
+        if (minDur > 0 && dur < minDur) continue;
+        if (selectedCallConnectivity === "connected" && !connected) continue;
+        if (selectedCallConnectivity === "not_connected" && connected) continue;
         derived.push({
           id: l.id,
           lead_id: l.id,
@@ -429,7 +638,7 @@ export default function ReportsSection({
           follow_up_at: l.follow_up_at || "",
           notes: l.notes || "-",
           custom_form_data: extractCustomFormEntries({}, l),
-          connected: !isNotConnectedDisposition(l.disposition),
+          connected,
         });
       }
     }
@@ -445,6 +654,11 @@ export default function ReportsSection({
     selectedProjectId,
     selectedUserId,
     selectedSource,
+    selectedDisposition,
+    selectedCallConnectivity,
+    selectedStatus,
+    minDurationFilter,
+    onlyScheduledFollowups,
     activeRange,
     scopedLeads,
   ]);
@@ -823,7 +1037,7 @@ export default function ReportsSection({
   const { summary, dispositions, leadStatuses, recentCalls } = computedStats;
   const dateStamp = new Date().toISOString().slice(0, 10);
 
-  function handleDownloadTransactionsAndFormCsv(rowsToExport = transactionRows) {
+  function buildTransactionCsvPayload(rowsToExport = transactionRows) {
     const baseHeaders = [
       "Transaction ID",
       "Call Time",
@@ -859,11 +1073,185 @@ export default function ReportsSection({
       ...customFormFieldKeys.map((k) => r.custom_form_data?.[k] ?? ""),
     ]);
 
+    return {
+      headers: [...baseHeaders, ...dynamicHeaders],
+      rows: csvRows,
+    };
+  }
+
+  function handleDownloadTransactionsAndFormCsv(rowsToExport = transactionRows) {
+    const payload = buildTransactionCsvPayload(rowsToExport);
     exportRowsToCsv(
       `call-transactions-disposition-form-${dateStamp}.csv`,
-      [...baseHeaders, ...dynamicHeaders],
-      csvRows
+      payload.headers,
+      payload.rows
     );
+  }
+
+  function handleDownloadMultiSheetWorkbook(customPrefix = "crm-multi-sheet-report") {
+    const txPayload = buildTransactionCsvPayload(transactionRows);
+
+    exportMultiSheetWorkbook(`${customPrefix}-${dateStamp}.xls`, [
+      {
+        name: "Summary & Hierarchy",
+        headers: ["User ID", "Name", "Role", "Assigned Leads", "Open", "Pending", "Completed", "Total Calls", "Connected", "Connect %", "Talk Time (s)", "Avg Duration (s)"],
+        rows: agentBreakdown.map((r) => [
+          r.user_code,
+          r.name,
+          r.role,
+          r.assigned_leads,
+          r.open_leads,
+          r.pending_leads,
+          r.completed_leads,
+          r.total_calls,
+          r.connected_calls,
+          `${r.connect_rate}%`,
+          r.total_duration,
+          r.avg_duration,
+        ]),
+      },
+      {
+        name: "Transactions & Forms",
+        headers: txPayload.headers,
+        rows: txPayload.rows,
+      },
+      {
+        name: "Campaign-Wise",
+        headers: ["Campaign", "Total Leads", "Today Added", "Yesterday Added", "Assigned", "Unassigned", "Open", "Pending", "Completed", "Total Calls", "Connected Calls"],
+        rows: campaignBreakdown.map((r) => [
+          r.campaign_name,
+          r.total_leads,
+          r.today_added,
+          r.yesterday_added,
+          r.assigned_leads,
+          r.unassigned_leads,
+          r.open_leads,
+          r.pending_leads,
+          r.completed_leads,
+          r.total_calls,
+          r.connected_calls,
+        ]),
+      },
+      {
+        name: "Source-Wise",
+        headers: ["Source", "Today Added", "Yesterday Added", "Previous Day", "Selected Period", "Total Leads", "Assigned", "Unassigned", "Open", "Pending", "Completed"],
+        rows: sourceBreakdown.map((r) => [
+          r.source,
+          r.today_added,
+          r.yesterday_added,
+          r.previous_day_added,
+          r.filtered_leads,
+          r.total_leads,
+          r.assigned_leads,
+          r.unassigned_leads,
+          r.open_leads,
+          r.pending_leads,
+          r.completed_leads,
+        ]),
+      },
+      {
+        name: "Dispositions",
+        headers: ["Disposition", "Total Calls", "Share %", "Connected Calls", "Not Connected Calls", "Avg Duration (s)"],
+        rows: dispositionBreakdown.map((r) => [
+          r.disposition,
+          r.total_calls,
+          `${r.share_pct}%`,
+          r.connected_calls,
+          r.not_connected_calls,
+          r.avg_duration,
+        ]),
+      },
+      {
+        name: "Call Logs",
+        headers: ["Time", "Lead", "Phone", "Campaign", "Source", "User", "Status", "Disposition", "Duration (s)", "Notes"],
+        rows: normalizedCallRecords.map((c) => {
+          const u = c.user_id ? userById[c.user_id] : null;
+          return [
+            c.created_at ? new Date(c.created_at).toLocaleString() : "-",
+            c.lead_name || "-",
+            c.phone || "-",
+            c.project_id ? projectNameById[c.project_id] || c.project_id : "-",
+            c.source || "-",
+            u ? u.full_name || u.user_id || u.email : "-",
+            c.status || "-",
+            c.disposition || "-",
+            c.duration_seconds || 0,
+            c.notes || "-",
+          ];
+        }),
+      },
+    ]);
+  }
+
+  function handleResetAllFilters() {
+    setSelectedUserId("all");
+    setSelectedProjectId("all");
+    setSelectedSource("all");
+    setSelectedDisposition("all");
+    setSelectedCallConnectivity("all");
+    setSelectedStatus("all");
+    setMinDurationFilter("0");
+    setOnlyScheduledFollowups(false);
+    setDatePreset("all_time");
+    setCustomStart("");
+    setCustomEnd("");
+    setCallSearch("");
+  }
+
+  function handleAddSchedule(e) {
+    e.preventDefault();
+    const trimmedName = scheduleName.trim() || `${scheduleFrequency.toUpperCase()} Report (${scheduleTimeIst} IST)`;
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: trimmedName,
+      frequency: scheduleFrequency,
+      timeIst: scheduleTimeIst || "09:00",
+      format: scheduleFormat,
+      active: true,
+      filtersSnapshot: {
+        datePreset,
+        selectedUserId,
+        selectedProjectId,
+        selectedSource,
+        selectedDisposition,
+        selectedCallConnectivity,
+        selectedStatus,
+        minDurationFilter,
+        onlyScheduledFollowups,
+      },
+      lastRunAt: null,
+    };
+    persistSchedules([entry, ...schedules]);
+    setScheduleName("");
+    setScheduleNotice(`Saved schedule "${entry.name}".`);
+  }
+
+  function handleRunScheduleNow(sched) {
+    const slug = (sched.name || "scheduled-report")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    if (sched.format === "csv_transactions_form") {
+      const payload = buildTransactionCsvPayload(transactionRows);
+      exportRowsToCsv(`${slug || "transactions"}-${dateStamp}.csv`, payload.headers, payload.rows);
+    } else {
+      handleDownloadMultiSheetWorkbook(slug || "multi-sheet-report");
+    }
+    const updated = schedules.map((item) =>
+      item.id === sched.id ? { ...item, lastRunAt: new Date().toLocaleString() } : item
+    );
+    persistSchedules(updated);
+    setScheduleNotice(`Exported "${sched.name}" now (${transactionRows.length} transactions).`);
+  }
+
+  function handleToggleSchedule(id) {
+    persistSchedules(
+      schedules.map((item) => (item.id === id ? { ...item, active: !item.active } : item))
+    );
+  }
+
+  function handleDeleteSchedule(id) {
+    persistSchedules(schedules.filter((item) => item.id !== id));
   }
 
   const cards = [
@@ -902,6 +1290,7 @@ export default function ReportsSection({
     },
     { id: "call_logs", label: `Call Logs (${normalizedCallRecords.length})` },
     { id: "workload", label: "Workload & Funnel" },
+    { id: "scheduled_exports", label: `Scheduled Exports (${schedules.length})` },
   ];
 
   const hierarchySubtitle = useMemo(() => {
@@ -933,11 +1322,28 @@ export default function ReportsSection({
         }}
       >
         <div>
-          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 4</h3>
+          <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 5</h3>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{hierarchySubtitle}</div>
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            onClick={() => handleDownloadMultiSheetWorkbook("crm-multi-sheet-report")}
+            style={{
+              padding: "6px 12px",
+              borderRadius: 7,
+              border: "1px solid #1e40af",
+              background: "#1d4ed8",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12.5,
+              cursor: "pointer",
+            }}
+          >
+            📊 Export Multi-Sheet (.xls)
+          </button>
+
           <button
             type="button"
             onClick={() => handleDownloadTransactionsAndFormCsv(transactionRows)}
@@ -952,9 +1358,24 @@ export default function ReportsSection({
               cursor: "pointer",
             }}
           >
-            ⬇️ Download Transaction + Form CSV ({transactionRows.length})
+            ⬇️ Transaction + Form CSV ({transactionRows.length})
           </button>
+        </div>
+      </div>
 
+      {/* Primary & Advanced Filters Bar */}
+      <div
+        style={{
+          padding: 12,
+          borderRadius: 10,
+          border: "1px solid #e2e8f0",
+          background: "#f8fafc",
+          marginBottom: 16,
+          display: "grid",
+          gap: 10,
+        }}
+      >
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <select
             value={datePreset}
             onChange={(e) => setDatePreset(e.target.value)}
@@ -1082,6 +1503,118 @@ export default function ReportsSection({
             </select>
           )}
         </div>
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <select
+            value={selectedDisposition}
+            onChange={(e) => setSelectedDisposition(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12.5,
+            }}
+          >
+            <option value="all">All Dispositions ({dispositionOptions.length})</option>
+            {dispositionOptions.map((disp) => (
+              <option key={disp} value={disp}>
+                {disp}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={selectedCallConnectivity}
+            onChange={(e) => setSelectedCallConnectivity(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12.5,
+            }}
+          >
+            <option value="all">All Call Outcomes</option>
+            <option value="connected">Connected Only</option>
+            <option value="not_connected">Not Connected Only</option>
+          </select>
+
+          <select
+            value={selectedStatus}
+            onChange={(e) => setSelectedStatus(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12.5,
+            }}
+          >
+            <option value="all">All Statuses ({statusOptions.length})</option>
+            {statusOptions.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={minDurationFilter}
+            onChange={(e) => setMinDurationFilter(e.target.value)}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12.5,
+            }}
+          >
+            <option value="0">Any Talk Duration</option>
+            <option value="1">Talk Time &gt; 0s</option>
+            <option value="15">Talk Time &ge; 15s</option>
+            <option value="30">Talk Time &ge; 30s</option>
+            <option value="60">Talk Time &ge; 60s</option>
+          </select>
+
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "5px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              fontSize: 12.5,
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={onlyScheduledFollowups}
+              onChange={(e) => setOnlyScheduledFollowups(e.target.checked)}
+            />
+            Scheduled Follow-Up Only
+          </label>
+
+          <button
+            type="button"
+            onClick={handleResetAllFilters}
+            style={{
+              padding: "6px 10px",
+              borderRadius: 7,
+              border: "1px solid #cbd5e1",
+              background: "#ffffff",
+              color: "#334155",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Reset Filters
+          </button>
+        </div>
       </div>
 
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
@@ -1136,6 +1669,206 @@ export default function ReportsSection({
           </div>
         ))}
       </div>
+
+      {activeReportTab === "scheduled_exports" && (
+        <div style={{ marginBottom: 20 }}>
+          <h4 style={{ marginTop: 0 }}>⏰ Scheduled &amp; Multi-Sheet Report Exports</h4>
+          <p style={{ fontSize: 12.5, color: "#64748b", marginTop: 0 }}>
+            Save recurring export schedules (capturing your current filter view) or run an immediate Multi-Sheet (.xls) / Transaction + Form CSV export.
+          </p>
+
+          <form
+            onSubmit={handleAddSchedule}
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              alignItems: "center",
+              padding: 12,
+              borderRadius: 8,
+              border: "1px solid #cbd5e1",
+              background: "#f8fafc",
+              marginBottom: 14,
+            }}
+          >
+            <input
+              type="text"
+              placeholder="Schedule name (e.g. Daily SV/TL/Agent Pack)"
+              value={scheduleName}
+              onChange={(e) => setScheduleName(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+                minWidth: 220,
+              }}
+            />
+
+            <select
+              value={scheduleFrequency}
+              onChange={(e) => setScheduleFrequency(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            >
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+
+            <input
+              type="time"
+              value={scheduleTimeIst}
+              onChange={(e) => setScheduleTimeIst(e.target.value)}
+              style={{
+                padding: "5px 8px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            />
+
+            <select
+              value={scheduleFormat}
+              onChange={(e) => setScheduleFormat(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            >
+              <option value="multisheet_xls">Multi-Sheet Workbook (.xls)</option>
+              <option value="csv_transactions_form">Transactions + Custom Form (.csv)</option>
+            </select>
+
+            <button
+              type="submit"
+              style={{
+                padding: "6px 14px",
+                borderRadius: 7,
+                border: "1px solid #1d4ed8",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              + Save Schedule
+            </button>
+          </form>
+
+          {scheduleNotice && (
+            <div
+              style={{
+                padding: "8px 12px",
+                borderRadius: 7,
+                background: "#ecfdf5",
+                border: "1px solid #a7f3d0",
+                color: "#065f46",
+                fontSize: 12.5,
+                fontWeight: 600,
+                marginBottom: 12,
+              }}
+            >
+              {scheduleNotice}
+            </div>
+          )}
+
+          <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>Schedule Name</th>
+                <th>Frequency</th>
+                <th>Time (IST)</th>
+                <th>Format</th>
+                <th>Status</th>
+                <th>Last Exported</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {schedules.map((s) => (
+                <tr key={s.id}>
+                  <td><strong>{s.name}</strong></td>
+                  <td style={{ textTransform: "capitalize" }}>{s.frequency}</td>
+                  <td>{s.timeIst}</td>
+                  <td>
+                    {s.format === "csv_transactions_form"
+                      ? "Transactions + Form CSV"
+                      : "Multi-Sheet (.xls)"}
+                  </td>
+                  <td>{s.active ? "Active" : "Paused"}</td>
+                  <td>{s.lastRunAt || "Never"}</td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        onClick={() => handleRunScheduleNow(s)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #0f766e",
+                          background: "#0d9488",
+                          color: "#ffffff",
+                          fontWeight: 700,
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Run &amp; Download
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSchedule(s.id)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        {s.active ? "Pause" : "Resume"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSchedule(s.id)}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 6,
+                          border: "1px solid #fecaca",
+                          background: "#fef2f2",
+                          color: "#b91c1c",
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {schedules.length === 0 && (
+                <tr>
+                  <td colSpan="7">No scheduled exports configured yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {activeReportTab === "transactions" && (
         <div style={{ marginBottom: 20 }}>
