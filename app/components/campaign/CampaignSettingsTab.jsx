@@ -5,16 +5,15 @@ import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 
-export default function CampaignSettingsTab({ project, customFields, authHeaders }) {
-  function toKey(raw) {
-    const cleaned = String(raw || "")
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "");
-    if (cleaned === "to_field") return "to";
-    return cleaned;
-  }
+function toKey(raw) {
+  const cleaned = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (cleaned === "to_field") return "to";
+  return cleaned;
+}
 
 function normalizeSecondaryList(disp) {
   const raw = Array.isArray(disp?.secondary_options)
@@ -63,6 +62,7 @@ const SETTINGS_SECTIONS = [
   { id: "disposition", label: "Disposition" },
   { id: "fields", label: "Campaign Field" },
   { id: "forms", label: "Create Form" },
+  { id: "whatsapp", label: "WhatsApp Templates" },
 ];
 
 export default function CampaignSettingsTab({
@@ -235,6 +235,14 @@ export default function CampaignSettingsTab({
     return {
       "Content-Type": "application/json",
       ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+    };
+  }
+
+  function buildTemplateAuthHeaders() {
+    return {
+      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      ...(profile?.tenant_id ? { "x-tenant-id": profile.tenant_id } : {}),
+      ...(profile?.id ? { "x-user-id": profile.id } : {}),
     };
   }
 
@@ -945,6 +953,7 @@ export default function CampaignSettingsTab({
   const showDispositions = activeSection === "all" || activeSection === "disposition";
   const showFields = activeSection === "all" || activeSection === "fields";
   const showForms = activeSection === "all" || activeSection === "forms";
+  const showWhatsApp = activeSection === "all" || activeSection === "whatsapp";
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
@@ -2328,6 +2337,24 @@ export default function CampaignSettingsTab({
               </form>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* WHATSAPP TEMPLATES SECTION */}
+      {showWhatsApp && campaign?.id && (
+        <div
+          style={{
+            padding: 18,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+          }}
+        >
+          <CampaignWhatsAppTemplatesTab
+            projectId={campaign.id}
+            customFields={resolvedCallFields}
+            authHeaders={buildTemplateAuthHeaders()}
+          />
         </div>
       )}
     </div>
