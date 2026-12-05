@@ -1,401 +1,334 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { renderWhatsAppTemplate } from "@/app/components/whatsapp/whatsappHelpers";
+import React, { useCallback, useEffect, useState } from "react";
 
-const STANDARD_VARIABLES = [
-  { key: "name", label: "Customer Name" },
-  { key: "phone", label: "Phone" },
-  { key: "amount", label: "Amount" },
-  { key: "company", label: "Company" },
-  { key: "status", label: "Lead Status" },
-  { key: "source", label: "Source" },
-  { key: "email", label: "Email" },
-];
+const EMPTY_FORM = {
+  id: null,
+  name: "",
+  category: "general",
+  body: "",
+  is_active: true,
+};
 
 export default function CampaignWhatsAppTemplatesTab({
   projectId,
-  customFields = [],
   authHeaders = {},
+  onTemplatesChange = null,
 }) {
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [editingId, setEditingId] = useState(null);
-  const [name, setName] = useState("");
-  const [body, setBody] = useState(
-    "Hi {{name}}, regarding your inquiry for {{amount}} — please let us know a good time to connect."
-  );
-  const [isDefault, setIsDefault] = useState(false);
-  const [notice, setNotice] = useState("");
-  const textareaRef = useRef(null);
+  const [deletingId, setDeletingId] = useState(null);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [isEditing, setIsEditing] = useState(false);
+  const [notice, setNotice] = useState(null);
 
-  const availableVariables = useMemo(() => {
-    const customVars = (customFields || [])
-      .map((f) => {
-        const key = typeof f === "string" ? f : f?.field_key || f?.name || f?.key;
-        const label = typeof f === "string" ? f : f?.label || f?.name || key;
-        return key ? { key: String(key).trim(), label: String(label).trim() } : null;
-      })
-      .filter(Boolean);
+  const notify = useCallback((type, message) => {
+    setNotice({ type, message });
+  }, []);
 
-    const seen = new Set(STANDARD_VARIABLES.map((v) => v.key));
-    const merged = [...STANDARD_VARIABLES];
-    for (const cv of customVars) {
-      if (!seen.has(cv.key)) {
-        seen.add(cv.key);
-        merged.push(cv);
-      }
+  const loadTemplates = useCallback(async () => {
+    if (!projectId) {
+      setTemplates([]);
+      return;
     }
-    return merged;
-  }, [customFields]);
 
-  const sampleLead = useMemo(() => {
-    const customSample = {};
-    for (const v of availableVariables) {
-      if (!["name", "phone", "amount", "company", "status", "source", "email"].includes(v.key)) {
-        customSample[v.key] = `[${v.label}]`;
-      }
-    }
-    return {
-      name: "Sachin",
-      phone: "9876543210",
-      amount: "₹25,000",
-      company: "Acme Corp",
-      status: "Follow-Up",
-      source: "Website",
-      email: "sachin@example.com",
-      custom_fields: customSample,
-    };
-  }, [availableVariables]);
-
-  async function loadTemplates() {
-    if (!projectId) return;
     setLoading(true);
+    setNotice(null);
+
     try {
-      const res = await fetch(`/api/whatsapp-templates?project_id=${encodeURIComponent(projectId)}`, {
-        headers: authHeaders,
+      const query = new URLSearchParams({ project_id: String(projectId) }).toString();
+      const res = await fetch(`/api/whatsapp-templates?${query}`, {
+        method: "GET",
+        headers: {
+          ...authHeaders,
+        },
+        cache: "no-store",
       });
-      const data = await res.json();
-      if (res.ok) setTemplates(data.templates || []);
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || data?.message || `Failed to load templates (${res.status})`);
+      }
+
+      const list = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.templates)
+        ? data.templates
+        : Array.isArray(data?.data)
+        ? data.data
+        : [];
+
+      setTemplates(list);
+      if (typeof onTemplatesChange === "function") {
+        onTemplatesChange(list);
+      }
+    } catch (err) {
+      setTemplates([]);
+      notify("error", err?.message || "Unable to load WhatsApp templates.");
     } finally {
       setLoading(false);
     }
-  }
+  }, [projectId, authHeaders, onTemplatesChange, notify]);
 
   useEffect(() => {
     loadTemplates();
-  }, [projectId]);
+  }, [loadTemplates]);
 
-  function insertVariable(varKey) {
-    const token = `{{${varKey}}}`;
-    const el = textareaRef.current;
-    if (!el) {
-      setBody((prev) => `${prev} ${token}`.trim());
+  const resetForm = () => {
+    setForm(EMPTY_FORM);
+    setIsEditing(false);
+  };
+
+  const handleEdit = (tpl) => {
+    setForm({
+      id: tpl.id,
+      name: tpl.name || tpl.title || "",
+      category: tpl.category || "general",
+      body: tpl.body || tpl.message || tpl.content || "",
+      is_active: tpl.is_active !== false,
+    });
+    setIsEditing(true);
+    setNotice(null);
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!projectId) {
+      notify("error", "No campaign/project selected.");
       return;
     }
-    const start = el.selectionStart ?? body.length;
-    const end = el.selectionEnd ?? body.length;
-    const next = body.slice(0, start) + token + body.slice(end);
-    setBody(next);
-    requestAnimationFrame(() => {
-      el.focus();
-      const cursor = start + token.length;
-      el.setSelectionRange(cursor, cursor);
-    });
-  }
 
-  function startEdit(tpl) {
-    setEditingId(tpl.id);
-    setName(tpl.name);
-    setBody(tpl.body);
-    setIsDefault(Boolean(tpl.is_default));
-    setNotice("");
-  }
+    const trimmedName = form.name.trim();
+    const trimmedBody = form.body.trim();
+    if (!trimmedName || !trimmedBody) {
+      notify("error", "Template name and message body are required.");
+      return;
+    }
 
-  function resetForm() {
-    setEditingId(null);
-    setName("");
-    setBody(
-      "Hi {{name}}, regarding your inquiry for {{amount}} — please let us know a good time to connect."
-    );
-    setIsDefault(false);
-  }
-
-  async function handleSave(e) {
-    e.preventDefault();
-    if (!projectId || !name.trim() || !body.trim()) return;
     setSaving(true);
-    setNotice("");
+    setNotice(null);
+
     try {
-      const isEdit = Boolean(editingId);
-      const res = await fetch("/api/whatsapp-templates", {
-        method: isEdit ? "PATCH" : "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders },
+      const isUpdate = Boolean(isEditing && form.id);
+      const endpoint = isUpdate
+        ? `/api/whatsapp-templates/${encodeURIComponent(form.id)}`
+        : "/api/whatsapp-templates";
+      const method = isUpdate ? "PATCH" : "POST";
+
+      const res = await fetch(endpoint, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders,
+        },
         body: JSON.stringify({
-          id: editingId,
+          ...(isUpdate ? { id: form.id } : {}),
           project_id: projectId,
-          name: name.trim(),
-          body: body.trim(),
-          is_default: isDefault,
+          campaign_id: projectId,
+          name: trimmedName,
+          category: form.category || "general",
+          body: trimmedBody,
+          is_active: Boolean(form.is_active),
         }),
       });
-      const data = await res.json();
+
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setNotice(data.error || "Failed to save template");
-        return;
+        throw new Error(data?.error || data?.message || `Failed to save template (${res.status})`);
       }
+
       resetForm();
-      setNotice(isEdit ? "Template updated." : "Template created.");
       await loadTemplates();
+      notify("success", isUpdate ? "Template updated." : "Template created.");
+    } catch (err) {
+      notify("error", err?.message || "Unable to save WhatsApp template.");
     } finally {
       setSaving(false);
     }
-  }
+  };
 
-  async function handleDelete(id) {
-    const res = await fetch(`/api/whatsapp-templates?id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-      headers: authHeaders,
-    });
-    if (res.ok) {
-      if (editingId === id) resetForm();
+  const handleDelete = async (id) => {
+    if (!id) return;
+
+    setDeletingId(id);
+    setNotice(null);
+
+    try {
+      const res = await fetch(`/api/whatsapp-templates/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: {
+          ...authHeaders,
+        },
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || data?.message || `Failed to delete template (${res.status})`);
+      }
+
+      if (String(form.id) === String(id)) {
+        resetForm();
+      }
       await loadTemplates();
+      notify("success", "Template deleted.");
+    } catch (err) {
+      notify("error", err?.message || "Unable to delete WhatsApp template.");
+    } finally {
+      setDeletingId(null);
     }
-  }
+  };
 
   return (
-    <div style={{ display: "grid", gap: 14 }}>
-      <form
-        onSubmit={handleSave}
-        style={{
-          padding: 14,
-          borderRadius: 10,
-          border: "1px solid #cbd5e1",
-          background: "#f8fafc",
-          display: "grid",
-          gap: 10,
-        }}
-      >
-        <div style={{ fontWeight: 700, fontSize: 14, color: "#0f172a" }}>
-          {editingId ? "✏️ Edit Campaign WhatsApp Template" : "💬 Create Campaign WhatsApp Template"}
-        </div>
-
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-          <input
-            type="text"
-            placeholder="Template name (e.g. Payment Reminder, Intro Message)"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            required
-            style={{
-              flex: 1,
-              minWidth: 220,
-              padding: "7px 10px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 13,
-            }}
-          />
-
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12.5,
-              fontWeight: 600,
-              color: "#334155",
-              cursor: "pointer",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={isDefault}
-              onChange={(e) => setIsDefault(e.target.checked)}
-            />
-            Default for this campaign
-          </label>
-        </div>
-
-        <div>
-          <div style={{ fontSize: 11.5, fontWeight: 700, color: "#475569", marginBottom: 6 }}>
-            Click to insert variable:
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {availableVariables.map((v) => (
-              <button
-                key={v.key}
-                type="button"
-                onClick={() => insertVariable(v.key)}
-                style={{
-                  padding: "4px 9px",
-                  borderRadius: 999,
-                  border: "1px solid #93c5fd",
-                  background: "#eff6ff",
-                  color: "#1d4ed8",
-                  fontSize: 11.5,
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
-              >
-                + {`{{${v.key}}}`}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <textarea
-          ref={textareaRef}
-          rows={3}
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          required
-          placeholder="Hi {{name}}, your pending amount is {{amount}}..."
-          style={{
-            width: "100%",
-            padding: "8px 10px",
-            borderRadius: 7,
-            border: "1px solid #cbd5e1",
-            background: "#ffffff",
-            fontSize: 13,
-            fontFamily: "inherit",
-          }}
-        />
-
+    <div className="space-y-6">
+      {notice && (
         <div
-          style={{
-            padding: "8px 10px",
-            borderRadius: 7,
-            background: "#ecfdf5",
-            border: "1px solid #a7f3d0",
-            fontSize: 12.5,
-            color: "#065f46",
-          }}
+          role="alert"
+          className={`rounded border px-3 py-2 text-sm ${
+            notice.type === "error"
+              ? "border-red-300 bg-red-50 text-red-800"
+              : "border-emerald-300 bg-emerald-50 text-emerald-800"
+          }`}
         >
-          <strong>Live Preview (Sachin):</strong> {renderWhatsAppTemplate(body, sampleLead)}
+          {notice.message}
         </div>
+      )}
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <button
-            type="submit"
-            disabled={saving}
-            style={{
-              padding: "7px 14px",
-              borderRadius: 7,
-              border: "1px solid #15803d",
-              background: "#16a34a",
-              color: "#ffffff",
-              fontWeight: 700,
-              fontSize: 12.5,
-              cursor: "pointer",
-            }}
-          >
-            {saving ? "Saving..." : editingId ? "Update Template" : "Save Template"}
-          </button>
-
-          {editingId && (
+      <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border border-slate-200 bg-white p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-800">
+            {isEditing ? "Edit WhatsApp Template" : "Create WhatsApp Template"}
+          </h3>
+          {isEditing && (
             <button
               type="button"
               onClick={resetForm}
-              style={{
-                padding: "7px 12px",
-                borderRadius: 7,
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
+              className="text-xs text-slate-600 underline hover:text-slate-900"
             >
-              Cancel
+              Cancel Edit
             </button>
           )}
+        </div>
 
-          {notice && <span style={{ fontSize: 12, color: "#15803d", fontWeight: 600 }}>{notice}</span>}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">Template Name</label>
+            <input
+              type="text"
+              value={form.name}
+              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+              placeholder="e.g., Welcome Follow-up"
+              className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">Category</label>
+            <select
+              value={form.category}
+              onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value }))}
+              className="w-full rounded border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
+            >
+              <option value="general">General</option>
+              <option value="followup">Follow-up</option>
+              <option value="greeting">Greeting</option>
+              <option value="reminder">Reminder</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-700">
+            Message Body <span className="font-normal text-slate-500">(supports {"{{name}}"}, {"{{first_name}}"}, {"{{phone}}"}, {"{{campaign}}"})</span>
+          </label>
+          <textarea
+            rows={4}
+            value={form.body}
+            onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
+            placeholder="Hi {{first_name}}, following up regarding {{campaign}}..."
+            className="w-full rounded border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex items-center justify-between">
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={Boolean(form.is_active)}
+              onChange={(e) => setForm((prev) => ({ ...prev, is_active: e.target.checked }))}
+              className="rounded border-slate-300"
+            />
+            Active template
+          </label>
+
+          <button
+            type="submit"
+            disabled={saving || !projectId}
+            className="rounded bg-slate-900 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {saving ? "Saving..." : isEditing ? "Update Template" : "Save Template"}
+          </button>
         </div>
       </form>
 
-      <div>
-        <h4 style={{ margin: "0 0 8px 0" }}>
-          Saved Campaign Templates ({templates.length})
+      <div className="space-y-3">
+        <h4 className="text-sm font-semibold text-slate-800">
+          Saved Templates ({templates.length})
         </h4>
-        {loading ? (
-          <div style={{ fontSize: 12.5, color: "#64748b" }}>Loading templates...</div>
-        ) : templates.length === 0 ? (
-          <div style={{ fontSize: 12.5, color: "#64748b" }}>
-            No WhatsApp templates saved for this campaign yet.
-          </div>
-        ) : (
-          <div style={{ display: "grid", gap: 8 }}>
-            {templates.map((tpl) => (
-              <div
-                key={tpl.id}
-                style={{
-                  padding: 12,
-                  borderRadius: 8,
-                  border: "1px solid #cbd5e1",
-                  background: "#ffffff",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "flex-start",
-                  gap: 12,
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}>
-                    {tpl.name}{" "}
-                    {tpl.is_default && (
-                      <span
-                        style={{
-                          marginLeft: 6,
-                          padding: "2px 7px",
-                          borderRadius: 999,
-                          background: "#dcfce7",
-                          color: "#166534",
-                          fontSize: 11,
-                        }}
-                      >
-                        Default
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "#334155", marginTop: 4 }}>{tpl.body}</div>
-                </div>
 
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    onClick={() => startEdit(tpl)}
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      background: "#ffffff",
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(tpl.id)}
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 6,
-                      border: "1px solid #fecaca",
-                      background: "#fef2f2",
-                      color: "#b91c1c",
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Delete
-                  </button>
+        {loading ? (
+          <p className="text-xs text-slate-500">Loading templates...</p>
+        ) : templates.length === 0 ? (
+          <p className="rounded border border-dashed border-slate-300 p-4 text-xs text-slate-500">
+            No WhatsApp templates configured for this campaign yet.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {templates.map((tpl) => {
+              const id = tpl.id;
+              const bodyText = tpl.body || tpl.message || tpl.content || "";
+              return (
+                <div
+                  key={id}
+                  className="flex flex-col justify-between gap-3 rounded-lg border border-slate-200 bg-white p-3 sm:flex-row sm:items-center"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-slate-900">
+                        {tpl.name || tpl.title || "Untitled Template"}
+                      </span>
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                        {tpl.category || "general"}
+                      </span>
+                      {tpl.is_active === false && (
+                        <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                          Inactive
+                        </span>
+                      )}
+                    </div>
+                    <p className="whitespace-pre-wrap text-xs text-slate-600">{bodyText}</p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleEdit(tpl)}
+                      className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(id)}
+                      disabled={deletingId === id}
+                      className="rounded border border-red-200 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                    >
+                      {deletingId === id ? "Deleting..." : "Delete"}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
