@@ -1,13 +1,21 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
+import { getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const COMPLETED_STATUSES = new Set(["closed", "completed", "converted", "won", "settled"]);
-const OPEN_STATUSES = new Set(["new", "open", "fresh", "uncontacted", "in_progress", "in progress", "contacted"]);
+const OPEN_STATUSES = new Set([
+  "new",
+  "open",
+  "fresh",
+  "uncontacted",
+  "in_progress",
+  "in progress",
+  "contacted",
+]);
 
 function getIstDayBounds(offsetDays = 0, explicitDateStr = "") {
   if (explicitDateStr && /^\d{4}-\d{2}-\d{2}$/.test(explicitDateStr)) {
@@ -18,8 +26,15 @@ function getIstDayBounds(offsetDays = 0, explicitDateStr = "") {
   const now = new Date();
   const istShifted = new Date(now.getTime() + IST_OFFSET_MS);
   const todayStart = new Date(
-    Date.UTC(istShifted.getUTCFullYear(), istShifted.getUTCMonth(), istShifted.getUTCDate(), 0, 0, 0, 0) -
-      IST_OFFSET_MS
+    Date.UTC(
+      istShifted.getUTCFullYear(),
+      istShifted.getUTCMonth(),
+      istShifted.getUTCDate(),
+      0,
+      0,
+      0,
+      0
+    ) - IST_OFFSET_MS
   );
   const start = new Date(todayStart.getTime() + offsetDays * DAY_MS);
   return { start, end: new Date(start.getTime() + DAY_MS - 1) };
@@ -57,9 +72,15 @@ function classifyLeadBucket(lead) {
 }
 
 function isNotConnectedDisposition(disp) {
-  return ["rnr", "not reachable", "busy", "switched off", "no answer", "failed", "voicemail"].includes(
-    String(disp || "").trim().toLowerCase()
-  );
+  return [
+    "rnr",
+    "not reachable",
+    "busy",
+    "switched off",
+    "no answer",
+    "failed",
+    "voicemail",
+  ].includes(String(disp || "").trim().toLowerCase());
 }
 
 function isConnectedCallRow(c) {
@@ -105,6 +126,58 @@ function exportRowsToCsv(filename, headers, rows) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * Hierarchy rules:
+ * - Admin (tenant_admin, admin, super_admin): sees all users (SV, TL, Agent, etc.)
+ * - Supervisor (supervisor): sees own report + mapped TL reports (agents excluded)
+ * - Team Leader (team_leader / team_lead): sees own report + mapped Agent reports
+ * - Agent (agent): sees only own report
+ */
+function resolveHierarchyVisibleUsers(allUsers = [], callerProfile = null) {
+  const users = Array.isArray(allUsers) ? allUsers : [];
+  if (!callerProfile?.id) return users;
+
+  const myId = String(callerProfile.id);
+  const role = String(callerProfile.role || "").trim().toLowerCase();
+
+  if (
+    isTenantAdminRole(role) ||
+    ["super_admin", "admin", "billing", "support", "noc", "provisioning", "platform_ops"].includes(
+      role
+    )
+  ) {
+    return users;
+  }
+
+  if (role === "agent") {
+    return users.filter((u) => String(u.id) === myId);
+  }
+
+  const descendants = getDescendantUserIds(users, myId);
+  descendants.add(myId);
+
+  if (role === "supervisor") {
+    return users.filter((u) => {
+      const uid = String(u.id);
+      if (!descendants.has(uid)) return false;
+      const uRole = String(u.role || "").trim().toLowerCase();
+      if (uid === myId) return true;
+      return uRole !== "agent";
+    });
+  }
+
+  if (role === "team_leader" || role === "team_lead") {
+    return users.filter((u) => {
+      const uid = String(u.id);
+      if (!descendants.has(uid)) return false;
+      const uRole = String(u.role || "").trim().toLowerCase();
+      return uid === myId || uRole === "agent" || uRole === "telecaller";
+    });
+  }
+
+  return users.filter((u) => descendants.has(String(u.id)));
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -125,27 +198,33 @@ export default function ReportsSection({
 
   const role = String(profile?.role || "").trim().toLowerCase();
   const isTenantAdmin = isTenantAdminRole(role);
-  const canViewAllUsers =
+  const isFullTenantViewer =
     isTenantAdmin ||
-    HIERARCHY_ADMIN_ROLES.has(role) ||
-    ["billing", "support", "noc", "provisioning", "platform_ops"].includes(role);
+    ["super_admin", "admin", "billing", "support", "noc", "provisioning", "platform_ops"].includes(
+      role
+    );
+  const isAgentRole = role === "agent";
 
   const visibleUsers = useMemo(() => {
-    const allUsers = Array.isArray(teamUsers) ? teamUsers : [];
-    if (canViewAllUsers || !profile?.id) {
-      return allUsers;
+    const baseList = Array.isArray(teamUsers) ? [...teamUsers] : [];
+    if (profile?.id && !baseList.some((u) => String(u.id) === String(profile.id))) {
+      baseList.unshift(profile);
     }
-    const allowedIds = getDescendantUserIds(allUsers, profile.id);
-    return allUsers.filter((u) => allowedIds.has(String(u.id)));
-  }, [teamUsers, canViewAllUsers, profile?.id]);
+    return resolveHierarchyVisibleUsers(baseList, profile);
+  }, [teamUsers, profile]);
+
+  const visibleUserIds = useMemo(
+    () => new Set(visibleUsers.map((u) => String(u.id))),
+    [visibleUsers]
+  );
 
   const userById = useMemo(() => {
     const map = {};
-    for (const u of teamUsers || []) {
+    for (const u of visibleUsers) {
       map[String(u.id)] = u;
     }
     return map;
-  }, [teamUsers]);
+  }, [visibleUsers]);
 
   const projectNameById = useMemo(() => {
     const map = {};
@@ -204,31 +283,35 @@ export default function ReportsSection({
     return { start: null, end: null };
   }, [datePreset, previousDayDate, customStart, customEnd]);
 
-  const userAndProjectScopedLeads = useMemo(() => {
+  const hierarchyLeads = useMemo(() => {
     const allLeads = Array.isArray(leads) ? leads : [];
-    const visibleUserIds = new Set(visibleUsers.map((u) => String(u.id)));
+    if (isFullTenantViewer) return allLeads;
+    if (isAgentRole) {
+      return allLeads.filter(
+        (l) => l?.assigned_to && String(l.assigned_to) === String(profile?.id)
+      );
+    }
+    return allLeads.filter(
+      (l) => l?.assigned_to && visibleUserIds.has(String(l.assigned_to))
+    );
+  }, [leads, isFullTenantViewer, isAgentRole, profile?.id, visibleUserIds]);
 
-    return allLeads.filter((l) => {
-      if (!canViewAllUsers && visibleUserIds.size > 0) {
-        if (!l?.assigned_to || !visibleUserIds.has(String(l.assigned_to))) {
-          return false;
-        }
-      }
+  const userAndProjectScopedLeads = useMemo(() => {
+    return hierarchyLeads.filter((l) => {
       if (selectedProjectId !== "all" && String(l.project_id) !== String(selectedProjectId)) {
         return false;
       }
       if (selectedUserId !== "all") {
-        if (selectedUserId === "__unassigned__" && l.assigned_to) return false;
-        if (
-          selectedUserId !== "__unassigned__" &&
-          String(l.assigned_to || "") !== String(selectedUserId)
-        ) {
+        if (selectedUserId === "__unassigned__") {
+          return isFullTenantViewer && !l.assigned_to;
+        }
+        if (String(l.assigned_to || "") !== String(selectedUserId)) {
           return false;
         }
       }
       return true;
     });
-  }, [leads, canViewAllUsers, visibleUsers, selectedProjectId, selectedUserId]);
+  }, [hierarchyLeads, selectedProjectId, selectedUserId, isFullTenantViewer]);
 
   const sourceScopedLeads = useMemo(() => {
     if (selectedSource === "all") return userAndProjectScopedLeads;
@@ -246,7 +329,6 @@ export default function ReportsSection({
   }, [sourceScopedLeads, activeRange]);
 
   const normalizedCallRecords = useMemo(() => {
-    const visibleUserIds = new Set(visibleUsers.map((u) => String(u.id)));
     const rawLogs =
       Array.isArray(callLogs) && callLogs.length > 0
         ? callLogs
@@ -258,7 +340,13 @@ export default function ReportsSection({
       return rawLogs
         .map((c) => {
           const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
-          const actorId = c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || "";
+          const actorId =
+            c.agent_id ||
+            c.user_id ||
+            c.created_by ||
+            c.assigned_to ||
+            linkedLead?.assigned_to ||
+            "";
           const projectId = c.project_id || linkedLead?.project_id || "";
           const source = String(c.source || linkedLead?.source || "").trim();
           const durationSeconds = Number(c.duration_seconds || 0);
@@ -279,15 +367,17 @@ export default function ReportsSection({
           };
         })
         .filter((c) => {
-          if (!canViewAllUsers && visibleUserIds.size > 0) {
+          if (!isFullTenantViewer) {
             if (!c.user_id || !visibleUserIds.has(c.user_id)) return false;
           }
           if (selectedProjectId !== "all" && c.project_id !== String(selectedProjectId)) {
             return false;
           }
           if (selectedUserId !== "all") {
-            if (selectedUserId === "__unassigned__" && c.user_id) return false;
-            if (selectedUserId !== "__unassigned__" && c.user_id !== String(selectedUserId)) {
+            if (selectedUserId === "__unassigned__") {
+              return isFullTenantViewer && !c.user_id;
+            }
+            if (c.user_id !== String(selectedUserId)) {
               return false;
             }
           }
@@ -334,8 +424,8 @@ export default function ReportsSection({
     callLogs,
     reportData?.recent_calls,
     leadById,
-    visibleUsers,
-    canViewAllUsers,
+    isFullTenantViewer,
+    visibleUserIds,
     selectedProjectId,
     selectedUserId,
     selectedSource,
@@ -492,26 +582,9 @@ export default function ReportsSection({
     }
 
     for (const l of scopedLeads) {
-      const uid = l.assigned_to ? String(l.assigned_to) : "__unassigned__";
-      if (!map.has(uid)) {
-        const u = userById[uid];
-        map.set(uid, {
-          user_id: uid,
-          user_code: u?.user_id || "-",
-          name:
-            uid === "__unassigned__"
-              ? "Unassigned Pool"
-              : u?.full_name || u?.email || uid,
-          role: uid === "__unassigned__" ? "unassigned" : u?.role || "-",
-          assigned_leads: 0,
-          open_leads: 0,
-          pending_leads: 0,
-          completed_leads: 0,
-          total_calls: 0,
-          connected_calls: 0,
-          total_duration: 0,
-        });
-      }
+      const uid = l.assigned_to ? String(l.assigned_to) : "";
+      if (!uid || !visibleUserIds.has(uid)) continue;
+      if (!map.has(uid)) continue;
       const row = map.get(uid);
       row.assigned_leads += 1;
       const bucket = classifyLeadBucket(l);
@@ -521,30 +594,41 @@ export default function ReportsSection({
     }
 
     for (const c of normalizedCallRecords) {
-      const uid = c.user_id || "__unassigned__";
-      if (!map.has(uid)) {
-        const u = userById[uid];
-        map.set(uid, {
-          user_id: uid,
-          user_code: u?.user_id || "-",
-          name:
-            uid === "__unassigned__"
-              ? "Unassigned / System"
-              : u?.full_name || u?.email || uid,
-          role: uid === "__unassigned__" ? "-" : u?.role || "-",
-          assigned_leads: 0,
-          open_leads: 0,
-          pending_leads: 0,
-          completed_leads: 0,
-          total_calls: 0,
-          connected_calls: 0,
-          total_duration: 0,
-        });
-      }
+      const uid = c.user_id || "";
+      if (!uid || !visibleUserIds.has(uid)) continue;
+      if (!map.has(uid)) continue;
       const row = map.get(uid);
       row.total_calls += 1;
       if (c.connected) row.connected_calls += 1;
       row.total_duration += Number(c.duration_seconds || 0);
+    }
+
+    if (isFullTenantViewer && (selectedUserId === "all" || selectedUserId === "__unassigned__")) {
+      const unassignedLeadsCount = scopedLeads.filter((l) => !l.assigned_to).length;
+      const unassignedCalls = normalizedCallRecords.filter((c) => !c.user_id);
+      if (unassignedLeadsCount > 0 || unassignedCalls.length > 0) {
+        const uConn = unassignedCalls.filter((c) => c.connected).length;
+        const uDur = unassignedCalls.reduce((s, c) => s + Number(c.duration_seconds || 0), 0);
+        map.set("__unassigned__", {
+          user_id: "__unassigned__",
+          user_code: "-",
+          name: "Unassigned Pool",
+          role: "unassigned",
+          assigned_leads: unassignedLeadsCount,
+          open_leads: scopedLeads.filter(
+            (l) => !l.assigned_to && classifyLeadBucket(l) === "open"
+          ).length,
+          pending_leads: scopedLeads.filter(
+            (l) => !l.assigned_to && classifyLeadBucket(l) === "pending"
+          ).length,
+          completed_leads: scopedLeads.filter(
+            (l) => !l.assigned_to && classifyLeadBucket(l) === "completed"
+          ).length,
+          total_calls: unassignedCalls.length,
+          connected_calls: uConn,
+          total_duration: uDur,
+        });
+      }
     }
 
     return Array.from(map.values())
@@ -554,7 +638,14 @@ export default function ReportsSection({
         avg_duration: r.total_calls > 0 ? Math.round(r.total_duration / r.total_calls) : 0,
       }))
       .sort((a, b) => b.total_calls - a.total_calls || b.assigned_leads - a.assigned_leads);
-  }, [visibleUsers, selectedUserId, scopedLeads, normalizedCallRecords, userById]);
+  }, [
+    visibleUsers,
+    visibleUserIds,
+    selectedUserId,
+    scopedLeads,
+    normalizedCallRecords,
+    isFullTenantViewer,
+  ]);
 
   const dispositionBreakdown = useMemo(() => {
     const map = new Map();
@@ -702,12 +793,31 @@ export default function ReportsSection({
   const reportTabs = [
     { id: "overview", label: "Overview & Summary" },
     { id: "campaign", label: `Campaign-Wise (${campaignBreakdown.length})` },
-    { id: "agent", label: `Agent Detail (${agentBreakdown.length})` },
+    {
+      id: "agent",
+      label: isAgentRole ? "My Performance" : `Team & Agent Detail (${agentBreakdown.length})`,
+    },
     { id: "source", label: `Source-Wise (${sourceBreakdown.length})` },
     { id: "disposition", label: `Dispositions (${dispositionBreakdown.length})` },
     { id: "call_logs", label: `Call Logs (${normalizedCallRecords.length})` },
     { id: "workload", label: "Workload & Funnel" },
   ];
+
+  const hierarchySubtitle = useMemo(() => {
+    if (isFullTenantViewer) {
+      return `Admin View — showing all tenant hierarchy users (${visibleUsers.length} user(s))`;
+    }
+    if (role === "supervisor") {
+      return `Supervisor View — showing your own report and mapped Team Leaders (${visibleUsers.length} visible)`;
+    }
+    if (role === "team_leader" || role === "team_lead") {
+      return `Team Leader View — showing your own report and mapped Agents (${visibleUsers.length} visible)`;
+    }
+    if (isAgentRole) {
+      return "Agent View — showing your personal call & lead report";
+    }
+    return "Showing report for your hierarchy scope";
+  }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length]);
 
   const dateStamp = new Date().toISOString().slice(0, 10);
 
@@ -725,11 +835,7 @@ export default function ReportsSection({
       >
         <div>
           <h3 style={{ margin: 0 }}>📈 Call &amp; Conversion Reports — Stage 3</h3>
-          <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-            {canViewAllUsers
-              ? `Showing tenant-wide report across all ${visibleUsers.length} user(s)`
-              : "Showing report for your reporting team"}
-          </div>
+          <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{hierarchySubtitle}</div>
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -817,25 +923,27 @@ export default function ReportsSection({
             ))}
           </select>
 
-          <select
-            value={selectedUserId}
-            onChange={(e) => setSelectedUserId(e.target.value)}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12.5,
-            }}
-          >
-            <option value="all">All Users ({visibleUsers.length})</option>
-            <option value="__unassigned__">Unassigned Leads</option>
-            {visibleUsers.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""} — {u.role}
-              </option>
-            ))}
-          </select>
+          {!isAgentRole && (
+            <select
+              value={selectedUserId}
+              onChange={(e) => setSelectedUserId(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            >
+              <option value="all">All Visible Users ({visibleUsers.length})</option>
+              {isFullTenantViewer && <option value="__unassigned__">Unassigned Leads</option>}
+              {visibleUsers.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""} — {u.role}
+                </option>
+              ))}
+            </select>
+          )}
 
           {activeProjects.length > 0 && (
             <select
@@ -1023,15 +1131,19 @@ export default function ReportsSection({
               marginBottom: 8,
             }}
           >
-            <h4 style={{ margin: 0 }}>🧑‍💼 Agent-Wise Productivity &amp; Calling Detail</h4>
+            <h4 style={{ margin: 0 }}>
+              {isAgentRole
+                ? "🧑‍💼 My Performance & Calling Summary"
+                : "🧑‍💼 Hierarchy Productivity & Calling Detail"}
+            </h4>
             <button
               type="button"
               onClick={() =>
                 exportRowsToCsv(
-                  `agent-detail-report-${dateStamp}.csv`,
+                  `hierarchy-performance-${dateStamp}.csv`,
                   [
                     "User ID",
-                    "Agent Name",
+                    "Name",
                     "Role",
                     "Assigned Leads",
                     "Open",
@@ -1070,14 +1182,14 @@ export default function ReportsSection({
                 cursor: "pointer",
               }}
             >
-              ⬇️ Export Agent CSV
+              ⬇️ Export Performance CSV
             </button>
           </div>
           <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
               <tr style={{ background: "#f1f5f9" }}>
                 <th>User ID</th>
-                <th>Agent Name</th>
+                <th>Name</th>
                 <th>Role</th>
                 <th>Assigned Leads</th>
                 <th>Open</th>
@@ -1109,7 +1221,7 @@ export default function ReportsSection({
               ))}
               {agentBreakdown.length === 0 && (
                 <tr>
-                  <td colSpan="12">No agent performance data available yet.</td>
+                  <td colSpan="12">No performance data available in your hierarchy scope.</td>
                 </tr>
               )}
             </tbody>
@@ -1313,7 +1425,7 @@ export default function ReportsSection({
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <input
                 type="text"
-                placeholder="Search phone, lead, disposition, agent..."
+                placeholder="Search phone, lead, disposition, user..."
                 value={callSearch}
                 onChange={(e) => setCallSearch(e.target.value)}
                 style={{
@@ -1335,7 +1447,7 @@ export default function ReportsSection({
                       "Phone",
                       "Campaign",
                       "Source",
-                      "Agent",
+                      "User",
                       "Provider",
                       "Status",
                       "Disposition",
@@ -1383,7 +1495,7 @@ export default function ReportsSection({
                 <th>Phone</th>
                 <th>Campaign</th>
                 <th>Source</th>
-                <th>Agent</th>
+                <th>User</th>
                 <th>Status</th>
                 <th>Disposition</th>
                 <th>Duration</th>
