@@ -1,7 +1,6 @@
-// app/components/whatsapp/QuickContactActions.jsx
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   buildWhatsAppUrl,
   isMobileBrowser,
@@ -9,19 +8,50 @@ import {
   renderWhatsAppTemplate,
 } from "@/app/components/whatsapp/whatsappHelpers";
 
-const DEFAULT_TEMPLATE =
-  "Hi {{name}}, regarding your inquiry for {{amount}} — please let us know a good time to connect.";
+const FALLBACK_TEMPLATE = {
+  id: "__default__",
+  name: "Standard Greeting",
+  body: "Hi {{name}}, regarding your inquiry for {{amount}} — please let us know a good time to connect.",
+};
 
 export default function QuickContactActions({
   lead = {},
-  templateText = DEFAULT_TEMPLATE,
+  templates = [],
   useTelephony = false,
   onCallInitiated,
   onWhatsAppOpened,
 }) {
+  const campaignTemplates = useMemo(() => {
+    const pid = String(lead?.project_id || "");
+    const scoped = (templates || []).filter(
+      (t) => !pid || !t.project_id || String(t.project_id) === pid
+    );
+    return scoped.length > 0 ? scoped : [FALLBACK_TEMPLATE];
+  }, [templates, lead?.project_id]);
+
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [copiedNotice, setCopiedNotice] = useState("");
 
-  const renderedMessage = renderWhatsAppTemplate(templateText, lead);
+  useEffect(() => {
+    const def = campaignTemplates.find((t) => t.is_default) || campaignTemplates[0];
+    if (def && !campaignTemplates.some((t) => String(t.id) === String(selectedTemplateId))) {
+      setSelectedTemplateId(String(def.id));
+    }
+  }, [campaignTemplates, selectedTemplateId]);
+
+  const activeTemplate = useMemo(
+    () =>
+      campaignTemplates.find((t) => String(t.id) === String(selectedTemplateId)) ||
+      campaignTemplates[0] ||
+      FALLBACK_TEMPLATE,
+    [campaignTemplates, selectedTemplateId]
+  );
+
+  const renderedMessage = useMemo(
+    () => renderWhatsAppTemplate(activeTemplate.body, lead),
+    [activeTemplate.body, lead]
+  );
+
   const waPhone = normalizePhoneForWhatsApp(lead?.phone);
   const telPhone = String(lead?.phone || "").replace(/[^+\d]/g, "");
 
@@ -34,18 +64,24 @@ export default function QuickContactActions({
     try {
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(renderedMessage);
-        setCopiedNotice("Template copied & WhatsApp opened");
+        setCopiedNotice("Copied & opened");
         setTimeout(() => setCopiedNotice(""), 2500);
       }
     } catch {
-      // Clipboard permission can fail on some browsers; URL still carries text
+      // Clipboard may be blocked on some mobile browsers; wa.me URL still carries text
     }
 
     const mobile = isMobileBrowser();
     const url = buildWhatsAppUrl(waPhone, renderedMessage, mobile);
 
     if (typeof onWhatsAppOpened === "function") {
-      onWhatsAppOpened({ lead, message: renderedMessage, phone: waPhone, url });
+      onWhatsAppOpened({
+        lead,
+        template: activeTemplate,
+        message: renderedMessage,
+        phone: waPhone,
+        url,
+      });
     }
 
     if (mobile) {
@@ -65,12 +101,15 @@ export default function QuickContactActions({
     const mobile = isMobileBrowser();
 
     if (typeof onCallInitiated === "function") {
-      onCallInitiated({ lead, phone: telPhone, startedAt, mode: useTelephony ? "telephony" : mobile ? "mobile" : "desktop" });
+      onCallInitiated({
+        lead,
+        phone: telPhone,
+        startedAt,
+        mode: useTelephony ? "telephony" : mobile ? "mobile" : "desktop",
+      });
     }
 
-    if (useTelephony) {
-      return;
-    }
+    if (useTelephony) return;
 
     if (mobile) {
       window.location.href = `tel:${telPhone}`;
@@ -98,9 +137,32 @@ export default function QuickContactActions({
         📞 Call
       </button>
 
+      {campaignTemplates.length > 1 && (
+        <select
+          value={String(activeTemplate.id)}
+          onChange={(e) => setSelectedTemplateId(e.target.value)}
+          title="Select WhatsApp Template"
+          style={{
+            padding: "5px 8px",
+            borderRadius: 7,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            fontSize: 12,
+            maxWidth: 165,
+          }}
+        >
+          {campaignTemplates.map((tpl) => (
+            <option key={tpl.id} value={String(tpl.id)}>
+              {tpl.name}
+            </option>
+          ))}
+        </select>
+      )}
+
       <button
         type="button"
         onClick={handleWhatsAppClick}
+        title={renderedMessage}
         style={{
           padding: "6px 12px",
           borderRadius: 7,
