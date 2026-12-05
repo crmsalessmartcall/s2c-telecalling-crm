@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { WhatsAppActionButton } from "@/lib/whatsappHelper";
+
 const CALL_ALLOWED_ROLES = new Set([
   "supervisor",
   "sv",
@@ -633,7 +634,7 @@ export default function CampaignPendingCallsTab({
       const patched = { ...lead, assigned_to: profile.id };
       onPatchLeads?.([lead.id], { assigned_to: profile.id });
       if (session?.access_token) {
-        await safeJsonFetch("/api/leads", {
+        const res = await safeJsonFetch("/api/leads", {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
@@ -643,12 +644,27 @@ export default function CampaignPendingCallsTab({
             id: lead.id,
             lead_ids: [lead.id],
             assigned_to: profile.id,
+            ...(profile?.role === "super_admin" && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
           }),
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to allocate lead to agent.");
+        }
       }
       return patched;
     },
-    [isAgentLike, profile?.id, onAllocateLeadToUser, onPatchLeads, session?.access_token]
+    [
+      isAgentLike,
+      profile?.id,
+      profile?.role,
+      selectedTenantScope,
+      onAllocateLeadToUser,
+      onPatchLeads,
+      onNotify,
+      session?.access_token,
+    ]
   );
 
   function exitCallingSession() {
@@ -938,7 +954,7 @@ export default function CampaignPendingCallsTab({
       };
 
       if (session?.access_token) {
-        await safeJsonFetch("/api/leads", {
+        const res = await safeJsonFetch("/api/leads", {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
@@ -953,6 +969,10 @@ export default function CampaignPendingCallsTab({
               : {}),
           }),
         });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to save call update.");
+          return false;
+        }
       }
 
       onPatchLeads?.([lead.id], patchPayload);
@@ -1703,32 +1723,43 @@ export default function CampaignPendingCallsTab({
                       : "No primary number"}
                   </span>
                   {primaryPhoneVal && (
-                    <button
-                      type="button"
-                      onClick={() => handlePlaceCall(primaryPhoneVal)}
-                      style={{
-                        padding: "6px 14px",
-                        borderRadius: 6,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Dialing ${
-                            hidePhoneNumbers
-                              ? maskPhone(primaryPhoneVal)
-                              : primaryPhoneVal
-                          } (Ready)`
-                        : `Call ${
-                            hidePhoneNumbers
-                              ? maskPhone(primaryPhoneVal)
-                              : primaryPhoneVal
-                          }`}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handlePlaceCall(primaryPhoneVal)}
+                        style={{
+                          padding: "6px 14px",
+                          borderRadius: 6,
+                          border: "1px solid #15803d",
+                          background: "#16a34a",
+                          color: "#ffffff",
+                          fontWeight: 700,
+                          fontSize: 12.5,
+                          cursor: "pointer",
+                        }}
+                      >
+                        {callPlacedForLead && callTargetPhone === primaryPhoneVal
+                          ? `Dialing ${
+                              hidePhoneNumbers
+                                ? maskPhone(primaryPhoneVal)
+                                : primaryPhoneVal
+                            } (Ready)`
+                          : `Call ${
+                              hidePhoneNumbers
+                                ? maskPhone(primaryPhoneVal)
+                                : primaryPhoneVal
+                            }`}
+                      </button>
+
+                      <WhatsAppActionButton
+                        phone={primaryPhoneVal}
+                        name={leadNameVal || activeCallLead.name}
+                        campaignName={campaign?.name}
+                        template={campaign?.whatsapp_template}
+                        hidePhoneNumbers={hidePhoneNumbers}
+                        onNotify={onNotify}
+                      />
+                    </>
                   )}
                   {canEditPrimaryPhone && (
                     <button
@@ -1791,6 +1822,15 @@ export default function CampaignPendingCallsTab({
                         hidePhoneNumbers ? maskPhone(secNum) : secNum
                       }`}
                 </button>
+                <WhatsAppActionButton
+                  phone={secNum}
+                  name={leadNameVal || activeCallLead.name}
+                  campaignName={campaign?.name}
+                  template={campaign?.whatsapp_template}
+                  hidePhoneNumbers={hidePhoneNumbers}
+                  onNotify={onNotify}
+                  compact
+                />
               </div>
             ))}
 
