@@ -2,9 +2,9 @@
 
 import { useMemo } from "react";
 
-function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1 }) {
+function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1, unit = "" }) {
   const safeMax = Math.max(1, Number(maxValue || 1));
-  const chartHeight = Math.max(70, items.length * 34 + 28);
+  const chartHeight = Math.max(74, items.length * 34 + 28);
 
   return (
     <div
@@ -52,7 +52,7 @@ function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1 }) {
           {items.map((item, index) => {
             const y = 16 + index * 32;
             const val = Number(item.value || 0);
-            const width = Math.max(4, Math.round((val / safeMax) * 350));
+            const width = Math.max(4, Math.round((val / safeMax) * 340));
             return (
               <g key={`${item.label}-${index}`}>
                 <text
@@ -65,7 +65,14 @@ function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1 }) {
                 >
                   {String(item.label).slice(0, 22)}
                 </text>
-                <rect x="156" y={y} width={width} height="17" rx="4" fill={item.color || "#2563eb"} />
+                <rect
+                  x="156"
+                  y={y}
+                  width={width}
+                  height="17"
+                  rx="4"
+                  fill={item.color || "#2563eb"}
+                />
                 <text
                   x={164 + width}
                   y={y + 13}
@@ -74,6 +81,7 @@ function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1 }) {
                   fill="#0f172a"
                 >
                   {val}
+                  {unit}
                 </text>
               </g>
             );
@@ -90,6 +98,17 @@ export default function ReportChartsPanel({
   campaignBreakdown = [],
   sourceBreakdown = [],
 }) {
+  const callOutcomeBars = useMemo(() => {
+    const total = Number(summary.total_calls || 0);
+    const connected = Number(summary.connected_calls || 0);
+    const notConnected = Number(summary.not_connected_calls || 0);
+    return [
+      { label: "Total Calls", value: total, color: "#1d4ed8" },
+      { label: "Connected Calls", value: connected, color: "#16a34a" },
+      { label: "Not Connected", value: notConnected, color: "#dc2626" },
+    ];
+  }, [summary]);
+
   const funnelBars = useMemo(
     () => [
       { label: "Open Leads", value: summary.open_leads || 0, color: "#2563eb" },
@@ -130,6 +149,7 @@ export default function ReportChartsPanel({
     [sourceBreakdown]
   );
 
+  const callMax = Math.max(1, ...callOutcomeBars.map((i) => i.value));
   const funnelMax = Math.max(1, ...funnelBars.map((i) => i.value));
   const dispMax = Math.max(1, ...dispositionBars.map((i) => i.value));
   const campMax = Math.max(1, ...campaignBars.map((i) => i.value));
@@ -145,26 +165,32 @@ export default function ReportChartsPanel({
       }}
     >
       <HorizontalBarChart
-        title="🗂️ Lead Funnel & Workload Graph"
+        title="📞 Calling & Connect Chart"
+        subtitle={`Total vs connected vs not-connected calls (${summary.connect_rate || 0}% connect rate)`}
+        items={callOutcomeBars}
+        maxValue={callMax}
+      />
+      <HorizontalBarChart
+        title="🗂️ Lead Funnel & Workload Chart"
         subtitle="Breakdown of open, follow-up pending, closed, and unassigned leads"
         items={funnelBars}
         maxValue={funnelMax}
       />
       <HorizontalBarChart
-        title="🏷️ Top Dispositions Graph"
+        title="🏷️ Top Dispositions Chart"
         subtitle="Call count across top call outcomes"
         items={dispositionBars}
         maxValue={dispMax}
       />
       <HorizontalBarChart
-        title="📊 Campaign Activity Graph"
+        title="📊 Campaign Activity Chart"
         subtitle="Call / lead volume across top campaigns"
         items={campaignBars}
         maxValue={campMax}
       />
       <HorizontalBarChart
-        title="📥 Source Lead Intake Graph"
-        subtitle="Leads by acquisition source in current scope"
+        title="📥 Source Lead Intake Chart"
+        subtitle="Leads by acquisition source in current 1-month window"
         items={sourceBars}
         maxValue={sourceMax}
       />
