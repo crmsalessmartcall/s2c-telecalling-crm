@@ -104,7 +104,9 @@ export default function ReportsSection({
       const now = new Date();
       const ist = new Date(now.getTime() + IST_OFFSET_MS);
       return {
-        start: new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS),
+        start: new Date(
+          Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS
+        ),
         end: now,
       };
     }
@@ -145,7 +147,9 @@ export default function ReportsSection({
   const sourceScopedLeads = useMemo(() => {
     if (selectedSource === "all") return baseScopedLeads;
     return baseScopedLeads.filter(
-      (l) => String(l.source || "Direct / Unknown").trim().toLowerCase() === selectedSource.toLowerCase()
+      (l) =>
+        String(l.source || "Direct / Unknown").trim().toLowerCase() ===
+        selectedSource.toLowerCase()
     );
   }, [baseScopedLeads, selectedSource]);
 
@@ -218,8 +222,13 @@ export default function ReportsSection({
         summary: {
           total_calls: totalCalls,
           connected_calls: connectedCalls,
-          not_connected_calls: Number(rawSummary.not_connected_calls ?? Math.max(0, totalCalls - connectedCalls)),
-          connect_rate: Number(rawSummary.connect_rate ?? (totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0)),
+          not_connected_calls: Number(
+            rawSummary.not_connected_calls ?? Math.max(0, totalCalls - connectedCalls)
+          ),
+          connect_rate: Number(
+            rawSummary.connect_rate ??
+              (totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0)
+          ),
           avg_duration_seconds: Number(rawSummary.avg_duration_seconds ?? 0),
           total_leads: Number(rawSummary.total_leads ?? 0),
           today_added_leads: Number(rawSummary.today_added_leads ?? 0),
@@ -264,7 +273,9 @@ export default function ReportsSection({
       if (callMatchesRange && (l.last_called_at || (st !== "new" && l.disposition))) {
         totalCalls += 1;
         const dispLower = String(l.disposition || "").trim().toLowerCase();
-        const notConnected = ["rnr", "not reachable", "busy", "switched off", "no answer"].includes(dispLower);
+        const notConnected = ["rnr", "not reachable", "busy", "switched off", "no answer"].includes(
+          dispLower
+        );
         if (!notConnected) {
           connectedCalls += 1;
         }
@@ -300,7 +311,9 @@ export default function ReportsSection({
         connect_rate: totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0,
         avg_duration_seconds: totalCalls > 0 ? Math.round(totalDuration / totalCalls) : 0,
         total_leads: scopedLeads.length,
-        today_added_leads: sourceScopedLeads.filter((l) => inDateRange(l.created_at, today.start, today.end)).length,
+        today_added_leads: sourceScopedLeads.filter((l) =>
+          inDateRange(l.created_at, today.start, today.end)
+        ).length,
         yesterday_added_leads: sourceScopedLeads.filter((l) =>
           inDateRange(l.created_at, yesterday.start, yesterday.end)
         ).length,
@@ -310,7 +323,16 @@ export default function ReportsSection({
       leadStatuses,
       recentCalls: derivedRecent.slice(0, 25),
     };
-  }, [reportData, scopedLeads, sourceScopedLeads, selectedUserId, selectedProjectId, selectedSource, datePreset, activeRange]);
+  }, [
+    reportData,
+    scopedLeads,
+    sourceScopedLeads,
+    selectedUserId,
+    selectedProjectId,
+    selectedSource,
+    datePreset,
+    activeRange,
+  ]);
 
   const { summary, dispositions, leadStatuses, recentCalls } = computedStats;
 
