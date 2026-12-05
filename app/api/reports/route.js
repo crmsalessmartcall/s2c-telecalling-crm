@@ -45,29 +45,25 @@ async function resolveCaller(req, supabase) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  if (!cookieToken || !url || !anonKey) {
-    return { error: "Missing bearer token", status: 401 };
+  if (cookieToken && url && anonKey) {
+    const authClient = createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data: userData, error: userErr } = await authClient.auth.getUser(cookieToken);
+    if (!userErr && userData?.user) {
+      const { data: profile, error: profErr } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", userData.user.id)
+        .maybeSingle();
+
+      if (!profErr && profile) {
+        return { profile, user: userData.user };
+      }
+    }
   }
 
-  const authClient = createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const { data: userData, error: userErr } = await authClient.auth.getUser(cookieToken);
-  if (userErr || !userData?.user) {
-    return { error: "Missing bearer token", status: 401 };
-  }
-
-  const { data: profile, error: profErr } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", userData.user.id)
-    .maybeSingle();
-
-  if (profErr || !profile) {
-    return { error: "Profile not found", status: 401 };
-  }
-
-  return { profile, user: userData.user };
+  return getCallerProfile(req, supabase);
 }
 
 function toIstDayStartUtc(dateInput) {
@@ -198,7 +194,7 @@ export async function GET(req) {
     let leadsQuery = supabase
       .from("leads")
       .select(
-        "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, updated_at, last_called_at"
+        "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, last_called_at"
       );
 
     if (tenantId) {
@@ -291,7 +287,7 @@ export async function GET(req) {
         : callList;
 
     const filteredLeads = sourceFilteredLeads.filter((l) =>
-      isInRange(l.created_at || l.updated_at, dateWindow.start, dateWindow.end)
+      isInRange(l.created_at || l.last_called_at, dateWindow.start, dateWindow.end)
     );
     const filteredCalls = sourceFilteredCalls.filter((c) =>
       isInRange(c.created_at, dateWindow.start, dateWindow.end)
@@ -347,7 +343,7 @@ export async function GET(req) {
       }
       const item = sourceMap.get(srcLabel);
       item.total_leads += 1;
-      if (isInRange(l.created_at || l.updated_at, dateWindow.start, dateWindow.end)) {
+      if (isInRange(l.created_at || l.last_called_at, dateWindow.start, dateWindow.end)) {
         item.filtered_leads += 1;
       }
       if (isInRange(l.created_at, dateWindow.todayStart, todayEnd)) {
