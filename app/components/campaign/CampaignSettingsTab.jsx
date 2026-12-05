@@ -70,9 +70,11 @@ export default function CampaignSettingsTab({
   profile,
   selectedTenantScope,
   campaign,
+  project,
   teamUsers = [],
   campaignUsers = [],
   callFields = [],
+  customFields = [],
   dispositions = [],
   forms = [],
   canManageCampaign,
@@ -81,16 +83,20 @@ export default function CampaignSettingsTab({
   onPatchCampaign,
   onUpdateCampaignConfig,
 }) {
+  const currentCampaign = campaign || project || null;
+  const incomingFields =
+    Array.isArray(callFields) && callFields.length > 0 ? callFields : customFields;
+
   const effectiveCanManage = useMemo(
     () =>
       canUserManageCampaignSettings({
         profile,
-        campaign,
+        campaign: currentCampaign,
         teamUsers,
         campaignUsers,
         fallbackCanManage: canManageCampaign,
       }),
-    [profile, campaign, teamUsers, campaignUsers, canManageCampaign]
+    [profile, currentCampaign, teamUsers, campaignUsers, canManageCampaign]
   );
 
   const [activeSection, setActiveSection] = useState("all");
@@ -98,19 +104,19 @@ export default function CampaignSettingsTab({
 
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
   const resolvedCallFields = useMemo(() => {
-    if (Array.isArray(callFields) && callFields.length > 0) return callFields;
+    if (Array.isArray(incomingFields) && incomingFields.length > 0) return incomingFields;
     return fetchedCallFields;
-  }, [callFields, fetchedCallFields]);
+  }, [incomingFields, fetchedCallFields]);
 
   useEffect(() => {
     let cancelled = false;
     async function syncMissingCallFields() {
-      if (!campaign?.id || !session?.access_token) return;
-      if (Array.isArray(callFields) && callFields.length > 0) return;
+      if (!currentCampaign?.id || !session?.access_token) return;
+      if (Array.isArray(incomingFields) && incomingFields.length > 0) return;
 
       const params = new URLSearchParams({
-        campaign_id: campaign.id,
-        project_id: campaign.id,
+        campaign_id: currentCampaign.id,
+        project_id: currentCampaign.id,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
@@ -137,7 +143,7 @@ export default function CampaignSettingsTab({
     return () => {
       cancelled = true;
     };
-  }, [campaign?.id, session?.access_token, profile?.role, selectedTenantScope, callFields]);
+  }, [currentCampaign?.id, session?.access_token, profile?.role, selectedTenantScope, incomingFields]);
 
   // Dispositions state
   const [primaryDispName, setPrimaryDispName] = useState("");
@@ -253,7 +259,7 @@ export default function CampaignSettingsTab({
   }
 
   async function handleToggleHidePhone(nextChecked) {
-    if (!campaign?.id || !effectiveCanManage) return;
+    if (!currentCampaign?.id || !effectiveCanManage) return;
     setSavingHidePhone(true);
     try {
       const checkedVal = Boolean(nextChecked);
@@ -264,9 +270,9 @@ export default function CampaignSettingsTab({
           method: "PATCH",
           headers: buildAuthHeaders(),
           body: JSON.stringify({
-            id: campaign.id,
-            campaign_id: campaign.id,
-            project_id: campaign.id,
+            id: currentCampaign.id,
+            campaign_id: currentCampaign.id,
+            project_id: currentCampaign.id,
             hide_phone_numbers: checkedVal,
             ...tenantPayloadExtra(),
           }),
@@ -283,7 +289,7 @@ export default function CampaignSettingsTab({
   // --- Dispositions CRUD ---
   async function handleAddDisposition(e) {
     e.preventDefault();
-    if (!effectiveCanManage || !primaryDispName.trim()) return;
+    if (!effectiveCanManage || !primaryDispName.trim() || !currentCampaign?.id) return;
     const cleanPrimary = primaryDispName.trim();
     const secondaryList = secondaryDispInput
       .split(",")
@@ -296,8 +302,8 @@ export default function CampaignSettingsTab({
       secondary_options: secondaryList,
       sub_dispositions: secondaryList,
       requires_followup: requiresFollowup,
-      campaign_id: campaign.id,
-      project_id: campaign.id,
+      campaign_id: currentCampaign.id,
+      project_id: currentCampaign.id,
     };
 
     if (session?.access_token) {
@@ -310,8 +316,8 @@ export default function CampaignSettingsTab({
           secondary_options: secondaryList,
           sub_dispositions: secondaryList,
           requires_followup: requiresFollowup,
-          campaign_id: campaign.id,
-          project_id: campaign.id,
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
           ...tenantPayloadExtra(),
         }),
       });
@@ -342,7 +348,7 @@ export default function CampaignSettingsTab({
 
   async function handleSaveDispositionEdit(e, disp) {
     e.preventDefault();
-    if (!effectiveCanManage || !disp?.id || !editingDispForm.name.trim()) return;
+    if (!effectiveCanManage || !disp?.id || !editingDispForm.name.trim() || !currentCampaign?.id) return;
     const updatedName = editingDispForm.name.trim();
     const updatedSecondary = editingDispForm.secondaryText
       .split(",")
@@ -360,8 +366,8 @@ export default function CampaignSettingsTab({
           secondary_options: updatedSecondary,
           sub_dispositions: updatedSecondary,
           requires_followup: editingDispForm.requires_followup,
-          campaign_id: campaign.id,
-          project_id: campaign.id,
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
           ...tenantPayloadExtra(),
         }),
       });
@@ -391,7 +397,7 @@ export default function CampaignSettingsTab({
   }
 
   async function handleDeleteDisposition(disp) {
-    if (!effectiveCanManage || !disp?.id) return;
+    if (!effectiveCanManage || !disp?.id || !currentCampaign?.id) return;
     const confirmed =
       typeof window === "undefined"
         ? true
@@ -402,8 +408,8 @@ export default function CampaignSettingsTab({
       const params = new URLSearchParams({
         kind: "disposition",
         id: disp.id,
-        campaign_id: campaign.id,
-        project_id: campaign.id,
+        campaign_id: currentCampaign.id,
+        project_id: currentCampaign.id,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
@@ -437,7 +443,7 @@ export default function CampaignSettingsTab({
     isDisplayed = true,
   }) {
     const cleanLabel = String(label || "").trim();
-    if (!cleanLabel || !campaign?.id) return;
+    if (!cleanLabel || !currentCampaign?.id) return;
     const cleanKey = toKey(fieldKey || cleanLabel) || `field_${Date.now()}`;
     const parsedOptions = normalizeOptionsList(options);
 
@@ -449,8 +455,8 @@ export default function CampaignSettingsTab({
       options: ["select", "radio"].includes(fieldType) ? parsedOptions : [],
       is_editable: Boolean(isEditable),
       is_displayed: Boolean(isDisplayed),
-      campaign_id: campaign.id,
-      project_id: campaign.id,
+      campaign_id: currentCampaign.id,
+      project_id: currentCampaign.id,
     };
 
     if (session?.access_token) {
@@ -465,8 +471,8 @@ export default function CampaignSettingsTab({
           options: createdField.options,
           is_editable: createdField.is_editable,
           is_displayed: createdField.is_displayed,
-          campaign_id: campaign.id,
-          project_id: campaign.id,
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
           ...tenantPayloadExtra(),
         }),
       });
@@ -542,7 +548,7 @@ export default function CampaignSettingsTab({
 
   async function handleSaveCampaignFieldEdit(e, cf) {
     e.preventDefault();
-    if (!effectiveCanManage || !cf?.id || !editingFieldForm.label.trim()) return;
+    if (!effectiveCanManage || !cf?.id || !editingFieldForm.label.trim() || !currentCampaign?.id) return;
     const cleanLabel = editingFieldForm.label.trim();
     const cleanKey = toKey(editingFieldForm.field_key || cleanLabel) || cf.field_key;
     const parsedOptions = ["select", "radio"].includes(editingFieldForm.field_type)
@@ -558,8 +564,8 @@ export default function CampaignSettingsTab({
       options: parsedOptions,
       is_editable: Boolean(editingFieldForm.is_editable),
       is_displayed: Boolean(editingFieldForm.is_displayed),
-      campaign_id: campaign.id,
-      project_id: campaign.id,
+      campaign_id: currentCampaign.id,
+      project_id: currentCampaign.id,
       ...tenantPayloadExtra(),
     };
 
@@ -600,7 +606,7 @@ export default function CampaignSettingsTab({
   }
 
   async function handleApplyFieldFlags() {
-    if (!effectiveCanManage) return;
+    if (!effectiveCanManage || !currentCampaign?.id) return;
     const updatedFields = (resolvedCallFields || []).map((cf) => {
       const draft = fieldDraftFlags[cf.id] || {
         is_editable: cf.is_editable !== false,
@@ -630,8 +636,8 @@ export default function CampaignSettingsTab({
             id: uf.id,
             is_editable: uf.is_editable,
             is_displayed: uf.is_displayed,
-            campaign_id: campaign.id,
-            project_id: campaign.id,
+            campaign_id: currentCampaign.id,
+            project_id: currentCampaign.id,
             ...tenantPayloadExtra(),
           }),
         });
@@ -642,7 +648,7 @@ export default function CampaignSettingsTab({
   }
 
   async function handleDeleteCampaignField(field) {
-    if (!effectiveCanManage || !field?.id) return;
+    if (!effectiveCanManage || !field?.id || !currentCampaign?.id) return;
     const confirmed =
       typeof window === "undefined"
         ? true
@@ -653,8 +659,8 @@ export default function CampaignSettingsTab({
       const params = new URLSearchParams({
         kind: "field",
         id: field.id,
-        campaign_id: campaign.id,
-        project_id: campaign.id,
+        campaign_id: currentCampaign.id,
+        project_id: currentCampaign.id,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
@@ -725,7 +731,7 @@ export default function CampaignSettingsTab({
 
   async function handleSaveCreatedForm(e) {
     e.preventDefault();
-    if (!effectiveCanManage || !formName.trim()) return;
+    if (!effectiveCanManage || !formName.trim() || !currentCampaign?.id) return;
 
     const extraDraft = buildFormFieldFromInput(newFormField, draftFormFields.length);
     const finalFields = extraDraft ? [...draftFormFields, extraDraft] : [...draftFormFields];
@@ -735,8 +741,8 @@ export default function CampaignSettingsTab({
       name: formName.trim(),
       linked_dispositions: [...linkedDispositions],
       fields: finalFields,
-      campaign_id: campaign.id,
-      project_id: campaign.id,
+      campaign_id: currentCampaign.id,
+      project_id: currentCampaign.id,
     };
 
     if (session?.access_token) {
@@ -748,8 +754,8 @@ export default function CampaignSettingsTab({
           name: createdForm.name,
           linked_dispositions: createdForm.linked_dispositions,
           fields: createdForm.fields,
-          campaign_id: campaign.id,
-          project_id: campaign.id,
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
           ...tenantPayloadExtra(),
         }),
       });
@@ -824,7 +830,7 @@ export default function CampaignSettingsTab({
 
   async function handleSaveEditedForm(e, fm) {
     e.preventDefault();
-    if (!effectiveCanManage || !fm?.id || !editFormName.trim()) return;
+    if (!effectiveCanManage || !fm?.id || !editFormName.trim() || !currentCampaign?.id) return;
 
     const extraField = buildFormFieldFromInput(editAddField, editFormFields.length);
     const mergedFields = normalizeFormFields(
@@ -837,8 +843,8 @@ export default function CampaignSettingsTab({
       name: editFormName.trim(),
       linked_dispositions: [...editFormLinkedDisps],
       fields: mergedFields,
-      campaign_id: campaign.id,
-      project_id: campaign.id,
+      campaign_id: currentCampaign.id,
+      project_id: currentCampaign.id,
       ...tenantPayloadExtra(),
     };
 
@@ -875,7 +881,7 @@ export default function CampaignSettingsTab({
   }
 
   async function handleDeleteForm(fm) {
-    if (!effectiveCanManage || !fm?.id) return;
+    if (!effectiveCanManage || !fm?.id || !currentCampaign?.id) return;
     const confirmed =
       typeof window === "undefined"
         ? true
@@ -886,8 +892,8 @@ export default function CampaignSettingsTab({
       const params = new URLSearchParams({
         kind: "form",
         id: fm.id,
-        campaign_id: campaign.id,
-        project_id: campaign.id,
+        campaign_id: currentCampaign.id,
+        project_id: currentCampaign.id,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
@@ -913,7 +919,7 @@ export default function CampaignSettingsTab({
 
   async function handleSubmitLinkedForm(e, activeForm) {
     e.preventDefault();
-    if (!campaign?.id) return;
+    if (!currentCampaign?.id) return;
 
     const cleanedDynamic = Object.fromEntries(
       Object.entries(formValues.dynamic || {}).filter(
@@ -936,8 +942,8 @@ export default function CampaignSettingsTab({
             ...cleanedDynamic,
           },
           source: "linked_campaign_form",
-          campaign_id: campaign.id,
-          project_id: campaign.id,
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
           ...tenantPayloadExtra(),
         }),
       });
@@ -985,13 +991,13 @@ export default function CampaignSettingsTab({
           <input
             type="checkbox"
             disabled={!effectiveCanManage || savingHidePhone}
-            checked={Boolean(campaign?.hide_phone_numbers)}
+            checked={Boolean(currentCampaign?.hide_phone_numbers)}
             onChange={(e) => handleToggleHidePhone(e.target.checked)}
           />
           <span>Hide phone number</span>
         </label>
         <span style={{ fontSize: 12.5, fontWeight: 600, color: "#475569" }}>
-          {campaign?.hide_phone_numbers ? "Enabled" : "Disabled"}
+          {currentCampaign?.hide_phone_numbers ? "Enabled" : "Disabled"}
           {savingHidePhone ? " (Saving...)" : ""}
         </span>
       </div>
@@ -2341,7 +2347,7 @@ export default function CampaignSettingsTab({
       )}
 
       {/* WHATSAPP TEMPLATES SECTION */}
-      {showWhatsApp && campaign?.id && (
+      {showWhatsApp && currentCampaign?.id && (
         <div
           style={{
             padding: 18,
@@ -2351,7 +2357,7 @@ export default function CampaignSettingsTab({
           }}
         >
           <CampaignWhatsAppTemplatesTab
-            projectId={campaign.id}
+            projectId={currentCampaign.id}
             customFields={resolvedCallFields}
             authHeaders={buildTemplateAuthHeaders()}
           />
