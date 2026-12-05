@@ -1,7 +1,7 @@
 "use client";
 
-import ReportChartsPanel from "@/app/components/report/ReportChartsPanel";
-import { exportRowsToCsv, formatDuration } from "@/app/components/report/reportHelpers";
+import ReportChartsPanel from "@/app/components/reports/ReportChartsPanel";
+import { exportRowsToCsv, formatDuration } from "@/app/components/reports/reportHelpers";
 
 export default function ReportTablesAndExports({
   activeReportTab,
