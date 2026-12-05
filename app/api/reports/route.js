@@ -1,11 +1,39 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
-import { createServerClient } from "@supabase/ssr";
+import { createClient } from "@supabase/supabase-js";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+function extractCookieToken(req) {
+  const cookieHeader = req.headers.get("cookie") || "";
+  if (!cookieHeader) return "";
+  const parts = cookieHeader.split(";").map((p) => p.trim());
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (name.includes("auth-token")) {
+      try {
+        const decoded = decodeURIComponent(rawVal);
+        if (decoded.startsWith("[")) {
+          const parsed = JSON.parse(decoded);
+          if (Array.isArray(parsed) && typeof parsed[0] === "string") return parsed[0];
+        }
+        if (decoded.startsWith("{")) {
+          const parsed = JSON.parse(decoded);
+          if (parsed?.access_token) return parsed.access_token;
+        }
+        return decoded;
+      } catch {
+        return rawVal;
+      }
+    }
+  }
+  return "";
+}
 
 async function resolveCaller(req, supabase) {
   const authHeader = req.headers.get("authorization") || req.headers.get("Authorization") || "";
@@ -13,38 +41,29 @@ async function resolveCaller(req, supabase) {
     return getCallerProfile(req, supabase);
   }
 
+  const cookieToken = extractCookieToken(req);
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey) {
-    return { error: "Missing bearer token", status: 401 };
+
+  if (cookieToken && url && anonKey) {
+    const authClient = createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data: userData, error: userErr } = await authClient.auth.getUser(cookieToken);
+    if (!userErr && userData?.user) {
+      const { data: profile, error: profErr } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", userData.user.id)
+        .maybeSingle();
+
+      if (!profErr && profile) {
+        return { profile, user: userData.user };
+      }
+    }
   }
 
-  const cookieStore = await cookies();
-  const ssrClient = createServerClient(url, anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll() {},
-    },
-  });
-
-  const { data: userData, error: userErr } = await ssrClient.auth.getUser();
-  if (userErr || !userData?.user) {
-    return { error: "Missing bearer token", status: 401 };
-  }
-
-  const { data: profile, error: profErr } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", userData.user.id)
-    .maybeSingle();
-
-  if (profErr || !profile) {
-    return { error: "Profile not found", status: 401 };
-  }
-
-  return { profile, user: userData.user };
+  return getCallerProfile(req, supabase);
 }
 
 function toIstDayStartUtc(dateInput) {
