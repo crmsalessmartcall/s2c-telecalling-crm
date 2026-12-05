@@ -45,25 +45,29 @@ async function resolveCaller(req, supabase) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  if (cookieToken && url && anonKey) {
-    const authClient = createClient(url, anonKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data: userData, error: userErr } = await authClient.auth.getUser(cookieToken);
-    if (!userErr && userData?.user) {
-      const { data: profile, error: profErr } = await supabase
-        .from("profiles")
-        .select("*")
-        .eq("id", userData.user.id)
-        .maybeSingle();
-
-      if (!profErr && profile) {
-        return { profile, user: userData.user };
-      }
-    }
+  if (!cookieToken || !url || !anonKey) {
+    return { error: "Missing bearer token", status: 401 };
   }
 
-  return getCallerProfile(req, supabase);
+  const authClient = createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data: userData, error: userErr } = await authClient.auth.getUser(cookieToken);
+  if (userErr || !userData?.user) {
+    return { error: "Missing bearer token", status: 401 };
+  }
+
+  const { data: profile, error: profErr } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", userData.user.id)
+    .maybeSingle();
+
+  if (profErr || !profile) {
+    return { error: "Profile not found", status: 401 };
+  }
+
+  return { profile, user: userData.user };
 }
 
 function toIstDayStartUtc(dateInput) {
