@@ -20,9 +20,9 @@ import {
   toLocalDateTimeInputValue,
   toStartOfDayMs,
 } from "@/lib/prospectHelpers";
-import ProspectCallWorkspace from "@/components/prospects/ProspectCallWorkspace";
-import ProspectEditForm from "@/components/prospects/ProspectEditForm";
-import ProspectFilterDrawer from "@/components/prospects/ProspectFilterDrawer";
+import ProspectCallWorkspace from "@/app/components/prospects/ProspectCallWorkspace";
+import ProspectEditForm from "@/app/components/prospects/ProspectEditForm";
+import ProspectFilterDrawer from "@/app/components/prospects/ProspectFilterDrawer";
 
 const stickyThStyle = {
   position: "sticky",
