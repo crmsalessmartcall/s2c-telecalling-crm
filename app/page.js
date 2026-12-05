@@ -67,7 +67,7 @@ export const ROLE_DEFAULT_TABS = {
   platform_ops: ["Account Setup", "Reports", "Profile"],
   supervisor: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
   team_leader: ["Reports", "Campaigns", "Follow-Ups", "Dialer", "Profile"],
-  agent: ["Campaigns", "Dialer", "Follow-Ups", "Profile"],
+  agent: ["Reports", "Campaigns", "Dialer", "Follow-Ups", "Profile"],
 };
 
 const DEFAULT_LANDING_TAB = {
@@ -103,6 +103,7 @@ const REPORTING_ROLES = new Set([
   "supervisor",
   "team_leader",
   "team_lead",
+  "agent",
   "manager",
   "billing",
   "support",
@@ -151,8 +152,10 @@ class SectionErrorBoundary extends React.Component {
 }
 
 export function resolveVisibleTabsForProfile(prof) {
-  if (!prof?.role) return ["Campaigns", "Dialer", "Follow-Ups", "Profile"];
-  const baseTabs = ROLE_DEFAULT_TABS[prof.role] || [
+  if (!prof?.role) return ["Reports", "Campaigns", "Dialer", "Follow-Ups", "Profile"];
+  const normalizedRole = String(prof.role || "").trim().toLowerCase();
+  const baseTabs = ROLE_DEFAULT_TABS[normalizedRole] || [
+    "Reports",
     "Campaigns",
     "Dialer",
     "Follow-Ups",
@@ -175,15 +178,23 @@ export function resolveVisibleTabsForProfile(prof) {
     ? ALL_WORKSPACE_TABS.filter((t) => customVisible.includes(t))
     : [...baseTabs];
 
+  if (
+    normalizedRole === "agent" &&
+    !resolved.includes("Reports") &&
+    !customHidden.has("Reports")
+  ) {
+    resolved.unshift("Reports");
+  }
+
   if (customHidden.size > 0) {
     resolved = resolved.filter((t) => !customHidden.has(t));
   }
 
-  if (isTenantAdminRole(prof.role)) {
+  if (isTenantAdminRole(normalizedRole)) {
     resolved = resolved.filter((t) => t !== "Dialer");
   }
 
-  if (prof.role === "super_admin" && !resolved.includes("Account Setup")) {
+  if (normalizedRole === "super_admin" && !resolved.includes("Account Setup")) {
     resolved.unshift("Account Setup");
   }
 
@@ -433,6 +444,11 @@ export default function HomePage() {
     if (isProvisioning) return [];
     const uniqueLeads = dedupeById(leads || []);
     if (!profile?.id || ADMIN_ROLES.has(profile.role)) return uniqueLeads;
+    if (String(profile.role || "").toLowerCase() === "agent") {
+      return uniqueLeads.filter(
+        (l) => l.assigned_to && String(l.assigned_to) === String(profile.id)
+      );
+    }
     const allowedIds = memberCampaignIdsForUser;
     return uniqueLeads.filter((l) => {
       if (l.assigned_to && hierarchyUserIds.has(String(l.assigned_to)))
