@@ -167,6 +167,43 @@ function isConnectedCall(callRow) {
   );
 }
 
+function resolveAllowedReportUserIds(profiles = [], callerProfile = null) {
+  if (!callerProfile?.id) return new Set();
+  const myId = String(callerProfile.id);
+  const role = String(callerProfile.role || "").trim().toLowerCase();
+
+  if (role === "agent") {
+    return new Set([myId]);
+  }
+
+  const descendants = getDescendantUserIds(profiles || [], myId);
+  descendants.add(myId);
+
+  if (role === "supervisor") {
+    const byId = new Map((profiles || []).map((p) => [String(p.id), p]));
+    return new Set(
+      Array.from(descendants).filter((uid) => {
+        if (uid === myId) return true;
+        const uRole = String(byId.get(uid)?.role || "").trim().toLowerCase();
+        return uRole !== "agent";
+      })
+    );
+  }
+
+  if (role === "team_leader" || role === "team_lead") {
+    const byId = new Map((profiles || []).map((p) => [String(p.id), p]));
+    return new Set(
+      Array.from(descendants).filter((uid) => {
+        if (uid === myId) return true;
+        const uRole = String(byId.get(uid)?.role || "").trim().toLowerCase();
+        return uRole === "agent" || uRole === "telecaller";
+      })
+    );
+  }
+
+  return descendants;
+}
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -216,38 +253,61 @@ export async function GET(req) {
 
     let callList = calls || [];
     let leadList = leads || [];
+    const callerRole = String(caller.profile.role || "").trim().toLowerCase();
+    const isFullAdmin = HIERARCHY_ADMIN_ROLES.has(caller.profile.role) || callerRole === "super_admin";
 
-    if (tenantId && !HIERARCHY_ADMIN_ROLES.has(caller.profile.role)) {
-      const [{ data: profiles }, { data: members }] = await Promise.all([
-        supabase.from("profiles").select("id, reports_to").eq("tenant_id", tenantId),
-        supabase.from("campaign_members").select("project_id, user_id"),
-      ]);
-
-      const allowedUserIds = getDescendantUserIds(profiles || [], caller.profile.id);
-      const allowedProjectIds = new Set(
-        (members || [])
-          .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
-          .map((m) => String(m.project_id))
-      );
-
-      for (const l of leadList) {
-        if (l?.project_id && l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
-          allowedProjectIds.add(String(l.project_id));
+    if (!isFullAdmin) {
+      let profileRows = [caller.profile];
+      if (tenantId && callerRole !== "agent") {
+        const { data: teamProfiles } = await supabase
+          .from("profiles")
+          .select("id, role, reports_to")
+          .eq("tenant_id", tenantId);
+        if (Array.isArray(teamProfiles) && teamProfiles.length > 0) {
+          profileRows = teamProfiles;
         }
       }
 
-      leadList = leadList.filter(
-        (l) =>
-          (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) ||
-          (!l?.assigned_to && l?.project_id && allowedProjectIds.has(String(l.project_id)))
-      );
+      const allowedUserIds = resolveAllowedReportUserIds(profileRows, caller.profile);
 
-      callList = callList.filter((c) => {
-        const actorId = c?.agent_id || c?.user_id || c?.created_by;
-        if (actorId && allowedUserIds.has(String(actorId))) return true;
-        if (c?.project_id && allowedProjectIds.has(String(c.project_id))) return true;
-        return false;
-      });
+      if (callerRole === "agent") {
+        leadList = leadList.filter(
+          (l) => l?.assigned_to && allowedUserIds.has(String(l.assigned_to))
+        );
+        callList = callList.filter((c) => {
+          const actorId = c?.agent_id || c?.user_id || c?.created_by;
+          return actorId && allowedUserIds.has(String(actorId));
+        });
+      } else {
+        const { data: members } = await supabase
+          .from("campaign_members")
+          .select("project_id, user_id");
+
+        const allowedProjectIds = new Set(
+          (members || [])
+            .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
+            .map((m) => String(m.project_id))
+        );
+
+        for (const l of leadList) {
+          if (l?.project_id && l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
+            allowedProjectIds.add(String(l.project_id));
+          }
+        }
+
+        leadList = leadList.filter(
+          (l) =>
+            (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) ||
+            (!l?.assigned_to && l?.project_id && allowedProjectIds.has(String(l.project_id)))
+        );
+
+        callList = callList.filter((c) => {
+          const actorId = c?.agent_id || c?.user_id || c?.created_by;
+          if (actorId && allowedUserIds.has(String(actorId))) return true;
+          if (c?.project_id && allowedProjectIds.has(String(c.project_id))) return true;
+          return false;
+        });
+      }
     }
 
     const availableSources = Array.from(
@@ -260,8 +320,13 @@ export async function GET(req) {
 
     if (userIdFilter && userIdFilter !== "all") {
       if (userIdFilter === "__unassigned__") {
-        leadList = leadList.filter((l) => !l.assigned_to);
-        callList = [];
+        if (isFullAdmin) {
+          leadList = leadList.filter((l) => !l.assigned_to);
+          callList = [];
+        } else {
+          leadList = [];
+          callList = [];
+        }
       } else {
         leadList = leadList.filter((l) => String(l.assigned_to || "") === String(userIdFilter));
         callList = callList.filter((c) => {
@@ -364,7 +429,7 @@ export async function GET(req) {
         item.completed_leads += 1;
       }
     }
-    fetch("/api/reports?project_id=931ba163-b1cd-4e35-962b-4b4d7833b71e").then(async r => console.log(r.status, await r.text()));
+
     const sourceBreakdown = Array.from(sourceMap.values()).sort(
       (a, b) => b.filtered_leads - a.filtered_leads || b.total_leads - a.total_leads
     );
