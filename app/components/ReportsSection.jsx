@@ -21,9 +21,9 @@ import {
   MAX_REPORT_RANGE_MS,
   ONE_HOUR_MS,
   resolveHierarchyVisibleUsers,
-} from "@/app/components/report/reportHelpers";
-import ReportAgentTrackingTab from "@/app/components/report/ReportAgentTrackingTab";
-import ReportTablesAndExports from "@/app/components/report/ReportTablesAndExports";
+} from "@/app/components/reports/reportHelpers";
+import ReportAgentTrackingTab from "@/app/components/reports/ReportAgentTrackingTab";
+import ReportTablesAndExports from "@/app/components/reports/ReportTablesAndExports";
 
 export default function ReportsSection({
   reportData,
