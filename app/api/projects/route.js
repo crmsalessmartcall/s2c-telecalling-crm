@@ -39,68 +39,119 @@ function normalizeProjectRow(row) {
   };
 }
 
+function isSchemaColumnError(err, colName) {
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes(colName.toLowerCase()) &&
+    (msg.includes("column") || msg.includes("schema cache"))
+  );
+}
+
+async function safeInsertRows(supabase, table, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+
+  let currentRows = rows.map((r) => ({ ...r }));
+  const optionalCols = [
+    "campaign_id",
+    "project_id",
+    "secondary_options",
+    "requires_followup",
+    "is_displayed",
+    "is_editable",
+    "options",
+    "field_type",
+    "field_key",
+    "key",
+    "linked_dispositions",
+    "fields",
+    "tenant_id",
+  ];
+
+  for (let attempt = 0; attempt <= optionalCols.length; attempt++) {
+    const { error } = await supabase.from(table).insert(currentRows);
+    if (!error) return;
+
+    const badCol = optionalCols.find((col) => isSchemaColumnError(error, col));
+    if (!badCol) return;
+
+    currentRows = currentRows.map((row) => {
+      const copy = { ...row };
+      delete copy[badCol];
+      return copy;
+    });
+  }
+}
+
 async function seedNewCampaignDefaults(supabase, projectId, tenantId, projectName) {
   if (!supabase || !projectId || !tenantId) return;
 
   const globalDefaults = await readGlobalCampaignDefaults(supabase);
 
-  const dispRows = (globalDefaults.dispositions || []).map((d) => ({
-    tenant_id: tenantId,
-    project_id: projectId,
-    campaign_id: projectId,
-    name: String(d?.name || "").trim(),
-    requires_followup: Boolean(d?.requires_followup),
-    secondary_options: Array.isArray(d?.secondary_options)
-      ? d.secondary_options
-      : [],
-  }));
-  if (dispRows.length > 0) {
-    await supabase.from("dispositions").insert(dispRows).catch?.(() => {});
-  }
+  const dispRows = (globalDefaults.dispositions || [])
+    .filter((d) => String(d?.name || "").trim())
+    .map((d) => ({
+      tenant_id: tenantId,
+      project_id: projectId,
+      campaign_id: projectId,
+      name: String(d.name).trim(),
+      requires_followup: Boolean(d.requires_followup),
+      secondary_options: Array.isArray(d.secondary_options)
+        ? d.secondary_options
+        : [],
+    }));
+  await safeInsertRows(supabase, "dispositions", dispRows);
 
-  const fieldRows = (globalDefaults.call_fields || []).map((cf) => ({
-    tenant_id: tenantId,
-    project_id: projectId,
-    campaign_id: projectId,
-    key: String(cf?.field_key || cf?.key || "").trim(),
-    field_key: String(cf?.field_key || cf?.key || "").trim(),
-    label: String(cf?.label || cf?.field_key || "").trim(),
-    field_type: cf?.field_type || "text",
-    options: Array.isArray(cf?.options) ? cf.options : [],
-    is_editable: cf?.is_editable !== false,
-    is_displayed: cf?.is_displayed !== false,
-  }));
-  if (fieldRows.length > 0) {
-    await supabase.from("call_fields").insert(fieldRows).catch?.(() => {});
-  }
+  const fieldRows = (globalDefaults.call_fields || [])
+    .filter((cf) => String(cf?.label || cf?.field_key || cf?.key || "").trim())
+    .map((cf) => {
+      const label = String(cf.label || cf.field_key || cf.key).trim();
+      const keyVal = String(
+        cf.field_key ||
+          cf.key ||
+          label
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_|_$/g, "")
+      ).trim();
+      return {
+        tenant_id: tenantId,
+        project_id: projectId,
+        campaign_id: projectId,
+        key: keyVal,
+        field_key: keyVal,
+        label,
+        field_type: cf.field_type || "text",
+        options: Array.isArray(cf.options) ? cf.options : [],
+        is_editable: cf.is_editable !== false,
+        is_displayed: cf.is_displayed !== false,
+      };
+    });
+  await safeInsertRows(supabase, "call_fields", fieldRows);
 
-  const formRows = (globalDefaults.forms || []).map((fm) => ({
-    tenant_id: tenantId,
-    project_id: projectId,
-    campaign_id: projectId,
-    name: String(fm?.name || "Call Outcome Form").trim(),
-    linked_dispositions: Array.isArray(fm?.linked_dispositions)
-      ? fm.linked_dispositions
-      : [],
-    fields: Array.isArray(fm?.fields) ? fm.fields : [],
-  }));
-  if (formRows.length > 0) {
-    await supabase.from("campaign_forms").insert(formRows).catch?.(() => {});
-  }
+  const formRows = (globalDefaults.forms || [])
+    .filter((fm) => String(fm?.name || "").trim())
+    .map((fm) => ({
+      tenant_id: tenantId,
+      project_id: projectId,
+      campaign_id: projectId,
+      name: String(fm.name).trim(),
+      linked_dispositions: Array.isArray(fm.linked_dispositions)
+        ? fm.linked_dispositions
+        : [],
+      fields: Array.isArray(fm.fields) ? fm.fields : [],
+    }));
+  await safeInsertRows(supabase, "campaign_forms", formRows);
 
-  const waTemplates = (globalDefaults.whatsapp_templates || []).map((tpl) => ({
-    tenant_id: tenantId,
-    project_id: projectId,
-    campaign_id: projectId,
-    name: String(tpl?.name || "Default Template").trim(),
-    body: String(tpl?.body || "").replace(/\{\{campaign_name\}\}/g, projectName || ""),
-  }));
-  if (waTemplates.length > 0) {
-    await supabase
-      .from("whatsapp_templates")
-      .insert(waTemplates)
-      .catch?.(() => {});
-  }
+  const waTemplates = (globalDefaults.whatsapp_templates || [])
+    .filter((tpl) => String(tpl?.name || "").trim() && String(tpl?.body || "").trim())
+    .map((tpl) => ({
+      tenant_id: tenantId,
+      project_id: projectId,
+      campaign_id: projectId,
+      name: String(tpl.name).trim(),
+      body: String(tpl.body).replace(/\{\{campaign_name\}\}/g, projectName || ""),
+    }));
+  await safeInsertRows(supabase, "whatsapp_templates", waTemplates);
 }
 
 async function getVisibleProjectIdsForHierarchy(
@@ -204,7 +255,10 @@ export async function GET(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const allProjects = (projects || []).map(normalizeProjectRow);
+    const allProjects = (projects || [])
+      .filter((p) => p?.name !== "__global_campaign_defaults__")
+      .map(normalizeProjectRow);
+
     const allowedProjectIds = await getVisibleProjectIdsForHierarchy(
       supabase,
       targetTenantId,
@@ -279,6 +333,9 @@ export async function POST(req) {
     const description = String(body.description || "").trim();
     const status = String(body.status || "active").trim() || "active";
     const hidePhoneNumbers = Boolean(body.hide_phone_numbers);
+    const isCopiedCampaign = Boolean(
+      body.is_copy || body.copy_from_project_id || body.source_project_id
+    );
     const tenantId =
       role === "super_admin" && body.tenant_id
         ? body.tenant_id
@@ -335,12 +392,16 @@ export async function POST(req) {
     }
 
     const createdProject = normalizeProjectRow(insertRes.data);
-    await seedNewCampaignDefaults(
-      supabase,
-      createdProject.id,
-      tenantId,
-      createdProject.name
-    );
+
+    // Apply global defaults only for brand-new campaigns (never for copied campaigns or existing campaigns)
+    if (!isCopiedCampaign) {
+      await seedNewCampaignDefaults(
+        supabase,
+        createdProject.id,
+        tenantId,
+        createdProject.name
+      );
+    }
 
     return NextResponse.json({ project: createdProject }, { status: 201 });
   } catch (err) {
@@ -365,7 +426,7 @@ export async function PATCH(req) {
     if (caller?.error) {
       return NextResponse.json(
         { error: caller.error },
-        { status: 401 }
+        { status: caller.status || 401 }
       );
     }
 
