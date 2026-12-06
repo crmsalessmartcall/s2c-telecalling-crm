@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
+import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
 
 export const dynamic = "force-dynamic";
 
@@ -21,32 +22,6 @@ const ARCHIVED_STATUSES = [
   "disabled",
 ];
 
-const DEFAULT_NEW_CAMPAIGN_DISPOSITIONS = [
-  { name: "Connected", requires_followup: false },
-  { name: "Follow Up", requires_followup: true },
-  { name: "Not Reachable", requires_followup: false },
-  { name: "Close", requires_followup: false },
-];
-
-const DEFAULT_NEW_CAMPAIGN_FIELDS = [
-  {
-    field_key: "city",
-    label: "City",
-    field_type: "text",
-    options: [],
-    is_editable: true,
-    is_displayed: true,
-  },
-  {
-    field_key: "remark",
-    label: "Remark",
-    field_type: "text",
-    options: [],
-    is_editable: true,
-    is_displayed: true,
-  },
-];
-
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
@@ -64,28 +39,68 @@ function normalizeProjectRow(row) {
   };
 }
 
-async function seedNewCampaignDefaults(supabase, projectId, tenantId) {
+async function seedNewCampaignDefaults(supabase, projectId, tenantId, projectName) {
   if (!supabase || !projectId || !tenantId) return;
 
-  const dispRows = DEFAULT_NEW_CAMPAIGN_DISPOSITIONS.map((d) => ({
-    tenant_id: tenantId,
-    project_id: projectId,
-    name: d.name,
-    requires_followup: d.requires_followup,
-  }));
-  await supabase.from("dispositions").insert(dispRows).catch?.(() => {});
+  const globalDefaults = await readGlobalCampaignDefaults(supabase);
 
-  const fieldRows = DEFAULT_NEW_CAMPAIGN_FIELDS.map((cf) => ({
+  const dispRows = (globalDefaults.dispositions || []).map((d) => ({
     tenant_id: tenantId,
     project_id: projectId,
-    field_key: cf.field_key,
-    label: cf.label,
-    field_type: cf.field_type,
-    options: cf.options,
-    is_editable: cf.is_editable,
-    is_displayed: cf.is_displayed,
+    campaign_id: projectId,
+    name: String(d?.name || "").trim(),
+    requires_followup: Boolean(d?.requires_followup),
+    secondary_options: Array.isArray(d?.secondary_options)
+      ? d.secondary_options
+      : [],
   }));
-  await supabase.from("call_fields").insert(fieldRows).catch?.(() => {});
+  if (dispRows.length > 0) {
+    await supabase.from("dispositions").insert(dispRows).catch?.(() => {});
+  }
+
+  const fieldRows = (globalDefaults.call_fields || []).map((cf) => ({
+    tenant_id: tenantId,
+    project_id: projectId,
+    campaign_id: projectId,
+    key: String(cf?.field_key || cf?.key || "").trim(),
+    field_key: String(cf?.field_key || cf?.key || "").trim(),
+    label: String(cf?.label || cf?.field_key || "").trim(),
+    field_type: cf?.field_type || "text",
+    options: Array.isArray(cf?.options) ? cf.options : [],
+    is_editable: cf?.is_editable !== false,
+    is_displayed: cf?.is_displayed !== false,
+  }));
+  if (fieldRows.length > 0) {
+    await supabase.from("call_fields").insert(fieldRows).catch?.(() => {});
+  }
+
+  const formRows = (globalDefaults.forms || []).map((fm) => ({
+    tenant_id: tenantId,
+    project_id: projectId,
+    campaign_id: projectId,
+    name: String(fm?.name || "Call Outcome Form").trim(),
+    linked_dispositions: Array.isArray(fm?.linked_dispositions)
+      ? fm.linked_dispositions
+      : [],
+    fields: Array.isArray(fm?.fields) ? fm.fields : [],
+  }));
+  if (formRows.length > 0) {
+    await supabase.from("campaign_forms").insert(formRows).catch?.(() => {});
+  }
+
+  const waTemplates = (globalDefaults.whatsapp_templates || []).map((tpl) => ({
+    tenant_id: tenantId,
+    project_id: projectId,
+    campaign_id: projectId,
+    name: String(tpl?.name || "Default Template").trim(),
+    body: String(tpl?.body || "").replace(/\{\{campaign_name\}\}/g, projectName || ""),
+  }));
+  if (waTemplates.length > 0) {
+    await supabase
+      .from("whatsapp_templates")
+      .insert(waTemplates)
+      .catch?.(() => {});
+  }
 }
 
 async function getVisibleProjectIdsForHierarchy(
@@ -320,7 +335,12 @@ export async function POST(req) {
     }
 
     const createdProject = normalizeProjectRow(insertRes.data);
-    await seedNewCampaignDefaults(supabase, createdProject.id, tenantId);
+    await seedNewCampaignDefaults(
+      supabase,
+      createdProject.id,
+      tenantId,
+      createdProject.name
+    );
 
     return NextResponse.json({ project: createdProject }, { status: 201 });
   } catch (err) {
@@ -345,7 +365,7 @@ export async function PATCH(req) {
     if (caller?.error) {
       return NextResponse.json(
         { error: caller.error },
-        { status: caller.status || 401 }
+        { status: 401 }
       );
     }
 
