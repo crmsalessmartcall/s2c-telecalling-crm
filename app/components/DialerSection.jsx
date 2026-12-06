@@ -731,6 +731,37 @@ export default function DialerSection({
     };
   }, [callLogs, queueActive, queueLeads, queueIndex, computedQueueLeads.length]);
 
+  const enrichedCurrentLeadForWhatsApp = useMemo(() => {
+    if (!currentLead) return null;
+    const existingCustom = getCustomFields(currentLead);
+    const cleanedFormData = Object.fromEntries(
+      Object.entries(dynamicFormValues || {}).filter(
+        ([k, v]) =>
+          Boolean(k) &&
+          v !== undefined &&
+          v !== null &&
+          String(v).trim() !== ""
+      )
+    );
+    return {
+      ...currentLead,
+      name: leadNameVal || currentLead.name || "",
+      phone: primaryPhoneVal || currentLead.phone || "",
+      custom_fields: {
+        ...existingCustom,
+        ...customFieldEdits,
+        ...cleanedFormData,
+        call_form_data: {
+          ...(existingCustom?.call_form_data || {}),
+          ...cleanedFormData,
+        },
+      },
+    };
+  }, [currentLead, leadNameVal, primaryPhoneVal, customFieldEdits, dynamicFormValues]);
+
+  const agentDisplayName =
+    profile?.full_name || profile?.name || session?.user?.email || "";
+
   function toggleCampaignSelection(campaignId) {
     setFilter((prev) => {
       const current = Array.isArray(prev.campaignIds) ? prev.campaignIds : [];
@@ -1076,7 +1107,11 @@ export default function DialerSection({
     const campaignNameForLead =
       projectById[currentLead?.project_id || currentLead?.campaign_id]?.name ||
       activeCampaign?.name ||
-      "Campaign";
+      "";
+    const campaignObjForLead =
+      projectById[currentLead?.project_id || currentLead?.campaign_id] ||
+      activeCampaign ||
+      null;
 
     return (
       <section style={{ display: "grid", gap: 14 }}>
@@ -1098,7 +1133,9 @@ export default function DialerSection({
               Active Calling Session · Lead {Math.min(queueIndex + 1, queueLeads.length)} of{" "}
               {queueLeads.length}
             </strong>
-            <span style={{ color: "#475569" }}>Campaign: {campaignNameForLead}</span>
+            {campaignNameForLead && (
+              <span style={{ color: "#475569" }}>Campaign: {campaignNameForLead}</span>
+            )}
             <span
               style={{
                 padding: "2px 9px",
@@ -1287,7 +1324,7 @@ export default function DialerSection({
 
                 <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
                   <strong style={{ color: "#334155" }}>Campaign</strong>
-                  <span>{campaignNameForLead}</span>
+                  <span>{campaignNameForLead || "—"}</span>
                 </div>
 
                 <div style={{ display: "grid", gridTemplateColumns: "150px 1fr", gap: 10 }}>
@@ -1619,9 +1656,17 @@ export default function DialerSection({
                       </button>
                       <WhatsAppActionButton
                         phone={primaryPhoneVal}
-                        name={leadNameVal || currentLead.name}
-                        campaignName={campaignNameForLead}
-                        template={activeCampaign?.whatsapp_template}
+                        lead={enrichedCurrentLeadForWhatsApp}
+                        campaign={campaignObjForLead}
+                        agentName={agentDisplayName}
+                        disposition={form.disposition}
+                        secondaryDisposition={selectedSecondaryDisposition}
+                        followUpAt={form.follow_up_at}
+                        remark={form.notes}
+                        templates={campaignObjForLead?.whatsapp_templates || []}
+                        callFields={callFields}
+                        forms={forms}
+                        variableDefaults={campaignObjForLead?.whatsapp_variable_defaults || {}}
                         hidePhoneNumbers={hidePhone}
                         onNotify={onNotify}
                       />
@@ -1671,9 +1716,17 @@ export default function DialerSection({
                 </button>
                 <WhatsAppActionButton
                   phone={altPhone}
-                  name={leadNameVal || currentLead.name}
-                  campaignName={campaignNameForLead}
-                  template={activeCampaign?.whatsapp_template}
+                  lead={enrichedCurrentLeadForWhatsApp}
+                  campaign={campaignObjForLead}
+                  agentName={agentDisplayName}
+                  disposition={form.disposition}
+                  secondaryDisposition={selectedSecondaryDisposition}
+                  followUpAt={form.follow_up_at}
+                  remark={form.notes}
+                  templates={campaignObjForLead?.whatsapp_templates || []}
+                  callFields={callFields}
+                  forms={forms}
+                  variableDefaults={campaignObjForLead?.whatsapp_variable_defaults || {}}
                   hidePhoneNumbers={hidePhone}
                   onNotify={onNotify}
                   compact
@@ -1722,11 +1775,11 @@ export default function DialerSection({
 
           <div style={{ display: "grid", gap: 8 }}>
             <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
-              Disposition ({campaignNameForLead})
+              Disposition ({campaignNameForLead || "Campaign"})
             </strong>
             {loadingConfig && campaignDispositions.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "#64748b" }}>
-                Loading dispositions for {campaignNameForLead}...
+                Loading dispositions for {campaignNameForLead || "campaign"}...
               </div>
             ) : campaignDispositions.length > 0 ? (
               <div style={{ display: "grid", gap: 6 }}>
@@ -1757,7 +1810,7 @@ export default function DialerSection({
               </div>
             ) : (
               <div style={{ fontSize: 12.5, color: "#64748b" }}>
-                No dispositions configured for {campaignNameForLead}.
+                No dispositions configured for {campaignNameForLead || "campaign"}.
               </div>
             )}
 
