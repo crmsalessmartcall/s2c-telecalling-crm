@@ -1,6 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  DEFAULT_VARIABLE_PLACEHOLDERS,
+  WhatsAppTemplateVariableConfigurator,
+  getAllowedTemplateVariables,
+  renderTemplateText,
+} from "@/lib/whatsappHelper";
 
 const EMPTY_FORM = {
   id: null,
@@ -12,8 +18,12 @@ const EMPTY_FORM = {
 
 export default function CampaignWhatsAppTemplatesTab({
   projectId,
+  campaign = null,
+  callFields = [],
+  forms = [],
   authHeaders = {},
   onTemplatesChange = null,
+  onSaveCampaignDefaults = null,
 }) {
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -23,9 +33,144 @@ export default function CampaignWhatsAppTemplatesTab({
   const [isEditing, setIsEditing] = useState(false);
   const [notice, setNotice] = useState(null);
 
+  const [fetchedCallFields, setFetchedCallFields] = useState([]);
+  const [fetchedForms, setFetchedForms] = useState([]);
+  const [variableDefaults, setVariableDefaults] = useState(() => ({
+    ...(campaign?.whatsapp_variable_defaults &&
+    typeof campaign.whatsapp_variable_defaults === "object"
+      ? campaign.whatsapp_variable_defaults
+      : {}),
+  }));
+
+  const bodyTextareaRef = useRef(null);
+
   const notify = useCallback((type, message) => {
     setNotice({ type, message });
   }, []);
+
+  const effectiveCampaign = useMemo(() => {
+    if (campaign && typeof campaign === "object") {
+      return {
+        ...campaign,
+        id: campaign.id || projectId,
+      };
+    }
+    return projectId ? { id: projectId } : null;
+  }, [campaign, projectId]);
+
+  useEffect(() => {
+    if (
+      campaign?.whatsapp_variable_defaults &&
+      typeof campaign.whatsapp_variable_defaults === "object"
+    ) {
+      setVariableDefaults((prev) => ({
+        ...campaign.whatsapp_variable_defaults,
+        ...prev,
+      }));
+    }
+  }, [campaign?.id, campaign?.whatsapp_variable_defaults]);
+
+  useEffect(() => {
+    if (!projectId) {
+      setFetchedCallFields([]);
+      setFetchedForms([]);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const query = new URLSearchParams({ project_id: String(projectId) }).toString();
+        const res = await fetch(`/api/call-config?${query}`, {
+          method: "GET",
+          headers: { ...authHeaders },
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok) {
+          const cfList = Array.isArray(data?.callFields)
+            ? data.callFields
+            : Array.isArray(data?.call_fields)
+            ? data.call_fields
+            : Array.isArray(data?.fields)
+            ? data.fields
+            : [];
+          const fmList = Array.isArray(data?.forms) ? data.forms : [];
+          setFetchedCallFields(cfList);
+          setFetchedForms(fmList);
+        }
+      } catch {
+        // Ignore if call-config fetch fails; props still apply
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, authHeaders]);
+
+  const mergedCampaignCallFields = useMemo(() => {
+    const targetId = String(projectId || campaign?.id || "");
+    const combined = [...(callFields || []), ...(fetchedCallFields || [])];
+    const map = new Map();
+    for (const cf of combined) {
+      if (!cf?.field_key) continue;
+      if (targetId && cf.project_id && String(cf.project_id) !== targetId) continue;
+      map.set(String(cf.field_key).trim(), cf);
+    }
+    return Array.from(map.values());
+  }, [callFields, fetchedCallFields, projectId, campaign?.id]);
+
+  const mergedCampaignForms = useMemo(() => {
+    const targetId = String(projectId || campaign?.id || "");
+    const combined = [...(forms || []), ...(fetchedForms || [])];
+    const map = new Map();
+    for (const fm of combined) {
+      if (!fm) continue;
+      if (targetId && fm.project_id && String(fm.project_id) !== targetId) continue;
+      const key = fm.id || fm.name;
+      if (key) map.set(String(key), fm);
+    }
+    return Array.from(map.values());
+  }, [forms, fetchedForms, projectId, campaign?.id]);
+
+  const allowedVariables = useMemo(
+    () =>
+      getAllowedTemplateVariables({
+        callFields: mergedCampaignCallFields,
+        forms: mergedCampaignForms,
+        campaign: effectiveCampaign,
+        customDefaults: variableDefaults,
+      }),
+    [mergedCampaignCallFields, mergedCampaignForms, effectiveCampaign, variableDefaults]
+  );
+
+  const mergedDefaultsMap = useMemo(() => {
+    const out = { ...DEFAULT_VARIABLE_PLACEHOLDERS };
+    for (const item of allowedVariables) {
+      out[item.key] = item.defaultValue;
+    }
+    for (const [k, v] of Object.entries(variableDefaults || {})) {
+      out[k] = v;
+    }
+    return out;
+  }, [allowedVariables, variableDefaults]);
+
+  const liveFallbackPreview = useMemo(() => {
+    if (!form.body.trim()) return "";
+    return renderTemplateText(
+      form.body,
+      {
+        campaign_name: campaign?.name || "",
+        campaign: campaign?.name || "",
+        campaign_id: String(projectId || campaign?.id || ""),
+      },
+      {
+        allowedKeys: allowedVariables.map((v) => v.key),
+        defaultValues: mergedDefaultsMap,
+      }
+    );
+  }, [form.body, campaign?.name, campaign?.id, projectId, allowedVariables, mergedDefaultsMap]);
 
   const loadTemplates = useCallback(async () => {
     if (!projectId) {
@@ -59,6 +204,25 @@ export default function CampaignWhatsAppTemplatesTab({
         ? data.data
         : [];
 
+      const aggregatedDefaults = {};
+      for (const item of list) {
+        const savedDefs =
+          item?.variable_defaults && typeof item.variable_defaults === "object"
+            ? item.variable_defaults
+            : item?.default_values && typeof item.default_values === "object"
+            ? item.default_values
+            : null;
+        if (savedDefs) {
+          Object.assign(aggregatedDefaults, savedDefs);
+        }
+      }
+      if (Object.keys(aggregatedDefaults).length > 0) {
+        setVariableDefaults((prev) => ({
+          ...aggregatedDefaults,
+          ...prev,
+        }));
+      }
+
       setTemplates(list);
       if (typeof onTemplatesChange === "function") {
         onTemplatesChange(list);
@@ -75,12 +239,52 @@ export default function CampaignWhatsAppTemplatesTab({
     loadTemplates();
   }, [loadTemplates]);
 
+  const handleInsertVariable = useCallback((token) => {
+    if (!token) return;
+    const el = bodyTextareaRef.current;
+
+    if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      setForm((prev) => {
+        const current = prev.body || "";
+        const nextBody = current.slice(0, start) + token + current.slice(end);
+        return { ...prev, body: nextBody };
+      });
+      requestAnimationFrame(() => {
+        el.focus();
+        const cursor = start + token.length;
+        el.setSelectionRange(cursor, cursor);
+      });
+      return;
+    }
+
+    setForm((prev) => ({
+      ...prev,
+      body: prev.body ? `${prev.body}${prev.body.endsWith(" ") ? "" : " "}${token}` : token,
+    }));
+  }, []);
+
   const resetForm = () => {
     setForm(EMPTY_FORM);
     setIsEditing(false);
   };
 
   const handleEdit = (tpl) => {
+    const savedDefs =
+      tpl?.variable_defaults && typeof tpl.variable_defaults === "object"
+        ? tpl.variable_defaults
+        : tpl?.default_values && typeof tpl.default_values === "object"
+        ? tpl.default_values
+        : null;
+
+    if (savedDefs) {
+      setVariableDefaults((prev) => ({
+        ...prev,
+        ...savedDefs,
+      }));
+    }
+
     setForm({
       id: tpl.id,
       name: tpl.name || tpl.title || "",
@@ -130,12 +334,17 @@ export default function CampaignWhatsAppTemplatesTab({
           category: form.category || "general",
           body: trimmedBody,
           is_active: Boolean(form.is_active),
+          variable_defaults: mergedDefaultsMap,
         }),
       });
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data?.error || data?.message || `Failed to save template (${res.status})`);
+      }
+
+      if (typeof onSaveCampaignDefaults === "function") {
+        await onSaveCampaignDefaults(mergedDefaultsMap);
       }
 
       resetForm();
@@ -195,10 +404,18 @@ export default function CampaignWhatsAppTemplatesTab({
       )}
 
       <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border border-slate-200 bg-white p-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-800">
-            {isEditing ? "Edit WhatsApp Template" : "Create WhatsApp Template"}
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-800">
+              {isEditing ? "Edit WhatsApp Template" : "Create WhatsApp Template"}
+            </h3>
+            {campaign?.name && (
+              <p className="text-xs text-slate-500">
+                Campaign: <strong className="text-slate-700">{campaign.name}</strong> (
+                {allowedVariables.length} applicable variables)
+              </p>
+            )}
+          </div>
           {isEditing && (
             <button
               type="button"
@@ -239,18 +456,40 @@ export default function CampaignWhatsAppTemplatesTab({
 
         <div>
           <label className="mb-1 block text-xs font-medium text-slate-700">
-            Message Body <span className="font-normal text-slate-500">(supports {"{{name}}"}, {"{{first_name}}"}, {"{{phone}}"}, {"{{campaign}}"})</span>
+            Message Body{" "}
+            <span className="font-normal text-slate-500">
+              (use the variables table below to insert campaign-specific tokens &amp; set default fallback values)
+            </span>
           </label>
           <textarea
+            ref={bodyTextareaRef}
             rows={4}
             value={form.body}
             onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
-            placeholder="Hi {{first_name}}, following up regarding {{campaign}}..."
+            placeholder="Hi {{customer_name}}, following up regarding {{campaign_name}}..."
             className="w-full rounded border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
           />
         </div>
 
-        <div className="flex items-center justify-between">
+        {liveFallbackPreview && (
+          <div className="rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs text-slate-700">
+            <div className="mb-1 font-semibold text-emerald-900">
+              Fallback Preview (when lead fields are blank):
+            </div>
+            <p className="whitespace-pre-wrap text-slate-800">{liveFallbackPreview}</p>
+          </div>
+        )}
+
+        <WhatsAppTemplateVariableConfigurator
+          callFields={mergedCampaignCallFields}
+          forms={mergedCampaignForms}
+          campaign={effectiveCampaign}
+          variableDefaults={mergedDefaultsMap}
+          onChangeVariableDefaults={(nextDefaults) => setVariableDefaults(nextDefaults)}
+          onInsertVariable={handleInsertVariable}
+        />
+
+        <div className="flex items-center justify-between pt-1">
           <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
             <input
               type="checkbox"
