@@ -6,7 +6,7 @@ import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
 import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
 import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCallsTab";
-import ProspectBrowseSection from "@/app/components/ProspectBrowseSection";
+import ProspectBrowseSection from "@/app/components/prospects/ProspectBrowseSection";
 
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
