@@ -11,6 +11,22 @@ const READ_ROLES = new Set([
 
 const WRITE_ROLES = new Set(["super_admin", "platform_ops"]);
 
+const NON_LICENSED_ROLES = new Set([
+  "tenant_admin",
+  "super_admin",
+  "billing",
+  "billing_admin",
+  "noc",
+  "support",
+  "provisioning",
+  "platform_ops",
+]);
+
+function isBillableLicensedRole(role) {
+  const normalized = String(role || "").trim().toLowerCase();
+  return !NON_LICENSED_ROLES.has(normalized);
+}
+
 export function getLicensePeriodState(period, nowMs = Date.now()) {
   const startMs = period.starts_at ? new Date(period.starts_at).getTime() : -Infinity;
   const endMs = period.ends_at ? new Date(period.ends_at).getTime() : Infinity;
@@ -114,7 +130,9 @@ export async function GET(req) {
     const enriched = (tenants || []).map((t, index) => {
       const numericId = t.tenant_no ?? t.numeric_id ?? index + 1;
       const members = (profiles || []).filter((p) => p.tenant_id === t.id);
-      const activeUsersCount = members.filter((p) => p.is_active).length;
+      const activeLicensedUsersCount = members.filter(
+        (p) => p.is_active && isBillableLicensedRole(p.role)
+      ).length;
 
       const history = lpErr
         ? []
@@ -151,9 +169,9 @@ export async function GET(req) {
         numeric_id: numericId,
         max_licenses: activeSeats,
         active_seats: activeSeats,
-        used_licenses: activeUsersCount,
-        remaining_licenses: Math.max(0, activeSeats - activeUsersCount),
-        over_capacity: Math.max(0, activeUsersCount - activeSeats),
+        used_licenses: activeLicensedUsersCount,
+        remaining_licenses: Math.max(0, activeSeats - activeLicensedUsersCount),
+        over_capacity: Math.max(0, activeLicensedUsersCount - activeSeats),
         license_expired: licenseExpired,
         effective_state: effectiveState,
         users: members,
