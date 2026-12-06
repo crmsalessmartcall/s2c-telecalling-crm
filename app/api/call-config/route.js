@@ -4,6 +4,73 @@ import { createClient } from "@supabase/supabase-js";
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const GLOBAL_DEFAULTS_KEY = "__global_campaign_defaults__";
+
+const FALLBACK_GLOBAL_DEFAULTS = {
+  dispositions: [
+    {
+      name: "Connected",
+      requires_followup: false,
+      secondary_options: ["Interested", "Callback Requested"],
+    },
+    {
+      name: "Follow Up",
+      requires_followup: true,
+      secondary_options: ["Morning", "Evening"],
+    },
+    {
+      name: "Not Reachable",
+      requires_followup: false,
+      secondary_options: ["Switched Off", "No Answer"],
+    },
+    {
+      name: "Close",
+      requires_followup: false,
+      secondary_options: ["Converted", "Not Interested"],
+    },
+  ],
+  forms: [
+    {
+      id: "global-form-default",
+      name: "Call Outcome Form",
+      linked_dispositions: ["Connected", "Follow Up"],
+      fields: [
+        {
+          key: "reason_or_notes",
+          label: "Reason / Call Summary",
+          field_type: "text",
+          options: [],
+        },
+      ],
+    },
+  ],
+  whatsapp_templates: [
+    {
+      id: "global-wa-default",
+      name: "Standard Follow-Up Template",
+      body: "Hello {{name}}, following up regarding your inquiry with {{campaign_name}}. Please let us know a convenient time to connect.",
+    },
+  ],
+  call_fields: [
+    {
+      field_key: "city",
+      label: "City",
+      field_type: "text",
+      options: [],
+      is_editable: true,
+      is_displayed: true,
+    },
+    {
+      field_key: "remark",
+      label: "Remark",
+      field_type: "text",
+      options: [],
+      is_editable: true,
+      is_displayed: true,
+    },
+  ],
+};
+
 function isUuid(val) {
   return UUID_REGEX.test(String(val || "").trim());
 }
@@ -28,12 +95,101 @@ function getBearerToken(req) {
   return authHeader.slice(7).trim();
 }
 
-async function resolveTenantId({
-  supabase,
-  req,
-  body,
-  projectId,
-}) {
+export async function readGlobalCampaignDefaults(supabase) {
+  const defaults = {
+    dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
+    forms: [...FALLBACK_GLOBAL_DEFAULTS.forms],
+    whatsapp_templates: [...FALLBACK_GLOBAL_DEFAULTS.whatsapp_templates],
+    call_fields: [...FALLBACK_GLOBAL_DEFAULTS.call_fields],
+  };
+
+  if (!supabase) return defaults;
+
+  try {
+    const { data, error } = await supabase
+      .from("projects")
+      .select("id, description, status")
+      .eq("name", GLOBAL_DEFAULTS_KEY)
+      .maybeSingle();
+
+    if (!error && data?.description) {
+      const parsed = JSON.parse(data.description);
+      if (parsed && typeof parsed === "object") {
+        if (Array.isArray(parsed.dispositions) && parsed.dispositions.length > 0) {
+          defaults.dispositions = parsed.dispositions;
+        }
+        if (Array.isArray(parsed.forms) && parsed.forms.length > 0) {
+          defaults.forms = parsed.forms;
+        }
+        if (
+          Array.isArray(parsed.whatsapp_templates) &&
+          parsed.whatsapp_templates.length > 0
+        ) {
+          defaults.whatsapp_templates = parsed.whatsapp_templates;
+        }
+        if (Array.isArray(parsed.call_fields) && parsed.call_fields.length > 0) {
+          defaults.call_fields = parsed.call_fields;
+        }
+      }
+    }
+  } catch {
+    // fallback defaults remain active
+  }
+
+  return defaults;
+}
+
+async function writeGlobalCampaignDefaults(supabase, payload) {
+  const cleanPayload = {
+    dispositions: Array.isArray(payload?.dispositions)
+      ? payload.dispositions
+      : FALLBACK_GLOBAL_DEFAULTS.dispositions,
+    forms: Array.isArray(payload?.forms)
+      ? payload.forms
+      : FALLBACK_GLOBAL_DEFAULTS.forms,
+    whatsapp_templates: Array.isArray(payload?.whatsapp_templates)
+      ? payload.whatsapp_templates
+      : FALLBACK_GLOBAL_DEFAULTS.whatsapp_templates,
+    call_fields: Array.isArray(payload?.call_fields)
+      ? payload.call_fields
+      : FALLBACK_GLOBAL_DEFAULTS.call_fields,
+  };
+
+  const serialized = JSON.stringify(cleanPayload);
+
+  const { data: existing, error: findErr } = await supabase
+    .from("projects")
+    .select("id")
+    .eq("name", GLOBAL_DEFAULTS_KEY)
+    .maybeSingle();
+
+  if (!findErr && existing?.id) {
+    const { error: updErr } = await supabase
+      .from("projects")
+      .update({ description: serialized, status: "system_template" })
+      .eq("id", existing.id);
+    if (!updErr) return cleanPayload;
+  }
+
+  const { data: firstTenant } = await supabase
+    .from("tenants")
+    .select("id")
+    .limit(1)
+    .maybeSingle();
+
+  if (firstTenant?.id) {
+    await supabase.from("projects").insert({
+      tenant_id: firstTenant.id,
+      name: GLOBAL_DEFAULTS_KEY,
+      description: serialized,
+      status: "system_template",
+    });
+  }
+
+  return cleanPayload;
+}
+
+async function resolveTenantId({ supabase, req, body, projectId }) {
   const candidates = [
     body?.tenant_id,
     body?.tenantId,
@@ -48,7 +204,6 @@ async function resolveTenantId({
     if (isUuid(trimmed)) return trimmed;
   }
 
-  // 1. Try resolving tenant_id from the campaign/project record if projectId is a UUID
   if (projectId && isUuid(projectId)) {
     for (const table of ["campaigns", "projects"]) {
       const { data, error } = await supabase
@@ -62,7 +217,6 @@ async function resolveTenantId({
     }
   }
 
-  // 2. Try resolving tenant_id from Bearer token user's profile
   const token = getBearerToken(req);
   if (token) {
     const { data: userData } = await supabase.auth.getUser(token);
@@ -96,7 +250,6 @@ async function resolveTenantId({
     }
   }
 
-  // 3. Fallback to first existing tenant if single/default tenant exists in DB
   const { data: fallbackTenant } = await supabase
     .from("tenants")
     .select("id")
@@ -175,6 +328,13 @@ export async function GET(req) {
     }
 
     const { searchParams } = new URL(req.url);
+    const scope = String(searchParams.get("scope") || "").trim().toLowerCase();
+
+    if (scope === "global_defaults") {
+      const global_defaults = await readGlobalCampaignDefaults(supabase);
+      return NextResponse.json({ ok: true, global_defaults });
+    }
+
     const projectId = String(
       searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
@@ -215,6 +375,15 @@ export async function POST(req) {
     }
 
     const body = await req.json();
+
+    if (String(body?.scope || "").trim().toLowerCase() === "global_defaults") {
+      const savedDefaults = await writeGlobalCampaignDefaults(supabase, body);
+      return NextResponse.json({
+        ok: true,
+        global_defaults: savedDefaults,
+      });
+    }
+
     const kind = resolveKind(body?.kind || body?.type);
     const table = tableForKind(kind);
     const projectId =
@@ -283,7 +452,6 @@ export async function POST(req) {
       .select()
       .single();
 
-    // Retry without campaign_id or project_id if one of those columns doesn't exist in the table
     if (error && isMissingColumnError(error, "campaign_id")) {
       const { campaign_id: _c, ...rest } = payload;
       ({ data, error } = await supabase
