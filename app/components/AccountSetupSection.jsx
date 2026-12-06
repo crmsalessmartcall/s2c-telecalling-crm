@@ -18,7 +18,6 @@ import TeamLicensesSection from "@/app/components/TeamLicensesSection";
 import TransactionSection from "@/app/components/TransactionSection";
 import TenantsSection from "@/app/components/TenantsSection";
 
-
 const ADMIN_ROLES = new Set([
   "super_admin",
   "tenant_admin",
@@ -54,6 +53,71 @@ const INTERNAL_PROFILES = [
     defaultTabs: ["Account Setup", "Campaigns", "Profile"],
   },
 ];
+
+const DEFAULT_GLOBAL_SETTINGS = {
+  dispositions: [
+    {
+      name: "Connected",
+      requires_followup: false,
+      secondary_options: ["Interested", "Callback Requested"],
+    },
+    {
+      name: "Follow Up",
+      requires_followup: true,
+      secondary_options: ["Morning", "Evening"],
+    },
+    {
+      name: "Not Reachable",
+      requires_followup: false,
+      secondary_options: ["Switched Off", "No Answer"],
+    },
+    {
+      name: "Close",
+      requires_followup: false,
+      secondary_options: ["Converted", "Not Interested"],
+    },
+  ],
+  forms: [
+    {
+      id: "global-form-default",
+      name: "Call Outcome Form",
+      linked_dispositions: ["Connected", "Follow Up"],
+      fields: [
+        {
+          key: "reason_or_notes",
+          label: "Reason / Call Summary",
+          field_type: "text",
+          options: [],
+        },
+      ],
+    },
+  ],
+  whatsapp_templates: [
+    {
+      id: "global-wa-default",
+      name: "Standard Follow-Up Template",
+      body: "Hello {{name}}, following up regarding your inquiry with {{campaign_name}}. Please let us know a convenient time to connect.",
+    },
+  ],
+  call_fields: [
+    {
+      field_key: "city",
+      label: "City",
+      field_type: "text",
+      options: [],
+      is_editable: true,
+      is_displayed: true,
+    },
+    {
+      field_key: "remark",
+      label: "Remark",
+      field_type: "text",
+      options: [],
+      is_editable: true,
+      is_displayed: true,
+    },
+  ],
+};
 
 function formatDateTime(value) {
   if (!value) return "—";
@@ -179,12 +243,10 @@ function formatKycApproverCell(item, viewerIsPrivileged) {
       ? "Billing"
       : item?.approved_by_role || "Billing");
 
-  // Tenant / customer user view: show Billing or Super Admin
   if (!viewerIsPrivileged) {
     return deptLabel;
   }
 
-  // Super Admin / Billing view: show Name, User ID, and Department/Role
   const name = item?.approved_by_name || "Approved";
   const userId = item?.approved_by_user_id || item?.approved_by || "—";
   return `${name} · ID: ${userId} · ${deptLabel}`;
@@ -219,6 +281,7 @@ export default function AccountSetupSection({
     if (isSuperAdmin) {
       return [
         { id: "tenants_licenses", label: "Tenants & Licenses" },
+        { id: "global_settings", label: "Global Settings (New Campaigns)" },
         { id: "internal_access", label: "Global Staff & Access Control" },
         { id: "user_config", label: "Tenant User Configuration" },
         { id: "license_history", label: "License History" },
@@ -266,8 +329,36 @@ export default function AccountSetupSection({
   const [historyFilter, setHistoryFilter] = useState("all");
   const [historyTenantFilter, setHistoryTenantFilter] = useState("all");
 
-  // Pending Payment & Pending KYC alert counts for Billing / Super Admin
   const [pendingPaymentCount, setPendingPaymentCount] = useState(0);
+
+  // Super Admin Global Campaign Defaults (applies to newly created campaigns only)
+  const [globalSection, setGlobalSection] = useState("dispositions");
+  const [globalDispositions, setGlobalDispositions] = useState(
+    DEFAULT_GLOBAL_SETTINGS.dispositions
+  );
+  const [newDispName, setNewDispName] = useState("");
+  const [newDispFollowUp, setNewDispFollowUp] = useState(false);
+  const [newDispSecondary, setNewDispSecondary] = useState("");
+
+  const [globalForms, setGlobalForms] = useState(DEFAULT_GLOBAL_SETTINGS.forms);
+  const [newFormName, setNewFormName] = useState("");
+  const [newFormReasons, setNewFormReasons] = useState("");
+  const [newFormFieldLabel, setNewFormFieldLabel] = useState("");
+  const [newFormFieldType, setNewFormFieldType] = useState("text");
+
+  const [globalWaTemplates, setGlobalWaTemplates] = useState(
+    DEFAULT_GLOBAL_SETTINGS.whatsapp_templates
+  );
+  const [newWaName, setNewWaName] = useState("");
+  const [newWaBody, setNewWaBody] = useState("");
+
+  const [globalCallFields, setGlobalCallFields] = useState(
+    DEFAULT_GLOBAL_SETTINGS.call_fields
+  );
+  const [newCfLabel, setNewCfLabel] = useState("");
+  const [newCfKey, setNewCfKey] = useState("");
+  const [newCfType, setNewCfType] = useState("text");
+  const [savingGlobalDefaults, setSavingGlobalDefaults] = useState(false);
 
   // Super Admin global staff & granular access state
   const [selectedStaffId, setSelectedStaffId] = useState("");
@@ -284,7 +375,7 @@ export default function AccountSetupSection({
   });
   const [savingStaff, setSavingStaff] = useState(false);
 
-  // KYC state (searchable tenant for reference entry + all-tenant submissions queue + filters)
+  // KYC state
   const [kycTenantSearch, setKycTenantSearch] = useState("");
   const [kycTenantId, setKycTenantId] = useState(
     selectedTenantScope || profile?.tenant_id || ""
@@ -321,6 +412,193 @@ export default function AccountSetupSection({
       setKycTenantId(profile.tenant_id);
     }
   }, [isGlobalStaff, selectedTenantScope, profile?.tenant_id, kycTenantId]);
+
+  const loadGlobalDefaults = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    if (typeof window !== "undefined") {
+      try {
+        const cached = window.localStorage.getItem("s2c_global_campaign_defaults");
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed.dispositions)) setGlobalDispositions(parsed.dispositions);
+          if (Array.isArray(parsed.forms)) setGlobalForms(parsed.forms);
+          if (Array.isArray(parsed.whatsapp_templates))
+            setGlobalWaTemplates(parsed.whatsapp_templates);
+          if (Array.isArray(parsed.call_fields)) setGlobalCallFields(parsed.call_fields);
+        }
+      } catch {
+        // ignore storage parse error
+      }
+    }
+
+    if (!session?.access_token) return;
+    const res = await safeJsonFetch("/api/call-config?scope=global_defaults", {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    });
+    if (res.ok && res.data?.global_defaults) {
+      const gd = res.data.global_defaults;
+      if (Array.isArray(gd.dispositions) && gd.dispositions.length > 0) {
+        setGlobalDispositions(gd.dispositions);
+      }
+      if (Array.isArray(gd.forms) && gd.forms.length > 0) {
+        setGlobalForms(gd.forms);
+      }
+      if (Array.isArray(gd.whatsapp_templates) && gd.whatsapp_templates.length > 0) {
+        setGlobalWaTemplates(gd.whatsapp_templates);
+      }
+      if (Array.isArray(gd.call_fields) && gd.call_fields.length > 0) {
+        setGlobalCallFields(gd.call_fields);
+      }
+    }
+  }, [isSuperAdmin, session?.access_token]);
+
+  useEffect(() => {
+    if (isSuperAdmin && activeSubTab === "global_settings") {
+      loadGlobalDefaults();
+    }
+  }, [isSuperAdmin, activeSubTab, loadGlobalDefaults]);
+
+  async function handleSaveGlobalDefaults(e) {
+    e?.preventDefault?.();
+    if (!isSuperAdmin) return;
+    setSavingGlobalDefaults(true);
+    try {
+      const payload = {
+        scope: "global_defaults",
+        dispositions: globalDispositions,
+        forms: globalForms,
+        whatsapp_templates: globalWaTemplates,
+        call_fields: globalCallFields,
+      };
+
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(
+          "s2c_global_campaign_defaults",
+          JSON.stringify(payload)
+        );
+      }
+
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/call-config", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          onNotify?.(
+            "Saved Global Campaign Defaults locally; add /api/call-config global_defaults persistence if needed."
+          );
+          return;
+        }
+      }
+
+      onNotify?.(
+        "Saved Global Campaign Settings. New campaigns across tenants will inherit these defaults; existing campaigns remain unchanged."
+      );
+    } finally {
+      setSavingGlobalDefaults(false);
+    }
+  }
+
+  function handleAddGlobalDisposition(e) {
+    e.preventDefault();
+    const name = newDispName.trim();
+    if (!name) return;
+    const secondaryOptions = newDispSecondary
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setGlobalDispositions((prev) => [
+      ...prev,
+      {
+        name,
+        requires_followup: Boolean(newDispFollowUp),
+        secondary_options: secondaryOptions,
+      },
+    ]);
+    setNewDispName("");
+    setNewDispFollowUp(false);
+    setNewDispSecondary("");
+  }
+
+  function handleAddGlobalForm(e) {
+    e.preventDefault();
+    const name = newFormName.trim();
+    const fieldLabel = newFormFieldLabel.trim() || "Notes / Reason";
+    if (!name) return;
+    const linked = newFormReasons
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const fieldKey = fieldLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_|_$/g, "");
+    setGlobalForms((prev) => [
+      ...prev,
+      {
+        id: `global-form-${Date.now()}`,
+        name,
+        linked_dispositions: linked,
+        fields: [
+          {
+            key: fieldKey || "custom_note",
+            label: fieldLabel,
+            field_type: newFormFieldType,
+            options: [],
+          },
+        ],
+      },
+    ]);
+    setNewFormName("");
+    setNewFormReasons("");
+    setNewFormFieldLabel("");
+    setNewFormFieldType("text");
+  }
+
+  function handleAddGlobalWaTemplate(e) {
+    e.preventDefault();
+    const name = newWaName.trim();
+    const body = newWaBody.trim();
+    if (!name || !body) return;
+    setGlobalWaTemplates((prev) => [
+      ...prev,
+      { id: `global-wa-${Date.now()}`, name, body },
+    ]);
+    setNewWaName("");
+    setNewWaBody("");
+  }
+
+  function handleAddGlobalCallField(e) {
+    e.preventDefault();
+    const label = newCfLabel.trim();
+    if (!label) return;
+    const key = (
+      newCfKey.trim() ||
+      label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_|_$/g, "")
+    );
+    setGlobalCallFields((prev) => [
+      ...prev,
+      {
+        field_key: key || `field_${Date.now()}`,
+        label,
+        field_type: newCfType,
+        options: [],
+        is_editable: true,
+        is_displayed: true,
+      },
+    ]);
+    setNewCfLabel("");
+    setNewCfKey("");
+    setNewCfType("text");
+  }
 
   const matchingTenantsForKyc = useMemo(() => {
     const q = kycTenantSearch.trim().toLowerCase();
@@ -756,7 +1034,6 @@ export default function AccountSetupSection({
 
   return (
     <section style={{ display: "grid", gap: 16 }}>
-      {/* Billing & Super Admin Pending Payment / Pending KYC Alert Banner */}
       {isAuditViewer && (pendingPaymentCount > 0 || pendingKycCount > 0) && (
         <div
           style={{
@@ -772,15 +1049,26 @@ export default function AccountSetupSection({
             fontSize: 13,
           }}
         >
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", color: "#92400e", fontWeight: 700 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 14,
+              flexWrap: "wrap",
+              alignItems: "center",
+              color: "#92400e",
+              fontWeight: 700,
+            }}
+          >
             {pendingPaymentCount > 0 && (
               <span>
-                💳 Payment Pending Alert: {pendingPaymentCount} payment request(s) awaiting verification.
+                Payment Pending Alert: {pendingPaymentCount} payment request(s)
+                awaiting verification.
               </span>
             )}
             {pendingKycCount > 0 && (
               <span>
-                🪪 KYC Pending Alert: {pendingKycCount} KYC submission(s) awaiting approval.
+                KYC Pending Alert: {pendingKycCount} KYC submission(s) awaiting
+                approval.
               </span>
             )}
           </div>
@@ -856,7 +1144,7 @@ export default function AccountSetupSection({
             </h2>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
               {isSuperAdmin
-                ? "Super Admin — Tenants & Licenses, Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
+                ? "Super Admin — Tenants & Licenses, Global Settings (New Campaigns), Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
                 : isGlobalStaff
                 ? `Global ${
                     profile?.role === "noc"
@@ -936,7 +1224,467 @@ export default function AccountSetupSection({
         </div>
       </div>
 
-      {/* Tenants & Licenses — Super Admin or Global Staff granted manage_tenants */}
+      {/* Global Settings for New Campaigns — Super Admin only */}
+      {activeSubTab === "global_settings" && isSuperAdmin && (
+        <div
+          style={{
+            padding: 20,
+            borderRadius: 12,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            display: "grid",
+            gap: 16,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16, color: "#0f172a" }}>
+                Global Campaign Defaults (Applies to Newly Created Campaigns Only)
+              </h3>
+              <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
+                Applies across all tenants whenever a new campaign is created. Existing campaigns remain unchanged, and users can still edit or customize settings per campaign later.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={savingGlobalDefaults}
+              onClick={handleSaveGlobalDefaults}
+              style={{
+                padding: "8px 16px",
+                borderRadius: 8,
+                border: "1px solid #15803d",
+                background: "#16a34a",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 13,
+                cursor: "pointer",
+              }}
+            >
+              {savingGlobalDefaults ? "Saving..." : "Save Global Settings"}
+            </button>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {[
+              { id: "dispositions", label: `Dispositions (${globalDispositions.length})` },
+              { id: "forms", label: `Forms (${globalForms.length})` },
+              {
+                id: "whatsapp_templates",
+                label: `WhatsApp Templates (${globalWaTemplates.length})`,
+              },
+              { id: "call_fields", label: `Custom Fields (${globalCallFields.length})` },
+            ].map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => setGlobalSection(sub.id)}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: globalSection === sub.id ? "1px solid #0f172a" : "1px solid #cbd5e1",
+                  background: globalSection === sub.id ? "#0f172a" : "#f8fafc",
+                  color: globalSection === sub.id ? "#ffffff" : "#334155",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                {sub.label}
+              </button>
+            ))}
+          </div>
+
+          {globalSection === "dispositions" && (
+            <div style={{ display: "grid", gap: 12 }}>
+              <form
+                onSubmit={handleAddGlobalDisposition}
+                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+              >
+                <input
+                  placeholder="Disposition name (e.g. Call Back)"
+                  value={newDispName}
+                  onChange={(e) => setNewDispName(e.target.value)}
+                  required
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <input
+                  placeholder="Secondary options (comma separated)"
+                  value={newDispSecondary}
+                  onChange={(e) => setNewDispSecondary(e.target.value)}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 220,
+                  }}
+                />
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={newDispFollowUp}
+                    onChange={(e) => setNewDispFollowUp(e.target.checked)}
+                  />{" "}
+                  Requires Follow-Up
+                </label>
+                <button
+                  type="submit"
+                  style={{
+                    padding: "7px 13px",
+                    borderRadius: 6,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add Disposition
+                </button>
+              </form>
+
+              <div style={{ display: "grid", gap: 6 }}>
+                {globalDispositions.map((d, idx) => (
+                  <div
+                    key={`${d.name}-${idx}`}
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #e2e8f0",
+                      background: "#f8fafc",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div>
+                      <strong>{d.name}</strong>
+                      {d.requires_followup ? " · Follow-up required" : ""}
+                      {(d.secondary_options || []).length > 0
+                        ? ` · Sub: ${d.secondary_options.join(", ")}`
+                        : ""}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGlobalDispositions((prev) =>
+                          prev.filter((_, i) => i !== idx)
+                        )
+                      }
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#b91c1c",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {globalSection === "forms" && (
+            <div style={{ display: "grid", gap: 12 }}>
+              <form
+                onSubmit={handleAddGlobalForm}
+                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+              >
+                <input
+                  placeholder="Form name (e.g. Follow-Up Reason Form)"
+                  value={newFormName}
+                  onChange={(e) => setNewFormName(e.target.value)}
+                  required
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <input
+                  placeholder="Trigger dispositions/reasons (comma separated)"
+                  value={newFormReasons}
+                  onChange={(e) => setNewFormReasons(e.target.value)}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 230,
+                  }}
+                />
+                <input
+                  placeholder="Field label (e.g. Reason)"
+                  value={newFormFieldLabel}
+                  onChange={(e) => setNewFormFieldLabel(e.target.value)}
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <select
+                  value={newFormFieldType}
+                  onChange={(e) => setNewFormFieldType(e.target.value)}
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                >
+                  <option value="text">Text</option>
+                  <option value="number">Number</option>
+                  <option value="date">Date</option>
+                </select>
+                <button
+                  type="submit"
+                  style={{
+                    padding: "7px 13px",
+                    borderRadius: 6,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add Form
+                </button>
+              </form>
+
+              <div style={{ display: "grid", gap: 6 }}>
+                {globalForms.map((fm, idx) => (
+                  <div
+                    key={fm.id || idx}
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #e2e8f0",
+                      background: "#f8fafc",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div>
+                      <strong>{fm.name}</strong>
+                      {(fm.linked_dispositions || []).length > 0
+                        ? ` · For: ${fm.linked_dispositions.join(", ")}`
+                        : " · All dispositions"}
+                      {" · "}
+                      Fields: {(fm.fields || []).map((f) => f.label).join(", ")}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGlobalForms((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#b91c1c",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {globalSection === "whatsapp_templates" && (
+            <div style={{ display: "grid", gap: 12 }}>
+              <form
+                onSubmit={handleAddGlobalWaTemplate}
+                style={{ display: "grid", gap: 8, maxWidth: 640 }}
+              >
+                <input
+                  placeholder="Template name (e.g. Common Welcome Template)"
+                  value={newWaName}
+                  onChange={(e) => setNewWaName(e.target.value)}
+                  required
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <textarea
+                  rows={3}
+                  placeholder="Template message body..."
+                  value={newWaBody}
+                  onChange={(e) => setNewWaBody(e.target.value)}
+                  required
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <div>
+                  <button
+                    type="submit"
+                    style={{
+                      padding: "7px 13px",
+                      borderRadius: 6,
+                      border: "1px solid #1d4ed8",
+                      background: "#2563eb",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    + Add WhatsApp Template
+                  </button>
+                </div>
+              </form>
+
+              <div style={{ display: "grid", gap: 6 }}>
+                {globalWaTemplates.map((tpl, idx) => (
+                  <div
+                    key={tpl.id || idx}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #e2e8f0",
+                      background: "#f8fafc",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "flex-start",
+                      gap: 10,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div style={{ display: "grid", gap: 3 }}>
+                      <strong>{tpl.name}</strong>
+                      <span style={{ color: "#475569" }}>{tpl.body}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGlobalWaTemplates((prev) =>
+                          prev.filter((_, i) => i !== idx)
+                        )
+                      }
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#b91c1c",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {globalSection === "call_fields" && (
+            <div style={{ display: "grid", gap: 12 }}>
+              <form
+                onSubmit={handleAddGlobalCallField}
+                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+              >
+                <input
+                  placeholder="Field label (e.g. Company Name)"
+                  value={newCfLabel}
+                  onChange={(e) => setNewCfLabel(e.target.value)}
+                  required
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <input
+                  placeholder="Field key (optional)"
+                  value={newCfKey}
+                  onChange={(e) => setNewCfKey(e.target.value)}
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <select
+                  value={newCfType}
+                  onChange={(e) => setNewCfType(e.target.value)}
+                  style={{ padding: "7px 10px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                >
+                  <option value="text">Text</option>
+                  <option value="number">Number</option>
+                  <option value="date">Date</option>
+                </select>
+                <button
+                  type="submit"
+                  style={{
+                    padding: "7px 13px",
+                    borderRadius: 6,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  + Add Custom Field
+                </button>
+              </form>
+
+              <div style={{ display: "grid", gap: 6 }}>
+                {globalCallFields.map((cf, idx) => (
+                  <div
+                    key={`${cf.field_key}-${idx}`}
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #e2e8f0",
+                      background: "#f8fafc",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div>
+                      <strong>{cf.label}</strong> <code>({cf.field_key})</code> ·{" "}
+                      {cf.field_type}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGlobalCallFields((prev) =>
+                          prev.filter((_, i) => i !== idx)
+                        )
+                      }
+                      style={{
+                        padding: "3px 8px",
+                        borderRadius: 5,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#b91c1c",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tenants & Licenses */}
       {activeSubTab === "tenants_licenses" && canViewTenants && (
         <TenantsSection
           session={session}
@@ -1263,7 +2011,6 @@ export default function AccountSetupSection({
             )}
           </div>
 
-          {/* All-Tenant KYC Approval Queue for Super Admin & Global Billing */}
           {isAuditViewer && (
             <div style={{ display: "grid", gap: 10 }}>
               <div
@@ -1476,7 +2223,6 @@ export default function AccountSetupSection({
             </div>
           )}
 
-          {/* Tenant KYC submission OR Billing manual reference entry after searching tenant */}
           {!isSuperAdmin && (
             <form
               onSubmit={handleSaveKyc}
