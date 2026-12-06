@@ -67,13 +67,6 @@ export default function ProspectBrowseSection({
     [isTenantAdmin, profile?.role]
   );
 
-  const canEditPrimaryPhoneBase =
-    !isAgent &&
-    !isTenantAdmin &&
-    ["admin", "super_admin", "manager"].includes(
-      String(profile?.role || "").toLowerCase()
-    );
-
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
 
@@ -118,6 +111,8 @@ export default function ProspectBrowseSection({
   const [editingLead, setEditingLead] = useState(null);
   const [callingLeadId, setCallingLeadId] = useState(null);
   const [leadCampaignDispositions, setLeadCampaignDispositions] = useState([]);
+  const [leadCampaignForms, setLeadCampaignForms] = useState([]);
+  const [leadCampaignCallFields, setLeadCampaignCallFields] = useState([]);
 
   useEffect(() => {
     if (!canTransfer && bulkAction === "assign") {
@@ -168,11 +163,8 @@ export default function ProspectBrowseSection({
   useEffect(() => {
     if (!activeLeadProjectId) {
       setLeadCampaignDispositions([]);
-      return;
-    }
-
-    if (Array.isArray(dispositions) && dispositions.length > 0) {
-      setLeadCampaignDispositions(dispositions);
+      setLeadCampaignForms([]);
+      setLeadCampaignCallFields([]);
       return;
     }
 
@@ -192,39 +184,73 @@ export default function ProspectBrowseSection({
         });
         const data = await res.json().catch(() => ({}));
         if (!cancelled && res.ok) {
-          const list = Array.isArray(data?.dispositions)
+          const dispList = Array.isArray(data?.dispositions)
             ? data.dispositions
             : Array.isArray(data?.data?.dispositions)
             ? data.data.dispositions
             : [];
-          setLeadCampaignDispositions(list);
+          const formList = Array.isArray(data?.forms)
+            ? data.forms
+            : Array.isArray(data?.data?.forms)
+            ? data.data.forms
+            : [];
+          const cfList = Array.isArray(data?.callFields)
+            ? data.callFields
+            : Array.isArray(data?.call_fields)
+            ? data.call_fields
+            : Array.isArray(data?.fields)
+            ? data.fields
+            : [];
+          setLeadCampaignDispositions(dispList);
+          setLeadCampaignForms(formList);
+          setLeadCampaignCallFields(cfList);
         }
       } catch {
-        if (!cancelled) setLeadCampaignDispositions([]);
+        if (!cancelled) {
+          setLeadCampaignDispositions([]);
+          setLeadCampaignForms([]);
+          setLeadCampaignCallFields([]);
+        }
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [activeLeadProjectId, dispositions, session?.access_token]);
+  }, [activeLeadProjectId, session?.access_token]);
 
   const effectiveDispositions = useMemo(() => {
-    if (Array.isArray(dispositions) && dispositions.length > 0) {
-      return dispositions;
-    }
-    return leadCampaignDispositions;
+    const merged = [
+      ...(Array.isArray(dispositions) ? dispositions : []),
+      ...(Array.isArray(leadCampaignDispositions) ? leadCampaignDispositions : []),
+    ];
+    return merged;
   }, [dispositions, leadCampaignDispositions]);
+
+  const effectiveForms = useMemo(() => {
+    if (Array.isArray(forms) && forms.length > 0) return forms;
+    return leadCampaignForms;
+  }, [forms, leadCampaignForms]);
+
+  const effectiveCallFields = useMemo(() => {
+    if (Array.isArray(callFields) && callFields.length > 0) return callFields;
+    return leadCampaignCallFields;
+  }, [callFields, leadCampaignCallFields]);
 
   const campaignDispositions = useMemo(() => {
     const list = [];
     const seen = new Set();
     for (const d of effectiveDispositions || []) {
       const name =
-        typeof d === "string" ? d.trim() : String(d?.name || "").trim();
-      if (name && !seen.has(name.toLowerCase())) {
-        seen.add(name.toLowerCase());
+        typeof d === "string"
+          ? d.trim()
+          : String(d?.name || d?.label || d?.disposition || "").trim();
+      const pid = d?.project_id || d?.campaign_id || "";
+      const dedupeKey = `${pid}:${name.toLowerCase()}`;
+      if (name && !seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
         list.push({
+          ...((typeof d === "object" && d !== null) ? d : {}),
           name,
           requires_followup: Boolean(d?.requires_followup),
           secondary_options: extractSecondaryOptions(d),
@@ -247,10 +273,6 @@ export default function ProspectBrowseSection({
     }
     return Array.from(set);
   }, [campaignDispositions, leads]);
-
-  const displayedCustomFields = useMemo(() => {
-    return (callFields || []).filter((cf) => cf?.is_displayed !== false);
-  }, [callFields]);
 
   const projectById = useMemo(() => {
     const map = {};
@@ -286,7 +308,7 @@ export default function ProspectBrowseSection({
       { key: "city", label: "City (city)" },
     ];
     const seen = new Set(base.map((b) => b.key));
-    for (const cf of callFields || []) {
+    for (const cf of effectiveCallFields || []) {
       if (cf?.field_key && !seen.has(cf.field_key)) {
         seen.add(cf.field_key);
         base.push({
@@ -296,7 +318,7 @@ export default function ProspectBrowseSection({
       }
     }
     return base;
-  }, [callFields]);
+  }, [effectiveCallFields]);
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
@@ -661,7 +683,7 @@ export default function ProspectBrowseSection({
       onDownloadCsv(filteredLeads);
       return;
     }
-    downloadFilteredCsv(filteredLeads, callFields);
+    downloadFilteredCsv(filteredLeads, effectiveCallFields);
     onNotify?.(`Downloaded CSV for ${filteredLeads.length} prospect(s).`);
   }
 
@@ -678,11 +700,9 @@ export default function ProspectBrowseSection({
         lead={activeCallingLead}
         campaign={campaignObj}
         hidePhoneNumbers={activeCallingHidePhone}
-        canEditPrimaryPhone={canEditPrimaryPhoneBase && !activeCallingHidePhone}
-        displayedCustomFields={displayedCustomFields}
-        campaignDispositions={campaignDispositions}
-        forms={forms}
-        minAllowedFollowUpInput={minAllowedFollowUpInput}
+        dispositions={campaignDispositions}
+        forms={effectiveForms}
+        callFields={effectiveCallFields}
         onClose={() => setCallingLeadId(null)}
         onDialLead={onDialLead}
         onPatchLeads={onPatchLeads}
@@ -704,7 +724,7 @@ export default function ProspectBrowseSection({
         selectedTenantScope={selectedTenantScope}
         lead={editingLead}
         hidePhoneNumbers={editingHidePhone}
-        callFields={callFields}
+        callFields={effectiveCallFields}
         campaignDispositions={campaignDispositions}
         allSecondaryDispositionChoices={allSecondaryDispositionChoices}
         minAllowedFollowUpInput={minAllowedFollowUpInput}
