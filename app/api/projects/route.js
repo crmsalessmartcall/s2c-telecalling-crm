@@ -21,6 +21,32 @@ const ARCHIVED_STATUSES = [
   "disabled",
 ];
 
+const DEFAULT_NEW_CAMPAIGN_DISPOSITIONS = [
+  { name: "Connected", requires_followup: false },
+  { name: "Follow Up", requires_followup: true },
+  { name: "Not Reachable", requires_followup: false },
+  { name: "Close", requires_followup: false },
+];
+
+const DEFAULT_NEW_CAMPAIGN_FIELDS = [
+  {
+    field_key: "city",
+    label: "City",
+    field_type: "text",
+    options: [],
+    is_editable: true,
+    is_displayed: true,
+  },
+  {
+    field_key: "remark",
+    label: "Remark",
+    field_type: "text",
+    options: [],
+    is_editable: true,
+    is_displayed: true,
+  },
+];
+
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
@@ -38,6 +64,30 @@ function normalizeProjectRow(row) {
   };
 }
 
+async function seedNewCampaignDefaults(supabase, projectId, tenantId) {
+  if (!supabase || !projectId || !tenantId) return;
+
+  const dispRows = DEFAULT_NEW_CAMPAIGN_DISPOSITIONS.map((d) => ({
+    tenant_id: tenantId,
+    project_id: projectId,
+    name: d.name,
+    requires_followup: d.requires_followup,
+  }));
+  await supabase.from("dispositions").insert(dispRows).catch?.(() => {});
+
+  const fieldRows = DEFAULT_NEW_CAMPAIGN_FIELDS.map((cf) => ({
+    tenant_id: tenantId,
+    project_id: projectId,
+    field_key: cf.field_key,
+    label: cf.label,
+    field_type: cf.field_type,
+    options: cf.options,
+    is_editable: cf.is_editable,
+    is_displayed: cf.is_displayed,
+  }));
+  await supabase.from("call_fields").insert(fieldRows).catch?.(() => {});
+}
+
 async function getVisibleProjectIdsForHierarchy(
   supabase,
   tenantId,
@@ -45,7 +95,7 @@ async function getVisibleProjectIdsForHierarchy(
 ) {
   const role = normalizeRole(callerProfile?.role);
   if (!tenantId || HIERARCHY_ADMIN_ROLES.has(role)) {
-    return null; // null means full tenant visibility
+    return null;
   }
 
   const [{ data: profiles }, { data: members }, { data: assignedLeads }] =
@@ -269,10 +319,10 @@ export async function POST(req) {
       );
     }
 
-    return NextResponse.json(
-      { project: normalizeProjectRow(insertRes.data) },
-      { status: 201 }
-    );
+    const createdProject = normalizeProjectRow(insertRes.data);
+    await seedNewCampaignDefaults(supabase, createdProject.id, tenantId);
+
+    return NextResponse.json({ project: createdProject }, { status: 201 });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Server error" },
