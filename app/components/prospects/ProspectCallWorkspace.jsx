@@ -99,7 +99,11 @@ function getUploadTypeLabel(lead) {
     "";
   const normalized = String(raw || "").trim().toLowerCase();
   if (!normalized) return "Manual / Standard";
-  if (normalized.includes("bulk") || normalized.includes("csv") || normalized.includes("excel")) {
+  if (
+    normalized.includes("bulk") ||
+    normalized.includes("csv") ||
+    normalized.includes("excel")
+  ) {
     return `Bulk Upload (${raw})`;
   }
   if (normalized.includes("api") || normalized.includes("webhook")) {
@@ -163,6 +167,26 @@ function getInteractionHistory(lead) {
   return [];
 }
 
+function normalizeDispositionItems(rawList) {
+  const list = [];
+  const seen = new Set();
+  for (const d of rawList || []) {
+    const name =
+      typeof d === "string"
+        ? d.trim()
+        : String(d?.name || d?.label || d?.disposition || "").trim();
+    if (name && !seen.has(name.toLowerCase())) {
+      seen.add(name.toLowerCase());
+      list.push({
+        name,
+        requires_followup: Boolean(d?.requires_followup),
+        secondary_options: extractSecondaryOptions(d),
+      });
+    }
+  }
+  return list;
+}
+
 export default function ProspectCallWorkspace({
   session,
   profile,
@@ -202,7 +226,8 @@ export default function ProspectCallWorkspace({
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
   const [selectedDisposition, setSelectedDisposition] = useState("");
-  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] =
+    useState("");
   const [followUpDateTime, setFollowUpDateTime] = useState("");
   const [remark, setRemark] = useState("");
   const [dynamicFormValues, setDynamicFormValues] = useState({});
@@ -211,6 +236,10 @@ export default function ProspectCallWorkspace({
   const [minAllowedFollowUpInput, setMinAllowedFollowUpInput] = useState(() =>
     toLocalDateTimeInputValue(Date.now())
   );
+
+  const [fetchedDispositions, setFetchedDispositions] = useState([]);
+  const [fetchedForms, setFetchedForms] = useState([]);
+  const [fetchedCallFields, setFetchedCallFields] = useState([]);
 
   const hydratedKeyRef = useRef("");
 
@@ -221,30 +250,121 @@ export default function ProspectCallWorkspace({
     return () => clearInterval(t);
   }, []);
 
-  const campaignDispositions = useMemo(() => {
-    const targetProjectId = lead?.project_id || lead?.campaign_id || campaign?.id || "";
-    if (!targetProjectId) return dispositions || [];
-    return (dispositions || []).filter((d) => {
+  const targetProjectId =
+    lead?.project_id || lead?.campaign_id || campaign?.id || "";
+
+  const scopedPropDispositions = useMemo(() => {
+    if (!Array.isArray(dispositions) || dispositions.length === 0) return [];
+    if (!targetProjectId) return dispositions;
+    const matched = dispositions.filter((d) => {
       const pid = d?.project_id || d?.campaign_id || "";
       return !pid || String(pid) === String(targetProjectId);
     });
-  }, [dispositions, lead?.project_id, lead?.campaign_id, campaign?.id]);
+    return matched.length > 0 ? matched : dispositions;
+  }, [dispositions, targetProjectId]);
+
+  useEffect(() => {
+    if (!targetProjectId) {
+      setFetchedDispositions([]);
+      setFetchedForms([]);
+      setFetchedCallFields([]);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {};
+        const query = new URLSearchParams({
+          project_id: String(targetProjectId),
+        }).toString();
+        const res = await fetch(`/api/call-config?${query}`, {
+          method: "GET",
+          headers,
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok) {
+          const dispList = Array.isArray(data?.dispositions)
+            ? data.dispositions
+            : Array.isArray(data?.data?.dispositions)
+            ? data.data.dispositions
+            : [];
+          const formList = Array.isArray(data?.forms)
+            ? data.forms
+            : Array.isArray(data?.data?.forms)
+            ? data.data.forms
+            : [];
+          const cfList = Array.isArray(data?.callFields)
+            ? data.callFields
+            : Array.isArray(data?.call_fields)
+            ? data.call_fields
+            : Array.isArray(data?.fields)
+            ? data.fields
+            : [];
+          setFetchedDispositions(dispList);
+          setFetchedForms(formList);
+          setFetchedCallFields(cfList);
+        }
+      } catch {
+        if (!cancelled) {
+          setFetchedDispositions([]);
+          setFetchedForms([]);
+          setFetchedCallFields([]);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [targetProjectId, session?.access_token]);
+
+  const campaignDispositions = useMemo(() => {
+    const combined = [
+      ...scopedPropDispositions,
+      ...(fetchedDispositions || []),
+    ];
+    return normalizeDispositionItems(combined);
+  }, [scopedPropDispositions, fetchedDispositions]);
+
+  const effectiveForms = useMemo(() => {
+    if (Array.isArray(forms) && forms.length > 0) {
+      if (!targetProjectId) return forms;
+      const scoped = forms.filter(
+        (fm) =>
+          !fm?.project_id || String(fm.project_id) === String(targetProjectId)
+      );
+      return scoped.length > 0 ? scoped : forms;
+    }
+    return fetchedForms || [];
+  }, [forms, fetchedForms, targetProjectId]);
+
+  const effectiveCallFields = useMemo(() => {
+    if (Array.isArray(callFields) && callFields.length > 0) {
+      return callFields;
+    }
+    return fetchedCallFields || [];
+  }, [callFields, fetchedCallFields]);
 
   const displayedCustomFields = useMemo(() => {
-    const list = callFields || [];
-    const targetProjectId = lead?.project_id || lead?.campaign_id || campaign?.id || "";
+    const list = effectiveCallFields || [];
     if (!targetProjectId) {
       return list.filter((cf) => cf?.is_displayed !== false);
     }
     const scoped = list.filter(
       (cf) => !cf.project_id || String(cf.project_id) === String(targetProjectId)
     );
-    return (scoped.length > 0 ? scoped : list).filter((cf) => cf?.is_displayed !== false);
-  }, [callFields, lead?.project_id, lead?.campaign_id, campaign?.id]);
+    return (scoped.length > 0 ? scoped : list).filter(
+      (cf) => cf?.is_displayed !== false
+    );
+  }, [effectiveCallFields, targetProjectId]);
 
   useEffect(() => {
     if (!lead) return;
-    const key = `${lead.id || ""}:${lead.project_id || lead.campaign_id || ""}`;
+    const key = `${lead.id || ""}:${targetProjectId}`;
     if (key && hydratedKeyRef.current === key) return;
     hydratedKeyRef.current = key;
 
@@ -257,7 +377,7 @@ export default function ProspectCallWorkspace({
       : [];
 
     const nextFieldEdits = {};
-    for (const cf of callFields || []) {
+    for (const cf of effectiveCallFields || []) {
       if (cf?.field_key) {
         nextFieldEdits[cf.field_key] = getLeadFieldValue(lead, cf.field_key);
       }
@@ -310,7 +430,7 @@ export default function ProspectCallWorkspace({
     setDynamicFormValues(savedFormData);
     setCallValidationError("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lead?.id, lead?.project_id, lead?.campaign_id]);
+  }, [lead?.id, targetProjectId, campaignDispositions.length]);
 
   const selectedDispositionObj = useMemo(() => {
     return (
@@ -333,7 +453,7 @@ export default function ProspectCallWorkspace({
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
     const targetLower = String(selectedDisposition).trim().toLowerCase();
-    return (forms || []).filter((fm) => {
+    return (effectiveForms || []).filter((fm) => {
       const linked = Array.isArray(fm.linked_dispositions)
         ? fm.linked_dispositions
         : [];
@@ -341,7 +461,7 @@ export default function ProspectCallWorkspace({
         (item) => String(item || "").trim().toLowerCase() === targetLower
       );
     });
-  }, [forms, selectedDisposition]);
+  }, [effectiveForms, selectedDisposition]);
 
   const enrichedLeadForWhatsApp = useMemo(() => {
     const existingCustom = getCustomFields(lead);
@@ -1222,8 +1342,8 @@ export default function ProspectCallWorkspace({
                       followUpAt={followUpDateTime}
                       remark={remark}
                       templates={campaign?.whatsapp_templates || []}
-                      callFields={callFields}
-                      forms={forms}
+                      callFields={effectiveCallFields}
+                      forms={effectiveForms}
                       variableDefaults={campaign?.whatsapp_variable_defaults || {}}
                       hidePhoneNumbers={hidePhoneNumbers}
                       onNotify={onNotify}
@@ -1298,8 +1418,8 @@ export default function ProspectCallWorkspace({
                 followUpAt={followUpDateTime}
                 remark={remark}
                 templates={campaign?.whatsapp_templates || []}
-                callFields={callFields}
-                forms={forms}
+                callFields={effectiveCallFields}
+                forms={effectiveForms}
                 variableDefaults={campaign?.whatsapp_variable_defaults || {}}
                 hidePhoneNumbers={hidePhoneNumbers}
                 onNotify={onNotify}
