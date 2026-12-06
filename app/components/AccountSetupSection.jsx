@@ -53,7 +53,11 @@ const INTERNAL_PROFILES = [
     defaultTabs: ["Account Setup", "Campaigns", "Profile"],
   },
 ];
-
+// Add these state hooks alongside your existing global_settings states:
+const [editingDispIndex, setEditingDispIndex] = useState(null);
+const [editingFormIndex, setEditingFormIndex] = useState(null);
+const [editingWaIndex, setEditingWaIndex] = useState(null);
+const [editingCfIndex, setEditingCfIndex] = useState(null);
 const DEFAULT_GLOBAL_SETTINGS = {
   dispositions: [
     {
