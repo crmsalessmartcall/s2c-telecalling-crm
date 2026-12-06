@@ -117,6 +117,7 @@ export default function ProspectBrowseSection({
 
   const [editingLead, setEditingLead] = useState(null);
   const [callingLeadId, setCallingLeadId] = useState(null);
+  const [leadCampaignDispositions, setLeadCampaignDispositions] = useState([]);
 
   useEffect(() => {
     if (!canTransfer && bulkAction === "assign") {
@@ -153,10 +154,72 @@ export default function ProspectBrowseSection({
     [nowTick]
   );
 
+  const activeCallingLead = useMemo(() => {
+    if (!callingLeadId || !canCall) return null;
+    const found = (leads || []).find((l) => l.id === callingLeadId) || null;
+    if (found) return found;
+    if (initialCallLead?.id === callingLeadId) return initialCallLead;
+    return null;
+  }, [leads, callingLeadId, initialCallLead, canCall]);
+
+  const activeLeadProjectId =
+    activeCallingLead?.project_id || activeCallingLead?.campaign_id || "";
+
+  useEffect(() => {
+    if (!activeLeadProjectId) {
+      setLeadCampaignDispositions([]);
+      return;
+    }
+
+    if (Array.isArray(dispositions) && dispositions.length > 0) {
+      setLeadCampaignDispositions(dispositions);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {};
+        const query = new URLSearchParams({
+          project_id: String(activeLeadProjectId),
+        }).toString();
+        const res = await fetch(`/api/call-config?${query}`, {
+          method: "GET",
+          headers,
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok) {
+          const list = Array.isArray(data?.dispositions)
+            ? data.dispositions
+            : Array.isArray(data?.data?.dispositions)
+            ? data.data.dispositions
+            : [];
+          setLeadCampaignDispositions(list);
+        }
+      } catch {
+        if (!cancelled) setLeadCampaignDispositions([]);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLeadProjectId, dispositions, session?.access_token]);
+
+  const effectiveDispositions = useMemo(() => {
+    if (Array.isArray(dispositions) && dispositions.length > 0) {
+      return dispositions;
+    }
+    return leadCampaignDispositions;
+  }, [dispositions, leadCampaignDispositions]);
+
   const campaignDispositions = useMemo(() => {
     const list = [];
     const seen = new Set();
-    for (const d of dispositions || []) {
+    for (const d of effectiveDispositions || []) {
       const name =
         typeof d === "string" ? d.trim() : String(d?.name || "").trim();
       if (name && !seen.has(name.toLowerCase())) {
@@ -169,7 +232,7 @@ export default function ProspectBrowseSection({
       }
     }
     return list;
-  }, [dispositions]);
+  }, [effectiveDispositions]);
 
   const allSecondaryDispositionChoices = useMemo(() => {
     const set = new Set();
@@ -188,14 +251,6 @@ export default function ProspectBrowseSection({
   const displayedCustomFields = useMemo(() => {
     return (callFields || []).filter((cf) => cf?.is_displayed !== false);
   }, [callFields]);
-
-  const activeCallingLead = useMemo(() => {
-    if (!callingLeadId || !canCall) return null;
-    const found = (leads || []).find((l) => l.id === callingLeadId) || null;
-    if (found) return found;
-    if (initialCallLead?.id === callingLeadId) return initialCallLead;
-    return null;
-  }, [leads, callingLeadId, initialCallLead, canCall]);
 
   const projectById = useMemo(() => {
     const map = {};
