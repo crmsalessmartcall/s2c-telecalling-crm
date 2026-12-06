@@ -3,19 +3,165 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { WhatsAppActionButton } from "@/lib/whatsappHelper";
-import {
-  dispositionNeedsFollowUp,
-  extractSecondaryOptions,
-  formatCreatedDateTime,
-  formatFollowUpLabel,
-  getCustomFields,
-  getInteractionHistory,
-  getLeadFieldValue,
-  getSavedFormDataMap,
-  getSecondaryDisposition,
-  maskPhone,
-  toLocalDateTimeInputValue,
-} from "@/lib/prospectHelpers";
+
+function getCustomFields(lead) {
+  return lead?.custom_fields && typeof lead.custom_fields === "object"
+    ? lead.custom_fields
+    : {};
+}
+
+function getLeadFieldValue(lead, key) {
+  if (!lead || !key) return "";
+  if (key in lead && lead[key] !== undefined && lead[key] !== null) {
+    return lead[key];
+  }
+  const cf = getCustomFields(lead);
+  if (key in cf && cf[key] !== undefined && cf[key] !== null) {
+    return cf[key];
+  }
+  return "";
+}
+
+function getSecondaryDisposition(lead) {
+  const cf = getCustomFields(lead);
+  return (
+    lead?.secondary_disposition ||
+    lead?.sub_disposition ||
+    cf?.secondary_disposition ||
+    cf?.sub_disposition ||
+    ""
+  );
+}
+
+function extractSecondaryOptions(dispObj) {
+  const raw = Array.isArray(dispObj?.secondary_options)
+    ? dispObj.secondary_options
+    : Array.isArray(dispObj?.sub_dispositions)
+    ? dispObj.sub_dispositions
+    : typeof dispObj?.secondary_options === "string"
+    ? dispObj.secondary_options.split(",")
+    : typeof dispObj?.sub_dispositions === "string"
+    ? dispObj.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
+function dispositionNeedsFollowUp(dispObj, dispName) {
+  if (dispObj && typeof dispObj.requires_followup === "boolean") {
+    return dispObj.requires_followup;
+  }
+  const lower = String(dispName || "").toLowerCase();
+  return (
+    lower.includes("follow") ||
+    lower.includes("call back") ||
+    lower.includes("callback")
+  );
+}
+
+function toLocalDateTimeInputValue(dateLike) {
+  if (!dateLike) return "";
+  const d = new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
+function maskPhone(phone) {
+  const raw = String(phone || "");
+  if (!raw) return "—";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function formatFollowUpLabel(lead) {
+  if (!lead?.follow_up_at) return "";
+  const d = new Date(lead.follow_up_at);
+  if (Number.isNaN(d.getTime())) return String(lead.follow_up_at);
+  return d.toLocaleString();
+}
+
+function formatCreatedDateTime(lead) {
+  const raw = lead?.created_at || getLeadFieldValue(lead, "created_at");
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleString();
+}
+
+function getUploadTypeLabel(lead) {
+  const raw =
+    lead?.upload_type ||
+    getLeadFieldValue(lead, "upload_type") ||
+    lead?.source ||
+    "";
+  const normalized = String(raw || "").trim().toLowerCase();
+  if (!normalized) return "Manual / Standard";
+  if (normalized.includes("bulk") || normalized.includes("csv") || normalized.includes("excel")) {
+    return `Bulk Upload (${raw})`;
+  }
+  if (normalized.includes("api") || normalized.includes("webhook")) {
+    return `API / Integration (${raw})`;
+  }
+  return String(raw);
+}
+
+function getSavedFormDataMap(lead) {
+  const cf = getCustomFields(lead);
+  const combined = {
+    ...(cf.call_form_data && typeof cf.call_form_data === "object"
+      ? cf.call_form_data
+      : {}),
+    ...(cf.form_responses && typeof cf.form_responses === "object"
+      ? cf.form_responses
+      : {}),
+  };
+  return Object.fromEntries(
+    Object.entries(combined).filter(
+      ([, v]) => v !== undefined && v !== null && String(v).trim() !== ""
+    )
+  );
+}
+
+function getInteractionHistory(lead) {
+  const cf = getCustomFields(lead);
+  const rawList = Array.isArray(lead?.call_history)
+    ? lead.call_history
+    : Array.isArray(cf?.call_history)
+    ? cf.call_history
+    : [];
+
+  if (rawList.length > 0) {
+    return rawList.map((item, idx) => ({
+      id: item?.id || `hist-${idx}`,
+      timestamp: item?.timestamp || item?.called_at || item?.created_at || "",
+      disposition: item?.disposition || "—",
+      secondaryDisposition:
+        item?.secondary_disposition || item?.sub_disposition || "",
+      comment: item?.comment || item?.remark || item?.notes || "—",
+      duration: item?.duration || item?.call_duration || "—",
+      details: item?.details || item?.phone_dialed || "",
+    }));
+  }
+
+  if (lead?.last_called_at || lead?.disposition || lead?.notes || cf?.remark) {
+    return [
+      {
+        id: `hist-latest-${lead?.id || "0"}`,
+        timestamp: lead.last_called_at || lead.updated_at || "",
+        disposition: lead.disposition || "—",
+        secondaryDisposition: getSecondaryDisposition(lead),
+        comment: lead.notes || cf?.remark || "—",
+        duration: lead.call_duration || cf?.call_duration || "—",
+        details: "",
+      },
+    ];
+  }
+
+  return [];
+}
 
 export default function ProspectCallWorkspace({
   session,
@@ -23,18 +169,24 @@ export default function ProspectCallWorkspace({
   selectedTenantScope,
   lead,
   campaign,
-  hidePhoneNumbers = false,
-  canEditPrimaryPhone = false,
-  displayedCustomFields = [],
-  campaignDispositions = [],
+  dispositions = [],
   forms = [],
-  minAllowedFollowUpInput,
+  callFields = [],
+  hidePhoneNumbers = false,
   onClose,
   onDialLead,
   onPatchLeads,
   onReload,
   onNotify,
 }) {
+  const isAgent = profile?.role === "agent";
+  const canEditPrimaryPhone =
+    !isAgent &&
+    ["admin", "super_admin", "tenant_admin", "manager"].includes(
+      String(profile?.role || "").toLowerCase()
+    ) &&
+    !hidePhoneNumbers;
+
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
   const [leadNameVal, setLeadNameVal] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -44,8 +196,8 @@ export default function ProspectCallWorkspace({
   const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
   const [actionChannel, setActionChannel] = useState("call");
-  const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
+  const [callTargetPhone, setCallTargetPhone] = useState("");
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
@@ -56,53 +208,81 @@ export default function ProspectCallWorkspace({
   const [dynamicFormValues, setDynamicFormValues] = useState({});
   const [callValidationError, setCallValidationError] = useState("");
   const [savingCall, setSavingCall] = useState(false);
+  const [minAllowedFollowUpInput, setMinAllowedFollowUpInput] = useState(() =>
+    toLocalDateTimeInputValue(Date.now())
+  );
 
   const hydratedKeyRef = useRef("");
 
   useEffect(() => {
-    const leadId = lead?.id || "";
-    const campId = lead?.project_id || lead?.campaign_id || "";
-    if (!leadId) {
-      hydratedKeyRef.current = "";
-      return;
+    const t = setInterval(() => {
+      setMinAllowedFollowUpInput(toLocalDateTimeInputValue(Date.now()));
+    }, 10000);
+    return () => clearInterval(t);
+  }, []);
+
+  const campaignDispositions = useMemo(() => {
+    const targetProjectId = lead?.project_id || lead?.campaign_id || campaign?.id || "";
+    if (!targetProjectId) return dispositions || [];
+    return (dispositions || []).filter((d) => {
+      const pid = d?.project_id || d?.campaign_id || "";
+      return !pid || String(pid) === String(targetProjectId);
+    });
+  }, [dispositions, lead?.project_id, lead?.campaign_id, campaign?.id]);
+
+  const displayedCustomFields = useMemo(() => {
+    const list = callFields || [];
+    const targetProjectId = lead?.project_id || lead?.campaign_id || campaign?.id || "";
+    if (!targetProjectId) {
+      return list.filter((cf) => cf?.is_displayed !== false);
     }
-    const key = `${leadId}:${campId}`;
-    if (hydratedKeyRef.current === key) return;
+    const scoped = list.filter(
+      (cf) => !cf.project_id || String(cf.project_id) === String(targetProjectId)
+    );
+    return (scoped.length > 0 ? scoped : list).filter((cf) => cf?.is_displayed !== false);
+  }, [callFields, lead?.project_id, lead?.campaign_id, campaign?.id]);
+
+  useEffect(() => {
+    if (!lead) return;
+    const key = `${lead.id || ""}:${lead.project_id || lead.campaign_id || ""}`;
+    if (key && hydratedKeyRef.current === key) return;
     hydratedKeyRef.current = key;
 
-    const cf = getCustomFields(lead);
+    const existingCustom = getCustomFields(lead);
     const savedFormData = getSavedFormDataMap(lead);
-    const nextEdits = {};
-    for (const item of displayedCustomFields) {
-      if (item?.field_key) {
-        nextEdits[item.field_key] = getLeadFieldValue(lead, item.field_key);
+    const secList = Array.isArray(existingCustom?.secondary_phones)
+      ? existingCustom.secondary_phones.filter(Boolean)
+      : existingCustom?.secondary_phone
+      ? [existingCustom.secondary_phone]
+      : [];
+
+    const nextFieldEdits = {};
+    for (const cf of callFields || []) {
+      if (cf?.field_key) {
+        nextFieldEdits[cf.field_key] = getLeadFieldValue(lead, cf.field_key);
       }
     }
-    const existingSecondary = Array.isArray(lead.secondary_phones)
-      ? lead.secondary_phones
-      : Array.isArray(cf.secondary_phones)
-      ? cf.secondary_phones
-      : [];
 
     setProspectDetailsOpen(false);
     setLeadNameVal(lead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(lead.phone || "");
     setEditingPrimaryPhone(false);
-    setSecondaryNumbers(existingSecondary);
+    setSecondaryNumbers(secList);
     setAddingSecondaryPhone(false);
     setNewSecondaryPhoneInput("");
     setActionChannel("call");
-    setCallTargetPhone(lead.phone || "");
     setCallPlacedForLead(false);
-    setCustomFieldEdits(nextEdits);
+    setCallTargetPhone(lead.phone || "");
+    setCustomFieldEdits(nextFieldEdits);
     setEditingFieldKeys({});
     setExpandedHistoryIds({});
 
     const matchedDispObj =
       campaignDispositions.find(
         (d) =>
-          d.name.toLowerCase() === String(lead.disposition || "").toLowerCase()
+          String(d.name || "").toLowerCase() ===
+          String(lead.disposition || "").toLowerCase()
       ) || null;
     const initialDisp = matchedDispObj ? matchedDispObj.name : "";
     setSelectedDisposition(initialDisp);
@@ -162,6 +342,38 @@ export default function ProspectCallWorkspace({
       );
     });
   }, [forms, selectedDisposition]);
+
+  const enrichedLeadForWhatsApp = useMemo(() => {
+    const existingCustom = getCustomFields(lead);
+    const cleanedFormData = Object.fromEntries(
+      Object.entries(dynamicFormValues || {}).filter(
+        ([k, v]) =>
+          Boolean(k) &&
+          v !== undefined &&
+          v !== null &&
+          String(v).trim() !== ""
+      )
+    );
+    return {
+      ...lead,
+      name: leadNameVal || lead?.name || "",
+      phone: primaryPhoneVal || lead?.phone || "",
+      custom_fields: {
+        ...existingCustom,
+        ...customFieldEdits,
+        ...cleanedFormData,
+        call_form_data: {
+          ...(existingCustom?.call_form_data || {}),
+          ...cleanedFormData,
+        },
+      },
+    };
+  }, [lead, leadNameVal, primaryPhoneVal, customFieldEdits, dynamicFormValues]);
+
+  const agentDisplayName =
+    profile?.full_name || profile?.name || session?.user?.email || "";
+
+  if (!lead) return null;
 
   function handleAddSecondaryPhone(e) {
     e?.preventDefault?.();
@@ -1002,9 +1214,17 @@ export default function ProspectCallWorkspace({
 
                     <WhatsAppActionButton
                       phone={primaryPhoneVal}
-                      name={leadNameVal || lead.name}
-                      campaignName={campaign?.name}
-                      template={campaign?.whatsapp_template}
+                      lead={enrichedLeadForWhatsApp}
+                      campaign={campaign}
+                      agentName={agentDisplayName}
+                      disposition={selectedDisposition}
+                      secondaryDisposition={selectedSecondaryDisposition}
+                      followUpAt={followUpDateTime}
+                      remark={remark}
+                      templates={campaign?.whatsapp_templates || []}
+                      callFields={callFields}
+                      forms={forms}
+                      variableDefaults={campaign?.whatsapp_variable_defaults || {}}
                       hidePhoneNumbers={hidePhoneNumbers}
                       onNotify={onNotify}
                     />
@@ -1070,9 +1290,17 @@ export default function ProspectCallWorkspace({
               </button>
               <WhatsAppActionButton
                 phone={secNum}
-                name={leadNameVal || lead.name}
-                campaignName={campaign?.name}
-                template={campaign?.whatsapp_template}
+                lead={enrichedLeadForWhatsApp}
+                campaign={campaign}
+                agentName={agentDisplayName}
+                disposition={selectedDisposition}
+                secondaryDisposition={selectedSecondaryDisposition}
+                followUpAt={followUpDateTime}
+                remark={remark}
+                templates={campaign?.whatsapp_templates || []}
+                callFields={callFields}
+                forms={forms}
+                variableDefaults={campaign?.whatsapp_variable_defaults || {}}
                 hidePhoneNumbers={hidePhoneNumbers}
                 onNotify={onNotify}
                 compact
@@ -1508,4 +1736,3 @@ export default function ProspectCallWorkspace({
     </section>
   );
 }
-
