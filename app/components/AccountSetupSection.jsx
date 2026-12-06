@@ -53,11 +53,7 @@ const INTERNAL_PROFILES = [
     defaultTabs: ["Account Setup", "Campaigns", "Profile"],
   },
 ];
-// Add these state hooks alongside your existing global_settings states:
-const [editingDispIndex, setEditingDispIndex] = useState(null);
-const [editingFormIndex, setEditingFormIndex] = useState(null);
-const [editingWaIndex, setEditingWaIndex] = useState(null);
-const [editingCfIndex, setEditingCfIndex] = useState(null);
+
 const DEFAULT_GLOBAL_SETTINGS = {
   dispositions: [
     {
@@ -343,18 +339,21 @@ export default function AccountSetupSection({
   const [newDispName, setNewDispName] = useState("");
   const [newDispFollowUp, setNewDispFollowUp] = useState(false);
   const [newDispSecondary, setNewDispSecondary] = useState("");
+  const [editingDispIndex, setEditingDispIndex] = useState(null);
 
   const [globalForms, setGlobalForms] = useState(DEFAULT_GLOBAL_SETTINGS.forms);
   const [newFormName, setNewFormName] = useState("");
   const [newFormReasons, setNewFormReasons] = useState("");
   const [newFormFieldLabel, setNewFormFieldLabel] = useState("");
   const [newFormFieldType, setNewFormFieldType] = useState("text");
+  const [editingFormIndex, setEditingFormIndex] = useState(null);
 
   const [globalWaTemplates, setGlobalWaTemplates] = useState(
     DEFAULT_GLOBAL_SETTINGS.whatsapp_templates
   );
   const [newWaName, setNewWaName] = useState("");
   const [newWaBody, setNewWaBody] = useState("");
+  const [editingWaIndex, setEditingWaIndex] = useState(null);
 
   const [globalCallFields, setGlobalCallFields] = useState(
     DEFAULT_GLOBAL_SETTINGS.call_fields
@@ -362,6 +361,7 @@ export default function AccountSetupSection({
   const [newCfLabel, setNewCfLabel] = useState("");
   const [newCfKey, setNewCfKey] = useState("");
   const [newCfType, setNewCfType] = useState("text");
+  const [editingCfIndex, setEditingCfIndex] = useState(null);
   const [savingGlobalDefaults, setSavingGlobalDefaults] = useState(false);
 
   // Super Admin global staff & granular access state
@@ -468,6 +468,11 @@ export default function AccountSetupSection({
     if (!isSuperAdmin) return;
     setSavingGlobalDefaults(true);
     try {
+      setEditingDispIndex(null);
+      setEditingFormIndex(null);
+      setEditingWaIndex(null);
+      setEditingCfIndex(null);
+
       const payload = {
         scope: "global_defaults",
         dispositions: globalDispositions,
@@ -494,14 +499,14 @@ export default function AccountSetupSection({
         });
         if (!res.ok) {
           onNotify?.(
-            "Saved Global Campaign Defaults locally; add /api/call-config global_defaults persistence if needed."
+            res.data?.error || "Failed to save Global Campaign Settings."
           );
           return;
         }
       }
 
       onNotify?.(
-        "Saved Global Campaign Settings. New campaigns across tenants will inherit these defaults; existing campaigns remain unchanged."
+        "Saved Global Campaign Settings. Newly created campaigns across tenants will inherit these defaults; existing and copied campaigns remain unchanged."
       );
     } finally {
       setSavingGlobalDefaults(false);
@@ -1254,7 +1259,7 @@ export default function AccountSetupSection({
                 Global Campaign Defaults (Applies to Newly Created Campaigns Only)
               </h3>
               <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-                Applies across all tenants whenever a new campaign is created. Existing campaigns remain unchanged, and users can still edit or customize settings per campaign later.
+                Edit any disposition, form, WhatsApp template, or custom field and click Save Global Settings. Newly created campaigns immediately get these defaults; existing and copied campaigns remain untouched.
               </p>
             </div>
 
@@ -1356,51 +1361,152 @@ export default function AccountSetupSection({
                 </button>
               </form>
 
-              <div style={{ display: "grid", gap: 6 }}>
-                {globalDispositions.map((d, idx) => (
-                  <div
-                    key={`${d.name}-${idx}`}
-                    style={{
-                      padding: "8px 12px",
-                      borderRadius: 7,
-                      border: "1px solid #e2e8f0",
-                      background: "#f8fafc",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <div>
-                      <strong>{d.name}</strong>
-                      {d.requires_followup ? " · Follow-up required" : ""}
-                      {(d.secondary_options || []).length > 0
-                        ? ` · Sub: ${d.secondary_options.join(", ")}`
-                        : ""}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGlobalDispositions((prev) =>
-                          prev.filter((_, i) => i !== idx)
-                        )
-                      }
+              <div style={{ display: "grid", gap: 8 }}>
+                {globalDispositions.map((d, idx) => {
+                  const isEditing = editingDispIndex === idx;
+                  return (
+                    <div
+                      key={`${d.name}-${idx}`}
                       style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #fecaca",
-                        background: "#fef2f2",
-                        color: "#b91c1c",
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        cursor: "pointer",
+                        padding: "10px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #e2e8f0",
+                        background: "#f8fafc",
+                        display: "grid",
+                        gap: 8,
+                        fontSize: 12.5,
                       }}
                     >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                      {isEditing ? (
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <input
+                            value={d.name}
+                            onChange={(e) =>
+                              setGlobalDispositions((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, name: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <input
+                            value={(d.secondary_options || []).join(", ")}
+                            onChange={(e) =>
+                              setGlobalDispositions((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        secondary_options: e.target.value
+                                          .split(",")
+                                          .map((s) => s.trim())
+                                          .filter(Boolean),
+                                      }
+                                    : row
+                                )
+                              )
+                            }
+                            placeholder="Secondary options (comma separated)"
+                            style={{
+                              padding: "6px 8px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              minWidth: 220,
+                            }}
+                          />
+                          <label style={{ fontSize: 12, fontWeight: 600 }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(d.requires_followup)}
+                              onChange={(e) =>
+                                setGlobalDispositions((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, requires_followup: e.target.checked }
+                                      : row
+                                  )
+                                )
+                              }
+                            />{" "}
+                            Requires Follow-Up
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDispIndex(null)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 5,
+                              border: "1px solid #15803d",
+                              background: "#16a34a",
+                              color: "#ffffff",
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Done
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                          }}
+                        >
+                          <div>
+                            <strong>{d.name}</strong>
+                            {d.requires_followup ? " · Follow-up required" : ""}
+                            {(d.secondary_options || []).length > 0
+                              ? ` · Sub: ${d.secondary_options.join(", ")}`
+                              : ""}
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingDispIndex(idx)}
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #cbd5e1",
+                                background: "#ffffff",
+                                color: "#0f172a",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGlobalDispositions((prev) =>
+                                  prev.filter((_, i) => i !== idx)
+                                )
+                              }
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#b91c1c",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1461,50 +1567,184 @@ export default function AccountSetupSection({
                 </button>
               </form>
 
-              <div style={{ display: "grid", gap: 6 }}>
-                {globalForms.map((fm, idx) => (
-                  <div
-                    key={fm.id || idx}
-                    style={{
-                      padding: "8px 12px",
-                      borderRadius: 7,
-                      border: "1px solid #e2e8f0",
-                      background: "#f8fafc",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <div>
-                      <strong>{fm.name}</strong>
-                      {(fm.linked_dispositions || []).length > 0
-                        ? ` · For: ${fm.linked_dispositions.join(", ")}`
-                        : " · All dispositions"}
-                      {" · "}
-                      Fields: {(fm.fields || []).map((f) => f.label).join(", ")}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGlobalForms((prev) => prev.filter((_, i) => i !== idx))
-                      }
+              <div style={{ display: "grid", gap: 8 }}>
+                {globalForms.map((fm, idx) => {
+                  const isEditing = editingFormIndex === idx;
+                  const firstField = fm.fields?.[0] || {
+                    key: "reason_or_notes",
+                    label: "Reason / Call Summary",
+                    field_type: "text",
+                    options: [],
+                  };
+                  return (
+                    <div
+                      key={fm.id || idx}
                       style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #fecaca",
-                        background: "#fef2f2",
-                        color: "#b91c1c",
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        cursor: "pointer",
+                        padding: "10px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #e2e8f0",
+                        background: "#f8fafc",
+                        display: "grid",
+                        gap: 8,
+                        fontSize: 12.5,
                       }}
                     >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                      {isEditing ? (
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <input
+                            value={fm.name}
+                            onChange={(e) =>
+                              setGlobalForms((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, name: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <input
+                            value={(fm.linked_dispositions || []).join(", ")}
+                            onChange={(e) =>
+                              setGlobalForms((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        linked_dispositions: e.target.value
+                                          .split(",")
+                                          .map((s) => s.trim())
+                                          .filter(Boolean),
+                                      }
+                                    : row
+                                )
+                              )
+                            }
+                            placeholder="Dispositions/reasons (comma separated)"
+                            style={{
+                              padding: "6px 8px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              minWidth: 220,
+                            }}
+                          />
+                          <input
+                            value={firstField.label}
+                            onChange={(e) =>
+                              setGlobalForms((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        fields: [
+                                          { ...firstField, label: e.target.value },
+                                          ...(row.fields || []).slice(1),
+                                        ],
+                                      }
+                                    : row
+                                )
+                              )
+                            }
+                            placeholder="Field label"
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <select
+                            value={firstField.field_type || "text"}
+                            onChange={(e) =>
+                              setGlobalForms((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        fields: [
+                                          { ...firstField, field_type: e.target.value },
+                                          ...(row.fields || []).slice(1),
+                                        ],
+                                      }
+                                    : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          >
+                            <option value="text">Text</option>
+                            <option value="number">Number</option>
+                            <option value="date">Date</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => setEditingFormIndex(null)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 5,
+                              border: "1px solid #15803d",
+                              background: "#16a34a",
+                              color: "#ffffff",
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Done
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                          }}
+                        >
+                          <div>
+                            <strong>{fm.name}</strong>
+                            {(fm.linked_dispositions || []).length > 0
+                              ? ` · For: ${fm.linked_dispositions.join(", ")}`
+                              : " · All dispositions"}
+                            {" · "}
+                            Fields: {(fm.fields || []).map((f) => f.label).join(", ")}
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingFormIndex(idx)}
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #cbd5e1",
+                                background: "#ffffff",
+                                color: "#0f172a",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGlobalForms((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#b91c1c",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1549,48 +1789,122 @@ export default function AccountSetupSection({
                 </div>
               </form>
 
-              <div style={{ display: "grid", gap: 6 }}>
-                {globalWaTemplates.map((tpl, idx) => (
-                  <div
-                    key={tpl.id || idx}
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: 7,
-                      border: "1px solid #e2e8f0",
-                      background: "#f8fafc",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "flex-start",
-                      gap: 10,
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <div style={{ display: "grid", gap: 3 }}>
-                      <strong>{tpl.name}</strong>
-                      <span style={{ color: "#475569" }}>{tpl.body}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGlobalWaTemplates((prev) =>
-                          prev.filter((_, i) => i !== idx)
-                        )
-                      }
+              <div style={{ display: "grid", gap: 8 }}>
+                {globalWaTemplates.map((tpl, idx) => {
+                  const isEditing = editingWaIndex === idx;
+                  return (
+                    <div
+                      key={tpl.id || idx}
                       style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #fecaca",
-                        background: "#fef2f2",
-                        color: "#b91c1c",
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        cursor: "pointer",
+                        padding: "10px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #e2e8f0",
+                        background: "#f8fafc",
+                        display: "grid",
+                        gap: 8,
+                        fontSize: 12.5,
                       }}
                     >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                      {isEditing ? (
+                        <div style={{ display: "grid", gap: 8, maxWidth: 640 }}>
+                          <input
+                            value={tpl.name}
+                            onChange={(e) =>
+                              setGlobalWaTemplates((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, name: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <textarea
+                            rows={3}
+                            value={tpl.body}
+                            onChange={(e) =>
+                              setGlobalWaTemplates((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, body: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => setEditingWaIndex(null)}
+                              style={{
+                                padding: "4px 10px",
+                                borderRadius: 5,
+                                border: "1px solid #15803d",
+                                background: "#16a34a",
+                                color: "#ffffff",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Done
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "flex-start",
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ display: "grid", gap: 3 }}>
+                            <strong>{tpl.name}</strong>
+                            <span style={{ color: "#475569" }}>{tpl.body}</span>
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingWaIndex(idx)}
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #cbd5e1",
+                                background: "#ffffff",
+                                color: "#0f172a",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGlobalWaTemplates((prev) =>
+                                  prev.filter((_, i) => i !== idx)
+                                )
+                              }
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#b91c1c",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1640,48 +1954,134 @@ export default function AccountSetupSection({
                 </button>
               </form>
 
-              <div style={{ display: "grid", gap: 6 }}>
-                {globalCallFields.map((cf, idx) => (
-                  <div
-                    key={`${cf.field_key}-${idx}`}
-                    style={{
-                      padding: "8px 12px",
-                      borderRadius: 7,
-                      border: "1px solid #e2e8f0",
-                      background: "#f8fafc",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <div>
-                      <strong>{cf.label}</strong> <code>({cf.field_key})</code> ·{" "}
-                      {cf.field_type}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGlobalCallFields((prev) =>
-                          prev.filter((_, i) => i !== idx)
-                        )
-                      }
+              <div style={{ display: "grid", gap: 8 }}>
+                {globalCallFields.map((cf, idx) => {
+                  const isEditing = editingCfIndex === idx;
+                  return (
+                    <div
+                      key={`${cf.field_key}-${idx}`}
                       style={{
-                        padding: "3px 8px",
-                        borderRadius: 5,
-                        border: "1px solid #fecaca",
-                        background: "#fef2f2",
-                        color: "#b91c1c",
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        cursor: "pointer",
+                        padding: "10px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #e2e8f0",
+                        background: "#f8fafc",
+                        display: "grid",
+                        gap: 8,
+                        fontSize: 12.5,
                       }}
                     >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                      {isEditing ? (
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <input
+                            value={cf.label}
+                            onChange={(e) =>
+                              setGlobalCallFields((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, label: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <input
+                            value={cf.field_key || ""}
+                            onChange={(e) =>
+                              setGlobalCallFields((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, field_key: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          />
+                          <select
+                            value={cf.field_type || "text"}
+                            onChange={(e) =>
+                              setGlobalCallFields((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, field_type: e.target.value } : row
+                                )
+                              )
+                            }
+                            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          >
+                            <option value="text">Text</option>
+                            <option value="number">Number</option>
+                            <option value="date">Date</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCfIndex(null)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 5,
+                              border: "1px solid #15803d",
+                              background: "#16a34a",
+                              color: "#ffffff",
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Done
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                          }}
+                        >
+                          <div>
+                            <strong>{cf.label}</strong> <code>({cf.field_key})</code> ·{" "}
+                            {cf.field_type}
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingCfIndex(idx)}
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #cbd5e1",
+                                background: "#ffffff",
+                                color: "#0f172a",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGlobalCallFields((prev) =>
+                                  prev.filter((_, i) => i !== idx)
+                                )
+                              }
+                              style={{
+                                padding: "3px 8px",
+                                borderRadius: 5,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#b91c1c",
+                                fontSize: 11.5,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
