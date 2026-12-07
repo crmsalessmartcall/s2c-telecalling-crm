@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { supabaseConfig } from "@/lib/supabaseConfig";
 import * as supabaseServerModule from "@/lib/supabaseServer";
 import { isOfficialEmail } from "@/lib/hierarchy";
 
@@ -7,9 +8,10 @@ export const dynamic = "force-dynamic";
 
 function getSupabaseUrl() {
   return String(
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    supabaseConfig?.url ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
       process.env.SUPABASE_URL ||
-      "https://yabrgtrerjyzahmswbzw.supabase.co"
+      ""
   ).trim();
 }
 
@@ -17,6 +19,7 @@ function getAnonKey() {
   return String(
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       process.env.SUPABASE_ANON_KEY ||
+      supabaseConfig?.publishableKey ||
       process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       process.env.SUPABASE_PUBLISHABLE_KEY ||
       ""
@@ -25,8 +28,10 @@ function getAnonKey() {
 
 function getServiceKey() {
   return String(
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    supabaseConfig?.secretKey ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
       process.env.SUPABASE_SERVICE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
       ""
   ).trim();
 }
@@ -62,7 +67,7 @@ function formatConfigError(errMessage = "", context = "") {
   const raw = String(errMessage || "").trim();
   const lower = raw.toLowerCase();
   if (lower.includes("invalid api key") || lower.includes("jwt")) {
-    return `Supabase rejected the key${context ? ` during ${context}` : ""} (${raw}). Check NEXT_PUBLIC_SUPABASE_ANON_KEY / NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SERVICE_ROLE_KEY in Vercel, then redeploy.`;
+    return `Supabase rejected the key${context ? ` during ${context}` : ""} (${raw}). Check NEXT_PUBLIC_SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in Vercel for project yabrgtrerjyzahmswbzw, then redeploy.`;
   }
   return raw || "Signup service configuration error.";
 }
