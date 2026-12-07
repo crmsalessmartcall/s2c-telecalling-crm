@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 
 function getAdminSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -8,6 +9,10 @@ function getAdminSupabase() {
   return createClient(url, serviceKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
+}
+
+function normalizeRole(role) {
+  return String(role || "").trim().toLowerCase();
 }
 
 async function getCallerProfile(req, supabase) {
@@ -32,6 +37,26 @@ async function getCallerProfile(req, supabase) {
   return { profile };
 }
 
+async function isUserInCallerSubordinateHierarchy(
+  supabase,
+  tenantId,
+  callerId,
+  targetUserId
+) {
+  if (!callerId || !targetUserId) return false;
+  if (String(callerId) === String(targetUserId)) return true;
+
+  let query = supabase.from("profiles").select("id, reports_to");
+  if (tenantId) {
+    query = query.eq("tenant_id", tenantId);
+  }
+  const { data: profiles, error } = await query;
+  if (error) return false;
+
+  const descendants = getDescendantUserIds(profiles || [], callerId);
+  return descendants.has(String(targetUserId));
+}
+
 export async function GET(req) {
   const supabase = getAdminSupabase();
   if (!supabase) {
@@ -43,12 +68,13 @@ export async function GET(req) {
     return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
 
+  const role = normalizeRole(caller.profile.role);
   const { searchParams } = new URL(req.url);
   const projectId = searchParams.get("project_id") || searchParams.get("campaign_id") || "";
   const requestedTenantId = searchParams.get("tenant_id") || "";
 
   const targetTenantId =
-    caller.profile.role === "super_admin"
+    role === "super_admin"
       ? requestedTenantId || null
       : caller.profile.tenant_id || null;
 
@@ -81,6 +107,7 @@ export async function POST(req) {
     return NextResponse.json({ error: caller.error }, { status: caller.status });
   }
 
+  const role = normalizeRole(caller.profile.role);
   const canManage = [
     "super_admin",
     "admin",
@@ -88,7 +115,8 @@ export async function POST(req) {
     "manager",
     "supervisor",
     "team_leader",
-  ].includes(caller.profile.role);
+    "team_lead",
+  ].includes(role);
 
   if (!canManage) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -106,7 +134,7 @@ export async function POST(req) {
   }
 
   let tenantId =
-    caller.profile.role === "super_admin"
+    role === "super_admin"
       ? body.tenant_id || null
       : caller.profile.tenant_id || null;
 
@@ -117,6 +145,21 @@ export async function POST(req) {
       .eq("id", projectId)
       .maybeSingle();
     tenantId = proj?.tenant_id || null;
+  }
+
+  if (!HIERARCHY_ADMIN_ROLES.has(role)) {
+    const allowedSubordinate = await isUserInCallerSubordinateHierarchy(
+      supabase,
+      tenantId,
+      caller.profile.id,
+      userId
+    );
+    if (!allowedSubordinate) {
+      return NextResponse.json(
+        { error: "You can only assign team members below you in your hierarchy" },
+        { status: 403 }
+      );
+    }
   }
 
   const payload = {
@@ -150,9 +193,10 @@ export async function DELETE(req) {
 
   const caller = await getCallerProfile(req, supabase);
   if (caller.error) {
-    return NextResponse.json({ error: caller.error }, { status: 401 });
+    return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
   }
 
+  const role = normalizeRole(caller.profile.role);
   const canManage = [
     "super_admin",
     "admin",
@@ -160,7 +204,8 @@ export async function DELETE(req) {
     "manager",
     "supervisor",
     "team_leader",
-  ].includes(caller.profile.role);
+    "team_lead",
+  ].includes(role);
 
   if (!canManage) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -180,6 +225,26 @@ export async function DELETE(req) {
       { error: "project_id and user_id are required" },
       { status: 400 }
     );
+  }
+
+  if (!HIERARCHY_ADMIN_ROLES.has(role)) {
+    const tenantId =
+      role === "super_admin"
+        ? searchParams.get("tenant_id") || body.tenant_id || null
+        : caller.profile.tenant_id || null;
+
+    const allowedSubordinate = await isUserInCallerSubordinateHierarchy(
+      supabase,
+      tenantId,
+      caller.profile.id,
+      userId
+    );
+    if (!allowedSubordinate) {
+      return NextResponse.json(
+        { error: "You can only remove team members below you in your hierarchy" },
+        { status: 403 }
+      );
+    }
   }
 
   const { error } = await supabase
