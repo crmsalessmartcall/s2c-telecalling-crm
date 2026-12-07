@@ -60,7 +60,8 @@ async function sendWelcomeCredentialsEmail({
   password,
   loginUrl,
 }) {
-  const safeLoginUrl = clean(loginUrl) || "https://s2c-telecalling-crm.vercel.app/";
+  const safeLoginUrl =
+    clean(loginUrl) || "https://s2c-telecalling-crm.vercel.app/";
   const subject = `Welcome to ${companyName} — Your Telecalling CRM Login Credentials`;
   const textBody = [
     `Hello ${adminName},`,
@@ -88,8 +89,9 @@ async function sendWelcomeCredentialsEmail({
     </div>
   `;
 
-  // Option 1: Brevo API (BREVO_API_KEY)
-  const brevoKey = clean(process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || "");
+  const brevoKey = clean(
+    process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
+  );
   const senderEmail = clean(
     process.env.BREVO_SENDER_EMAIL ||
       process.env.SMTP_FROM ||
@@ -126,7 +128,6 @@ async function sendWelcomeCredentialsEmail({
     };
   }
 
-  // Option 2: Resend API (RESEND_API_KEY)
   const resendKey = clean(process.env.RESEND_API_KEY || "");
   if (resendKey) {
     const resp = await fetch("https://api.resend.com/emails", {
@@ -254,6 +255,34 @@ async function insertTenantResilient(supabase, payloadWithTrialDates) {
   );
 }
 
+async function upsertProfileResilient(supabase, profilePayload) {
+  const firstTry = await supabase
+    .from("profiles")
+    .upsert(profilePayload, { onConflict: "id" });
+
+  if (!firstTry.error) return;
+
+  if (isMissingColumnError(firstTry.error?.message)) {
+    const { status: _ignoredStatus, ...withoutStatus } = profilePayload;
+    const secondTry = await supabase
+      .from("profiles")
+      .upsert(withoutStatus, { onConflict: "id" });
+    if (!secondTry.error) return;
+
+    const { is_active: _ignoredActive, ...minimalPayload } = withoutStatus;
+    const thirdTry = await supabase
+      .from("profiles")
+      .upsert(minimalPayload, { onConflict: "id" });
+    if (!thirdTry.error) return;
+
+    throw new Error(
+      thirdTry.error?.message || "Failed to create admin profile."
+    );
+  }
+
+  throw new Error(firstTry.error?.message || "Failed to create admin profile.");
+}
+
 async function provisionVerifiedTenantAdmin(
   supabase,
   authUser,
@@ -305,39 +334,33 @@ async function provisionVerifiedTenantAdmin(
     trial_ends_at: trialEndsAt.toISOString(),
   });
 
-  await supabase.from("license_periods").insert({
-    tenant_id: tenant.id,
-    seat_count: trialSeats,
-    starts_at: now.toISOString(),
-    ends_at: trialEndsAt.toISOString(),
-    reason: "15-day free trial upon verified admin signup",
-  });
+  await supabase
+    .from("license_periods")
+    .insert({
+      tenant_id: tenant.id,
+      seat_count: trialSeats,
+      starts_at: now.toISOString(),
+      ends_at: trialEndsAt.toISOString(),
+      reason: "15-day free trial upon verified admin signup",
+    })
+    .catch(() => {});
 
   const userCode = email
     .split("@")[0]
     .replace(/[^a-zA-Z0-9_]/g, "_")
     .slice(0, 32);
 
-  const { error: profErr } = await supabase.from("profiles").upsert(
-    {
-      id: authUser.id,
-      user_id: userCode || `admin_${authUser.id.slice(0, 8)}`,
-      full_name: adminName,
-      email,
-      role: "tenant_admin",
-      tenant_id: tenant.id,
-      status: "active",
-      is_active: true,
-      telephony_type: "mobile",
-    },
-    { onConflict: "id" }
-  );
+  await upsertProfileResilient(supabase, {
+    id: authUser.id,
+    user_id: userCode || `admin_${authUser.id.slice(0, 8)}`,
+    full_name: adminName,
+    email,
+    role: "tenant_admin",
+    tenant_id: tenant.id,
+    is_active: true,
+    telephony_type: "mobile",
+  });
 
-  if (profErr) {
-    throw new Error(profErr.message || "Failed to create admin profile.");
-  }
-
-  // Clear pending_password from user_metadata once provisioned
   if (meta.pending_password && supabase?.auth?.admin?.updateUserById) {
     await supabase.auth.admin
       .updateUserById(authUser.id, {
