@@ -224,7 +224,7 @@ export function resolveVisibleTabsForProfile(prof) {
 }
 
 function isArchivedStatus(status) {
-  return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
+  return ARCHIVED_STATUSES.includes(String(status || "active").trim().toLowerCase());
 }
 
 function dedupeById(items = []) {
@@ -407,39 +407,51 @@ export default function HomePage() {
 
   const hierarchyOnlyTeamUsers = useMemo(() => {
     if (!profile?.id) return [];
-    if (ADMIN_ROLES.has(profile.role)) return teamUsers || [];
+    if (ADMIN_ROLES.has(String(profile.role || "").toLowerCase())) {
+      return teamUsers || [];
+    }
     return (teamUsers || []).filter((u) =>
       hierarchyUserIds.has(String(u.id))
     );
   }, [profile, teamUsers, hierarchyUserIds]);
 
   const memberCampaignIdsForUser = useMemo(() => {
-    if (!profile?.id || ADMIN_ROLES.has(profile.role)) return null;
+    if (!profile?.id || ADMIN_ROLES.has(String(profile.role || "").toLowerCase())) {
+      return null;
+    }
+    const allowedUserIds = new Set([
+      String(profile.id),
+      ...Array.from(hierarchyUserIds || []).map(String),
+    ]);
+
     const ids = new Set(
       (campaignMembers || [])
-        .filter((m) => hierarchyUserIds.has(String(m.user_id)))
+        .filter((m) => allowedUserIds.has(String(m.user_id)))
         .map((m) => String(m.project_id || m.campaign_id))
         .filter(Boolean)
     );
+
     for (const l of leads || []) {
       if (
         l.assigned_to &&
-        hierarchyUserIds.has(String(l.assigned_to)) &&
+        allowedUserIds.has(String(l.assigned_to)) &&
         l.project_id
       ) {
         ids.add(String(l.project_id));
       }
     }
+
     return ids;
   }, [profile, campaignMembers, leads, hierarchyUserIds]);
 
   const visibleAllProjects = useMemo(() => {
     const base = dedupeById(allProjects || []).map((p) => ({
       ...p,
+      status: String(p?.status || "active").trim().toLowerCase(),
       hide_phone_numbers: Boolean(p?.hide_phone_numbers),
     }));
     if (!profile?.id) return [];
-    if (ADMIN_ROLES.has(profile.role)) {
+    if (ADMIN_ROLES.has(String(profile.role || "").toLowerCase())) {
       return base;
     }
     if (!memberCampaignIdsForUser || memberCampaignIdsForUser.size === 0) {
@@ -477,7 +489,9 @@ export default function HomePage() {
   const scopedLeads = useMemo(() => {
     if (isProvisioning) return [];
     const uniqueLeads = dedupeById(leads || []);
-    if (!profile?.id || ADMIN_ROLES.has(profile.role)) return uniqueLeads;
+    if (!profile?.id || ADMIN_ROLES.has(String(profile.role || "").toLowerCase())) {
+      return uniqueLeads;
+    }
     if (String(profile.role || "").trim().toLowerCase() === "agent") {
       return uniqueLeads.filter(
         (l) => l.assigned_to && String(l.assigned_to) === String(profile.id)
@@ -572,6 +586,35 @@ export default function HomePage() {
     const idSet = new Set((ids || []).map(String));
     if (idSet.size === 0) return;
     setLeads((prev) => (prev || []).filter((item) => !idSet.has(String(item.id))));
+  }, []);
+
+  const handlePatchProject = useCallback((projectId, patch = {}) => {
+    if (!projectId) return;
+    setAllProjects((prev) =>
+      (prev || []).map((p) =>
+        String(p.id) === String(projectId)
+          ? {
+              ...p,
+              ...patch,
+              status: patch.status
+                ? String(patch.status).trim().toLowerCase()
+                : String(p.status || "active").trim().toLowerCase(),
+            }
+          : p
+      )
+    );
+  }, []);
+
+  const handleDeleteProjectLocal = useCallback((projectId) => {
+    if (!projectId) return;
+    setAllProjects((prev) =>
+      (prev || []).filter((p) => String(p.id) !== String(projectId))
+    );
+    setProjectsCountAll((prev) => Math.max(0, Number(prev || 0) - 1));
+    if (String(selectedProjectIdRef.current) === String(projectId)) {
+      selectedProjectIdRef.current = "";
+      setSelectedProjectId("");
+    }
   }, []);
 
   const syncProfileAndTeam = useCallback(async (token) => {
@@ -903,10 +946,12 @@ export default function HomePage() {
           (role === "super_admin" || isProv
             ? loadedTenants[0]?.id || ""
             : "");
-        const pUrl =
-          (role === "super_admin" || isProv || globalUser) && effectiveScope
-            ? `/api/projects?tenant_id=${encodeURIComponent(effectiveScope)}`
-            : "/api/projects";
+        const pParams = new URLSearchParams();
+        pParams.set("include_archived", "1");
+        if ((role === "super_admin" || isProv || globalUser) && effectiveScope) {
+          pParams.set("tenant_id", effectiveScope);
+        }
+        const pUrl = `/api/projects?${pParams.toString()}`;
         const pRes = await safeJsonFetch(pUrl, {
           cache: "no-store",
           headers: { Authorization: `Bearer ${token}` },
@@ -914,6 +959,7 @@ export default function HomePage() {
         if (pRes.ok) {
           const allProj = dedupeById(pRes.data?.projects || []).map((p) => ({
             ...p,
+            status: String(p?.status || "active").trim().toLowerCase(),
             hide_phone_numbers: Boolean(p?.hide_phone_numbers),
           }));
           setProjectsCountAll(allProj.length);
@@ -1546,13 +1592,22 @@ export default function HomePage() {
             onChangeTenantScope={async (nextTenant) => {
               selectedTenantScopeRef.current = nextTenant;
               setSelectedTenantScope(nextTenant);
-              await loadRoleData(sessionRef.current || session, profileRef.current || profile, nextTenant);
+              await loadRoleData(
+                sessionRef.current || session,
+                profileRef.current || profile,
+                nextTenant
+              );
             }}
             teamUsers={teamUsers}
             globalStaffUsers={globalStaffUsers}
             licenseSummary={licenseSummaryForSection}
             licenseHistory={tenantLicenseHistory}
-            onReload={() => loadRoleData(sessionRef.current || session, profileRef.current || profile)}
+            onReload={() =>
+              loadRoleData(
+                sessionRef.current || session,
+                profileRef.current || profile
+              )
+            }
             onNotify={setStatusMessage}
           />
         )}
@@ -1570,7 +1625,11 @@ export default function HomePage() {
           onChangeTenantScope={async (nextTenant) => {
             selectedTenantScopeRef.current = nextTenant;
             setSelectedTenantScope(nextTenant);
-            await loadRoleData(sessionRef.current || session, profileRef.current || profile, nextTenant);
+            await loadRoleData(
+              sessionRef.current || session,
+              profileRef.current || profile,
+              nextTenant
+            );
           }}
           activeProjects={activeProjects}
           allProjects={visibleAllProjects}
@@ -1601,9 +1660,16 @@ export default function HomePage() {
           callLogs={scopedCallLogs}
           initialCallLead={followUpSingleLeadRequest}
           onClearInitialCallLead={() => setFollowUpSingleLeadRequest(null)}
-          onReloadAll={() => loadRoleData(sessionRef.current || session, profileRef.current || profile)}
+          onReloadAll={() =>
+            loadRoleData(
+              sessionRef.current || session,
+              profileRef.current || profile
+            )
+          }
           onNotify={setStatusMessage}
           onDialLead={handleDialLeadWithAutoAssign}
+          onPatchProject={handlePatchProject}
+          onDeleteProjectLocal={handleDeleteProjectLocal}
           onPatchLeads={patchLocalLeads}
           onDeleteLeads={deleteLocalLeads}
           downloadLeadCsvSample={downloadLeadCsvSample}
@@ -1626,7 +1692,12 @@ export default function HomePage() {
             callFields={callFields}
             initialCallLead={followUpSingleLeadRequest}
             onClearInitialCallLead={() => setFollowUpSingleLeadRequest(null)}
-            onReload={() => loadRoleData(sessionRef.current || session, profileRef.current || profile)}
+            onReload={() =>
+              loadRoleData(
+                sessionRef.current || session,
+                profileRef.current || profile
+              )
+            }
             onNotify={setStatusMessage}
             onDialLead={handleDialLeadWithAutoAssign}
             onPatchLeads={patchLocalLeads}
@@ -1647,7 +1718,12 @@ export default function HomePage() {
           dispositions={dispositions}
           forms={forms}
           callFields={callFields}
-          onReload={() => loadRoleData(sessionRef.current || session, profileRef.current || profile)}
+          onReload={() =>
+            loadRoleData(
+              sessionRef.current || session,
+              profileRef.current || profile
+            )
+          }
           onNotify={setStatusMessage}
           onDialLead={handleDialLeadWithAutoAssign}
           onPatchLeads={patchLocalLeads}
@@ -1670,7 +1746,12 @@ export default function HomePage() {
           callLogs={scopedCallLogs}
           initialDialLead={dialLeadRequest}
           onClearInitialDialLead={() => setDialLeadRequest(null)}
-          onReload={() => loadRoleData(sessionRef.current || session, profileRef.current || profile)}
+          onReload={() =>
+            loadRoleData(
+              sessionRef.current || session,
+              profileRef.current || profile
+            )
+          }
           onNotify={setStatusMessage}
           onPatchLeads={patchLocalLeads}
           onDeleteLeads={deleteLocalLeads}
