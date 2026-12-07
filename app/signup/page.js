@@ -11,7 +11,8 @@ const DEFAULT_RESEND_COOLDOWN_SEC = 60;
 
 function extractWaitSeconds(message = "") {
   const text = String(message || "");
-  const secMatch = text.match(/after\s+(\d+)\s*sec/i) || text.match(/(\d+)\s*sec/i);
+  const secMatch =
+    text.match(/after\s+(\d+)\s*sec/i) || text.match(/(\d+)\s*sec/i);
   if (secMatch?.[1]) return Math.max(1, Number(secMatch[1]));
   const minMatch = text.match(/(\d+)\s*min/i);
   if (minMatch?.[1]) return Math.max(1, Number(minMatch[1]) * 60);
