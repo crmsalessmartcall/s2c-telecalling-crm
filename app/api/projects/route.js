@@ -284,7 +284,7 @@ export async function GET(req) {
       filteredProjects = filteredProjects.filter(
         (p) => !isArchivedStatus(p.status)
       );
-    } else if (includeArchivedParam !== "true") {
+    } else if (includeArchivedParam !== "true" && statusFilter !== "all") {
       filteredProjects = filteredProjects.filter(
         (p) => !isArchivedStatus(p.status)
       );
@@ -393,7 +393,6 @@ export async function POST(req) {
 
     const createdProject = normalizeProjectRow(insertRes.data);
 
-    // Apply global defaults only for brand-new campaigns (never for copied campaigns or existing campaigns)
     if (!isCopiedCampaign) {
       await seedNewCampaignDefaults(
         supabase,
@@ -584,7 +583,7 @@ export async function DELETE(req) {
     if (caller?.error) {
       return NextResponse.json(
         { error: caller.error },
-        { status: caller.status || 401 }
+        { status: 401 }
       );
     }
 
