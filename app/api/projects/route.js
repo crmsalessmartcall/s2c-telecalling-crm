@@ -6,6 +6,16 @@ import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
 export const dynamic = "force-dynamic";
 
 const FULL_ADMIN_ROLES = new Set(["super_admin", "tenant_admin", "admin"]);
+const CREATE_CAMPAIGN_ROLES = new Set([
+  "super_admin",
+  "tenant_admin",
+  "admin",
+  "manager",
+  "supervisor",
+  "team_leader",
+  "team_lead",
+  "provisioning",
+]);
 const ARCHIVE_ROLES = new Set([
   "super_admin",
   "tenant_admin",
@@ -13,6 +23,7 @@ const ARCHIVE_ROLES = new Set([
   "manager",
   "supervisor",
   "team_leader",
+  "team_lead",
 ]);
 const ARCHIVED_STATUSES = [
   "inactive",
@@ -79,6 +90,49 @@ async function safeInsertRows(supabase, table, rows) {
       delete copy[badCol];
       return copy;
     });
+  }
+}
+
+async function ensureCreatorCampaignMember(supabase, projectId, userId, tenantId) {
+  if (!supabase || !projectId || !userId) return;
+
+  const baseRow = {
+    user_id: userId,
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+  };
+
+  const candidates = [
+    { ...baseRow, project_id: projectId, campaign_id: projectId },
+    { ...baseRow, project_id: projectId },
+    { ...baseRow, campaign_id: projectId },
+  ];
+
+  for (const row of candidates) {
+    const conflictTarget =
+      "project_id" in row && "campaign_id" in row
+        ? "project_id,user_id"
+        : "project_id" in row
+        ? "project_id,user_id"
+        : "campaign_id,user_id";
+
+    const { error } = await supabase
+      .from("campaign_members")
+      .upsert(row, { onConflict: conflictTarget });
+
+    if (!error) return;
+
+    const { error: insertErr } = await supabase
+      .from("campaign_members")
+      .insert(row);
+    if (!insertErr) return;
+
+    if (
+      !isSchemaColumnError(error, "project_id") &&
+      !isSchemaColumnError(error, "campaign_id") &&
+      !isSchemaColumnError(error, "tenant_id")
+    ) {
+      return;
+    }
   }
 }
 
@@ -170,7 +224,7 @@ async function getVisibleProjectIdsForHierarchy(
         .from("profiles")
         .select("id, reports_to")
         .eq("tenant_id", tenantId),
-      supabase.from("campaign_members").select("project_id, user_id"),
+      supabase.from("campaign_members").select("*"),
       supabase
         .from("leads")
         .select("project_id, assigned_to")
@@ -181,8 +235,9 @@ async function getVisibleProjectIdsForHierarchy(
   const visibleProjectIds = new Set();
 
   for (const m of members || []) {
-    if (m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id))) {
-      visibleProjectIds.add(String(m.project_id));
+    const projId = m?.project_id || m?.campaign_id;
+    if (projId && m?.user_id && allowedUserIds.has(String(m.user_id))) {
+      visibleProjectIds.add(String(projId));
     }
   }
   for (const l of assignedLeads || []) {
@@ -284,7 +339,11 @@ export async function GET(req) {
       filteredProjects = filteredProjects.filter(
         (p) => !isArchivedStatus(p.status)
       );
-    } else if (includeArchivedParam !== "true" && statusFilter !== "all") {
+    } else if (
+      includeArchivedParam !== "true" &&
+      includeArchivedParam !== "1" &&
+      statusFilter !== "all"
+    ) {
       filteredProjects = filteredProjects.filter(
         (p) => !isArchivedStatus(p.status)
       );
@@ -321,9 +380,12 @@ export async function POST(req) {
     }
 
     const role = normalizeRole(caller?.profile?.role);
-    if (!FULL_ADMIN_ROLES.has(role)) {
+    if (!CREATE_CAMPAIGN_ROLES.has(role)) {
       return NextResponse.json(
-        { error: "Only admin can create campaigns" },
+        {
+          error:
+            "Only admin, manager, supervisor, or team leader can create campaigns",
+        },
         { status: 403 }
       );
     }
@@ -393,6 +455,16 @@ export async function POST(req) {
 
     const createdProject = normalizeProjectRow(insertRes.data);
 
+    // Ensure creator (including supervisor / team_leader) has default campaign membership
+    if (createdProject?.id && caller?.profile?.id) {
+      await ensureCreatorCampaignMember(
+        supabase,
+        createdProject.id,
+        caller.profile.id,
+        tenantId
+      );
+    }
+
     if (!isCopiedCampaign) {
       await seedNewCampaignDefaults(
         supabase,
@@ -402,7 +474,10 @@ export async function POST(req) {
       );
     }
 
-    return NextResponse.json({ project: createdProject }, { status: 201 });
+    return NextResponse.json(
+      { project: createdProject, id: createdProject.id },
+      { status: 201 }
+    );
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Server error" },
@@ -485,7 +560,12 @@ export async function PATCH(req) {
         existing.tenant_id,
         caller.profile
       );
-      if (!allowedProjectIds || !allowedProjectIds.has(String(projectId))) {
+      const isCreator =
+        String(existing.created_by || "") === String(caller.profile.id);
+      if (
+        !isCreator &&
+        (!allowedProjectIds || !allowedProjectIds.has(String(projectId)))
+      ) {
         return NextResponse.json(
           { error: "You are not assigned to this campaign or its team" },
           { status: 403 }
@@ -510,7 +590,7 @@ export async function PATCH(req) {
       updates.status = "active";
     }
 
-    if (HIERARCHY_ADMIN_ROLES.has(role)) {
+    if (HIERARCHY_ADMIN_ROLES.has(role) || ARCHIVE_ROLES.has(role)) {
       if (typeof body.name === "string" && body.name.trim()) {
         updates.name = body.name.trim();
       }
@@ -583,14 +663,14 @@ export async function DELETE(req) {
     if (caller?.error) {
       return NextResponse.json(
         { error: caller.error },
-        { status: 401 }
+        { status: caller.status || 401 }
       );
     }
 
     const role = normalizeRole(caller?.profile?.role);
-    if (!["super_admin", "tenant_admin"].includes(role)) {
+    if (!FULL_ADMIN_ROLES.has(role)) {
       return NextResponse.json(
-        { error: "Only Tenant Admin or Super Admin can delete campaigns" },
+        { error: "Only admin can delete campaigns" },
         { status: 403 }
       );
     }
