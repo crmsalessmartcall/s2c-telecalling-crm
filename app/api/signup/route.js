@@ -33,21 +33,48 @@ function getAnonOrPublishableKey() {
 function getAnonSupabase() {
   const url = getSupabaseUrl();
   const key = getAnonOrPublishableKey();
-  if (!url || !key) {
-    return null;
-  }
+  if (!url || !key) return null;
   return createClient(url, key, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 }
 
-function formatSignupError(message = "", step = "") {
-  const raw = clean(message);
-  const lower = raw.toLowerCase();
-  if (lower.includes("invalid api key") || lower.includes("jwt")) {
-    return `Supabase rejected the key${step ? ` during ${step}` : ""} (${raw}). Verify NEXT_PUBLIC_SUPABASE_ANON_KEY / NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in Vercel for ${getSupabaseUrl() || "your Supabase project"}, then redeploy.`;
+function isKeyError(message = "") {
+  const lower = String(message || "").toLowerCase();
+  return lower.includes("invalid api key") || lower.includes("jwt");
+}
+
+async function createUnconfirmedAuthUserViaAdmin(
+  adminSupabase,
+  { email, password, companyName, adminName, emailRedirectTo }
+) {
+  const { error: createErr } = await adminSupabase.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: false,
+    user_metadata: {
+      company_name: companyName,
+      full_name: adminName,
+      role: "tenant_admin",
+      pending_tenant_provisioning: true,
+    },
+  });
+
+  if (createErr && !/already/i.test(createErr.message || "")) {
+    throw new Error(createErr.message);
   }
-  return raw || "Signup failed.";
+
+  if (adminSupabase?.auth?.admin?.generateLink) {
+    const { error: linkErr } = await adminSupabase.auth.admin.generateLink({
+      type: "signup",
+      email,
+      password,
+      options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
+    });
+    if (linkErr) {
+      throw new Error(linkErr.message);
+    }
+  }
 }
 
 async function findAuthUserByEmail(supabase, email) {
@@ -59,9 +86,7 @@ async function findAuthUserByEmail(supabase, email) {
       page,
       perPage,
     });
-    if (error) {
-      throw new Error(formatSignupError(error.message, "auth.admin.listUsers"));
-    }
+    if (error) return null;
     const users = data?.users || [];
     const match = users.find(
       (u) => clean(u.email).toLowerCase() === normalized
@@ -197,7 +222,7 @@ export async function GET(req) {
     });
   } catch (err) {
     return NextResponse.json(
-      { error: formatSignupError(err?.message, "GET /api/signup") },
+      { error: err?.message || "Failed to check verification status." },
       { status: 500 }
     );
   }
@@ -208,7 +233,6 @@ export async function POST(req) {
     const supabase = getServiceSupabase();
     const body = await req.json().catch(() => ({}));
 
-    // Step B: User clicked "I Have Verified My Email" -> check confirmation & provision tenant
     if (body.action === "check_and_provision") {
       const targetEmail = clean(body.email).toLowerCase();
       if (!targetEmail) {
@@ -254,7 +278,6 @@ export async function POST(req) {
       });
     }
 
-    // Step A: Initial signup request -> validate & send verification email ONLY
     const companyName = clean(body.company_name || body.tenant_name || "");
     const adminName = clean(body.admin_name || body.full_name || "");
     const adminEmail = clean(body.admin_email || body.email || "").toLowerCase();
@@ -300,6 +323,8 @@ export async function POST(req) {
     }
 
     const anonSupabase = getAnonSupabase();
+    let usedAdminFallback = false;
+
     if (anonSupabase) {
       const { error: signUpErr } = await anonSupabase.auth.signUp({
         email: adminEmail,
@@ -316,46 +341,28 @@ export async function POST(req) {
       });
 
       if (signUpErr && !/already registered/i.test(signUpErr.message || "")) {
-        return NextResponse.json(
-          { error: formatSignupError(signUpErr.message, "auth.signUp") },
-          { status: 400 }
-        );
+        if (isKeyError(signUpErr.message)) {
+          await createUnconfirmedAuthUserViaAdmin(supabase, {
+            email: adminEmail,
+            password: adminPassword,
+            companyName,
+            adminName,
+            emailRedirectTo,
+          });
+          usedAdminFallback = true;
+        } else {
+          return NextResponse.json({ error: signUpErr.message }, { status: 400 });
+        }
       }
     } else {
-      const { error: createErr } = await supabase.auth.admin.createUser({
+      await createUnconfirmedAuthUserViaAdmin(supabase, {
         email: adminEmail,
         password: adminPassword,
-        email_confirm: false,
-        user_metadata: {
-          company_name: companyName,
-          full_name: adminName,
-          role: "tenant_admin",
-          pending_tenant_provisioning: true,
-        },
+        companyName,
+        adminName,
+        emailRedirectTo,
       });
-      if (createErr && !/already/i.test(createErr.message || "")) {
-        return NextResponse.json(
-          {
-            error: formatSignupError(createErr.message, "auth.admin.createUser"),
-          },
-          { status: 400 }
-        );
-      }
-
-      const { error: inviteErr } = await supabase.auth.admin.generateLink({
-        type: "signup",
-        email: adminEmail,
-        password: adminPassword,
-        options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
-      });
-      if (inviteErr) {
-        return NextResponse.json(
-          {
-            error: formatSignupError(inviteErr.message, "auth.admin.generateLink"),
-          },
-          { status: 400 }
-        );
-      }
+      usedAdminFallback = true;
     }
 
     return NextResponse.json(
@@ -363,6 +370,7 @@ export async function POST(req) {
         ok: true,
         requires_email_verification: true,
         tenant_created: false,
+        used_admin_fallback: usedAdminFallback,
         pending_signup: {
           company_name: companyName,
           admin_name: adminName,
@@ -376,7 +384,7 @@ export async function POST(req) {
     );
   } catch (err) {
     return NextResponse.json(
-      { error: formatSignupError(err?.message || "Signup failed.", "POST /api/signup") },
+      { error: err?.message || "Signup failed." },
       { status: 500 }
     );
   }
