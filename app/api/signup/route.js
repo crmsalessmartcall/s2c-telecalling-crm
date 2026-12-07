@@ -53,6 +53,47 @@ function isMissingColumnError(message = "") {
   );
 }
 
+async function sendViaBrevoSmtp({
+  host,
+  port,
+  user,
+  pass,
+  fromEmail,
+  fromName,
+  toEmail,
+  subject,
+  text,
+  html,
+}) {
+  try {
+    const mod = await import("nodemailer");
+    const nodemailer = mod?.default || mod;
+    if (!nodemailer?.createTransport) return null;
+
+    const transporter = nodemailer.createTransport({
+      host,
+      port: Number(port) || 587,
+      secure: Number(port) === 465,
+      auth: { user, pass },
+    });
+
+    await transporter.sendMail({
+      from: `${fromName} <${fromEmail}>`,
+      to: toEmail,
+      subject,
+      text,
+      html,
+    });
+    return { sent: true, provider: "brevo-smtp" };
+  } catch (err) {
+    return {
+      sent: false,
+      provider: "brevo-smtp",
+      reason: err?.message || "SMTP send failed",
+    };
+  }
+}
+
 async function sendWelcomeCredentialsEmail({
   toEmail,
   adminName,
@@ -89,25 +130,30 @@ async function sendWelcomeCredentialsEmail({
     </div>
   `;
 
-  const brevoKey = clean(
-    process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
+  const senderName = clean(
+    process.env.BREVO_SENDER_NAME ||
+      process.env.SMTP_FROM_NAME ||
+      "S2C Telecalling CRM"
   );
   const senderEmail = clean(
     process.env.BREVO_SENDER_EMAIL ||
       process.env.SMTP_FROM ||
       process.env.SENDER_EMAIL ||
-      "no-reply@s2c-telecalling-crm.vercel.app"
-  );
-  const senderName = clean(
-    process.env.BREVO_SENDER_NAME || "S2C Telecalling CRM"
+      process.env.BREVO_SMTP_USER ||
+      process.env.SMTP_USER ||
+      "c5d815001@smtp-brevo.com"
   );
 
-  if (brevoKey) {
+  // 1. Brevo HTTP API if API key is provided
+  const brevoApiKey = clean(
+    process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
+  );
+  if (brevoApiKey) {
     const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "api-key": brevoKey,
+        "api-key": brevoApiKey,
       },
       body: JSON.stringify({
         sender: { name: senderName, email: senderEmail },
@@ -118,49 +164,46 @@ async function sendWelcomeCredentialsEmail({
       }),
     });
     if (resp.ok) {
-      return { sent: true, provider: "brevo" };
+      return { sent: true, provider: "brevo-api" };
     }
-    const errText = await resp.text().catch(() => "");
-    return {
-      sent: false,
-      provider: "brevo",
-      reason: errText || `Brevo HTTP ${resp.status}`,
-    };
   }
 
-  const resendKey = clean(process.env.RESEND_API_KEY || "");
-  if (resendKey) {
-    const resp = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${resendKey}`,
-      },
-      body: JSON.stringify({
-        from: `${senderName} <${senderEmail}>`,
-        to: [toEmail],
-        subject,
-        html: htmlBody,
-        text: textBody,
-      }),
+  // 2. Brevo SMTP via nodemailer if SMTP credentials are provided
+  const smtpHost = clean(
+    process.env.BREVO_SMTP_HOST || process.env.SMTP_HOST || "smtp-relay.brevo.com"
+  );
+  const smtpPort = clean(
+    process.env.BREVO_SMTP_PORT || process.env.SMTP_PORT || "587"
+  );
+  const smtpUser = clean(
+    process.env.BREVO_SMTP_USER ||
+      process.env.SMTP_USER ||
+      "c5d815001@smtp-brevo.com"
+  );
+  const smtpPass = clean(
+    process.env.BREVO_SMTP_PASS ||
+      process.env.BREVO_SMTP_KEY ||
+      process.env.SMTP_PASS ||
+      ""
+  );
+
+  if (smtpHost && smtpUser && smtpPass) {
+    const smtpRes = await sendViaBrevoSmtp({
+      host: smtpHost,
+      port: smtpPort,
+      user: smtpUser,
+      pass: smtpPass,
+      fromEmail: senderEmail,
+      fromName: senderName,
+      toEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
     });
-    if (resp.ok) {
-      return { sent: true, provider: "resend" };
-    }
-    const errText = await resp.text().catch(() => "");
-    return {
-      sent: false,
-      provider: "resend",
-      reason: errText || `Resend HTTP ${resp.status}`,
-    };
+    if (smtpRes) return smtpRes;
   }
 
-  return {
-    sent: false,
-    provider: "none",
-    reason:
-      "Email provider API key (BREVO_API_KEY or RESEND_API_KEY) is not configured in environment variables.",
-  };
+  return { sent: false, provider: "none" };
 }
 
 async function createUnconfirmedAuthUserViaAdmin(
@@ -493,7 +536,6 @@ export async function POST(req) {
         login_url: loginUrl,
         username: provisioned.email,
         credentials_email_sent: Boolean(provisioned.emailResult?.sent),
-        credentials_email_info: provisioned.emailResult || null,
         message:
           "Thank you! Your email verification is completed and your workspace is ready. You can now proceed to sign in.",
       });
