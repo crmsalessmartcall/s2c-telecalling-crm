@@ -53,47 +53,6 @@ function isMissingColumnError(message = "") {
   );
 }
 
-async function sendViaBrevoSmtp({
-  host,
-  port,
-  user,
-  pass,
-  fromEmail,
-  fromName,
-  toEmail,
-  subject,
-  text,
-  html,
-}) {
-  try {
-    const mod = await import("nodemailer");
-    const nodemailer = mod?.default || mod;
-    if (!nodemailer?.createTransport) return null;
-
-    const transporter = nodemailer.createTransport({
-      host,
-      port: Number(port) || 587,
-      secure: Number(port) === 465,
-      auth: { user, pass },
-    });
-
-    await transporter.sendMail({
-      from: `${fromName} <${fromEmail}>`,
-      to: toEmail,
-      subject,
-      text,
-      html,
-    });
-    return { sent: true, provider: "brevo-smtp" };
-  } catch (err) {
-    return {
-      sent: false,
-      provider: "brevo-smtp",
-      reason: err?.message || "SMTP send failed",
-    };
-  }
-}
-
 async function sendWelcomeCredentialsEmail({
   toEmail,
   adminName,
@@ -141,66 +100,61 @@ async function sendWelcomeCredentialsEmail({
       process.env.SENDER_EMAIL ||
       process.env.BREVO_SMTP_USER ||
       process.env.SMTP_USER ||
-      "c5d815001@smtp-brevo.com"
+      "no-reply@s2c-telecalling-crm.vercel.app"
   );
 
-  // 1. Brevo HTTP API if API key is provided
+  // 1. Brevo HTTP API via fetch (no extra packages needed on Vercel)
   const brevoApiKey = clean(
     process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
   );
   if (brevoApiKey) {
-    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "api-key": brevoApiKey,
-      },
-      body: JSON.stringify({
-        sender: { name: senderName, email: senderEmail },
-        to: [{ email: toEmail, name: adminName }],
-        subject,
-        htmlContent: htmlBody,
-        textContent: textBody,
-      }),
-    });
-    if (resp.ok) {
-      return { sent: true, provider: "brevo-api" };
+    try {
+      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "api-key": brevoApiKey,
+        },
+        body: JSON.stringify({
+          sender: { name: senderName, email: senderEmail },
+          to: [{ email: toEmail, name: adminName }],
+          subject,
+          htmlContent: htmlBody,
+          textContent: textBody,
+        }),
+      });
+      if (resp.ok) {
+        return { sent: true, provider: "brevo-api" };
+      }
+    } catch {
+      // Ignore send failure
     }
   }
 
-  // 2. Brevo SMTP via nodemailer if SMTP credentials are provided
-  const smtpHost = clean(
-    process.env.BREVO_SMTP_HOST || process.env.SMTP_HOST || "smtp-relay.brevo.com"
-  );
-  const smtpPort = clean(
-    process.env.BREVO_SMTP_PORT || process.env.SMTP_PORT || "587"
-  );
-  const smtpUser = clean(
-    process.env.BREVO_SMTP_USER ||
-      process.env.SMTP_USER ||
-      "c5d815001@smtp-brevo.com"
-  );
-  const smtpPass = clean(
-    process.env.BREVO_SMTP_PASS ||
-      process.env.BREVO_SMTP_KEY ||
-      process.env.SMTP_PASS ||
-      ""
-  );
-
-  if (smtpHost && smtpUser && smtpPass) {
-    const smtpRes = await sendViaBrevoSmtp({
-      host: smtpHost,
-      port: smtpPort,
-      user: smtpUser,
-      pass: smtpPass,
-      fromEmail: senderEmail,
-      fromName: senderName,
-      toEmail,
-      subject,
-      text: textBody,
-      html: htmlBody,
-    });
-    if (smtpRes) return smtpRes;
+  // 2. Resend HTTP API via fetch (optional fallback)
+  const resendKey = clean(process.env.RESEND_API_KEY || "");
+  if (resendKey) {
+    try {
+      const resp = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${resendKey}`,
+        },
+        body: JSON.stringify({
+          from: `${senderName} <${senderEmail}>`,
+          to: [toEmail],
+          subject,
+          html: htmlBody,
+          text: textBody,
+        }),
+      });
+      if (resp.ok) {
+        return { sent: true, provider: "resend" };
+      }
+    } catch {
+      // Ignore send failure
+    }
   }
 
   return { sent: false, provider: "none" };
