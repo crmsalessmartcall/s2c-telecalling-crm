@@ -114,10 +114,11 @@ export default function SignupPage() {
     setInfoMsg("");
     setCheckingVerify(true);
     try {
-      const res = await safeJsonFetch("/api/auth/verify-admin", {
+      const res = await safeJsonFetch("/api/signup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          action: "check_and_provision",
           email: pendingSignup.admin_email,
           company_name: pendingSignup.company_name,
           admin_name: pendingSignup.admin_name,
