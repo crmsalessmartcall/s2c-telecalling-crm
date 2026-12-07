@@ -7,6 +7,16 @@ import { safeJsonFetch } from "@/lib/crmHelpers";
 import { isOfficialEmail } from "@/lib/hierarchy";
 
 const PENDING_STORAGE_KEY = "s2c_pending_trial_signup";
+const DEFAULT_RESEND_COOLDOWN_SEC = 60;
+
+function extractWaitSeconds(message = "") {
+  const text = String(message || "");
+  const secMatch = text.match(/after\s+(\d+)\s*sec/i) || text.match(/(\d+)\s*sec/i);
+  if (secMatch?.[1]) return Math.max(1, Number(secMatch[1]));
+  const minMatch = text.match(/(\d+)\s*min/i);
+  if (minMatch?.[1]) return Math.max(1, Number(minMatch[1]) * 60);
+  return 0;
+}
 
 export default function SignupPage() {
   const [companyName, setCompanyName] = useState("");
@@ -16,12 +26,21 @@ export default function SignupPage() {
 
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [checkingVerify, setCheckingVerify] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
   const [pendingSignup, setPendingSignup] = useState(null);
   const [completedSignup, setCompletedSignup] = useState(null);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   const runVerifyAndProvision = useCallback(async (signupData, silent = false) => {
     if (!signupData?.admin_email) return;
@@ -71,6 +90,7 @@ export default function SignupPage() {
           "Thank you! Verification is completed and you can now proceed to sign in.",
       });
       setPendingSignup(null);
+      setResendCooldown(0);
     } finally {
       setCheckingVerify(false);
     }
@@ -147,6 +167,7 @@ export default function SignupPage() {
         admin_password: adminPassword,
       };
       setPendingSignup(nextPending);
+      setResendCooldown(DEFAULT_RESEND_COOLDOWN_SEC);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(
           PENDING_STORAGE_KEY,
@@ -163,7 +184,7 @@ export default function SignupPage() {
   }
 
   async function handleResendVerification() {
-    if (!pendingSignup?.admin_email) return;
+    if (!pendingSignup?.admin_email || resendCooldown > 0 || resending) return;
     setErrorMsg("");
     setInfoMsg("");
     setResending(true);
@@ -186,9 +207,14 @@ export default function SignupPage() {
         },
       });
       if (error) {
+        const parsedSec = extractWaitSeconds(error.message);
+        if (parsedSec > 0) {
+          setResendCooldown(parsedSec);
+        }
         setErrorMsg(error.message);
         return;
       }
+      setResendCooldown(DEFAULT_RESEND_COOLDOWN_SEC);
       setInfoMsg(
         `Verification email resent to ${pendingSignup.admin_email}. Check Spam/Junk if needed.`
       );
@@ -204,6 +230,7 @@ export default function SignupPage() {
   function handleChangeEmailBeforeVerify() {
     setPendingSignup(null);
     setCompletedSignup(null);
+    setResendCooldown(0);
     setInfoMsg("");
     setErrorMsg("");
     if (typeof window !== "undefined") {
@@ -457,18 +484,26 @@ export default function SignupPage() {
 
                 <button
                   type="button"
-                  disabled={resending}
+                  disabled={resending || resendCooldown > 0}
                   onClick={handleResendVerification}
                   style={{
                     padding: "9px 14px",
                     borderRadius: 7,
                     border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
+                    background: resendCooldown > 0 ? "#e2e8f0" : "#f8fafc",
+                    color: resendCooldown > 0 ? "#64748b" : "#0f172a",
                     fontWeight: 600,
-                    cursor: "pointer",
+                    cursor:
+                      resending || resendCooldown > 0
+                        ? "not-allowed"
+                        : "pointer",
                   }}
                 >
-                  {resending ? "Resending..." : "Resend Verification Email"}
+                  {resending
+                    ? "Resending..."
+                    : resendCooldown > 0
+                    ? `Resend in ${resendCooldown}s`
+                    : "Resend Verification Email"}
                 </button>
 
                 <button
