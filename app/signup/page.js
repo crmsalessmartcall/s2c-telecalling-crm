@@ -580,6 +580,3 @@ export default function SignupPage() {
     </div>
   );
 }
-```[cite: 24]
-
-Would you like to test a signup flow next or check any other page or API route?
