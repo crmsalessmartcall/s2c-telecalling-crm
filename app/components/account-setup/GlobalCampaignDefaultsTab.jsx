@@ -68,6 +68,13 @@ export const DEFAULT_GLOBAL_SETTINGS = {
   ],
 };
 
+function parseCommaList(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export default function GlobalCampaignDefaultsTab({
   session,
   isSuperAdmin,
@@ -82,6 +89,7 @@ export default function GlobalCampaignDefaultsTab({
   const [newDispFollowUp, setNewDispFollowUp] = useState(false);
   const [newDispSecondary, setNewDispSecondary] = useState("");
   const [editingDispIndex, setEditingDispIndex] = useState(null);
+  const [editingDispSecondaryText, setEditingDispSecondaryText] = useState("");
 
   const [globalForms, setGlobalForms] = useState(DEFAULT_GLOBAL_SETTINGS.forms);
   const [newFormName, setNewFormName] = useState("");
@@ -89,6 +97,7 @@ export default function GlobalCampaignDefaultsTab({
   const [newFormFieldLabel, setNewFormFieldLabel] = useState("");
   const [newFormFieldType, setNewFormFieldType] = useState("text");
   const [editingFormIndex, setEditingFormIndex] = useState(null);
+  const [editingFormReasonsText, setEditingFormReasonsText] = useState("");
 
   const [globalWaTemplates, setGlobalWaTemplates] = useState(
     DEFAULT_GLOBAL_SETTINGS.whatsapp_templates
@@ -158,20 +167,69 @@ export default function GlobalCampaignDefaultsTab({
     }
   }, [isSuperAdmin, isActive, loadGlobalDefaults]);
 
+  function startEditingDisposition(idx) {
+    const target = globalDispositions[idx];
+    setEditingDispIndex(idx);
+    setEditingDispSecondaryText((target?.secondary_options || []).join(", "));
+  }
+
+  function finishEditingDisposition(idx) {
+    const parsedSecondary = parseCommaList(editingDispSecondaryText);
+    setGlobalDispositions((prev) =>
+      prev.map((row, i) =>
+        i === idx ? { ...row, secondary_options: parsedSecondary } : row
+      )
+    );
+    setEditingDispIndex(null);
+    setEditingDispSecondaryText("");
+  }
+
+  function startEditingForm(idx) {
+    const target = globalForms[idx];
+    setEditingFormIndex(idx);
+    setEditingFormReasonsText((target?.linked_dispositions || []).join(", "));
+  }
+
+  function finishEditingForm(idx) {
+    const parsedLinked = parseCommaList(editingFormReasonsText);
+    setGlobalForms((prev) =>
+      prev.map((row, i) =>
+        i === idx ? { ...row, linked_dispositions: parsedLinked } : row
+      )
+    );
+    setEditingFormIndex(null);
+    setEditingFormReasonsText("");
+  }
+
   async function handleSaveGlobalDefaults(e) {
     e?.preventDefault?.();
     if (!isSuperAdmin) return;
     setSavingGlobalDefaults(true);
     try {
+      const finalizedDispositions = globalDispositions.map((row, i) =>
+        editingDispIndex === i
+          ? { ...row, secondary_options: parseCommaList(editingDispSecondaryText) }
+          : row
+      );
+      const finalizedForms = globalForms.map((row, i) =>
+        editingFormIndex === i
+          ? { ...row, linked_dispositions: parseCommaList(editingFormReasonsText) }
+          : row
+      );
+
+      setGlobalDispositions(finalizedDispositions);
+      setGlobalForms(finalizedForms);
       setEditingDispIndex(null);
+      setEditingDispSecondaryText("");
       setEditingFormIndex(null);
+      setEditingFormReasonsText("");
       setEditingWaIndex(null);
       setEditingCfIndex(null);
 
       const payload = {
         scope: "global_defaults",
-        dispositions: globalDispositions,
-        forms: globalForms,
+        dispositions: finalizedDispositions,
+        forms: finalizedForms,
         whatsapp_templates: globalWaTemplates,
         call_fields: globalCallFields,
       };
@@ -212,10 +270,7 @@ export default function GlobalCampaignDefaultsTab({
     e.preventDefault();
     const name = newDispName.trim();
     if (!name) return;
-    const secondaryOptions = newDispSecondary
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const secondaryOptions = parseCommaList(newDispSecondary);
     setGlobalDispositions((prev) => [
       ...prev,
       {
@@ -234,10 +289,7 @@ export default function GlobalCampaignDefaultsTab({
     const name = newFormName.trim();
     const fieldLabel = newFormFieldLabel.trim() || "Notes / Reason";
     if (!name) return;
-    const linked = newFormReasons
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const linked = parseCommaList(newFormReasons);
     const fieldKey = fieldLabel
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "_")
@@ -462,22 +514,8 @@ export default function GlobalCampaignDefaultsTab({
                         style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
                       />
                       <input
-                        value={(d.secondary_options || []).join(", ")}
-                        onChange={(e) =>
-                          setGlobalDispositions((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? {
-                                    ...row,
-                                    secondary_options: e.target.value
-                                      .split(",")
-                                      .map((s) => s.trim())
-                                      .filter(Boolean),
-                                  }
-                                : row
-                            )
-                          )
-                        }
+                        value={editingDispSecondaryText}
+                        onChange={(e) => setEditingDispSecondaryText(e.target.value)}
                         placeholder="Secondary options (comma separated)"
                         style={{
                           padding: "6px 8px",
@@ -504,7 +542,7 @@ export default function GlobalCampaignDefaultsTab({
                       </label>
                       <button
                         type="button"
-                        onClick={() => setEditingDispIndex(null)}
+                        onClick={() => finishEditingDisposition(idx)}
                         style={{
                           padding: "4px 10px",
                           borderRadius: 5,
@@ -538,7 +576,7 @@ export default function GlobalCampaignDefaultsTab({
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           type="button"
-                          onClick={() => setEditingDispIndex(idx)}
+                          onClick={() => startEditingDisposition(idx)}
                           style={{
                             padding: "3px 8px",
                             borderRadius: 5,
@@ -674,22 +712,8 @@ export default function GlobalCampaignDefaultsTab({
                         style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
                       />
                       <input
-                        value={(fm.linked_dispositions || []).join(", ")}
-                        onChange={(e) =>
-                          setGlobalForms((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? {
-                                    ...row,
-                                    linked_dispositions: e.target.value
-                                      .split(",")
-                                      .map((s) => s.trim())
-                                      .filter(Boolean),
-                                  }
-                                : row
-                            )
-                          )
-                        }
+                        value={editingFormReasonsText}
+                        onChange={(e) => setEditingFormReasonsText(e.target.value)}
                         placeholder="Dispositions/reasons (comma separated)"
                         style={{
                           padding: "6px 8px",
@@ -743,7 +767,7 @@ export default function GlobalCampaignDefaultsTab({
                       </select>
                       <button
                         type="button"
-                        onClick={() => setEditingFormIndex(null)}
+                        onClick={() => finishEditingForm(idx)}
                         style={{
                           padding: "4px 10px",
                           borderRadius: 5,
@@ -778,7 +802,7 @@ export default function GlobalCampaignDefaultsTab({
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           type="button"
-                          onClick={() => setEditingFormIndex(idx)}
+                          onClick={() => startEditingForm(idx)}
                           style={{
                             padding: "3px 8px",
                             borderRadius: 5,
