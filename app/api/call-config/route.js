@@ -110,24 +110,23 @@ export async function readGlobalCampaignDefaults(supabase) {
       .from("projects")
       .select("id, description, status")
       .eq("name", GLOBAL_DEFAULTS_KEY)
+      .order("id", { ascending: true })
+      .limit(1)
       .maybeSingle();
 
     if (!error && data?.description) {
       const parsed = JSON.parse(data.description);
       if (parsed && typeof parsed === "object") {
-        if (Array.isArray(parsed.dispositions) && parsed.dispositions.length > 0) {
+        if (Array.isArray(parsed.dispositions)) {
           defaults.dispositions = parsed.dispositions;
         }
-        if (Array.isArray(parsed.forms) && parsed.forms.length > 0) {
+        if (Array.isArray(parsed.forms)) {
           defaults.forms = parsed.forms;
         }
-        if (
-          Array.isArray(parsed.whatsapp_templates) &&
-          parsed.whatsapp_templates.length > 0
-        ) {
+        if (Array.isArray(parsed.whatsapp_templates)) {
           defaults.whatsapp_templates = parsed.whatsapp_templates;
         }
-        if (Array.isArray(parsed.call_fields) && parsed.call_fields.length > 0) {
+        if (Array.isArray(parsed.call_fields)) {
           defaults.call_fields = parsed.call_fields;
         }
       }
@@ -159,31 +158,66 @@ async function writeGlobalCampaignDefaults(supabase, payload) {
 
   const { data: existing, error: findErr } = await supabase
     .from("projects")
-    .select("id")
+    .select("id, status")
     .eq("name", GLOBAL_DEFAULTS_KEY)
+    .order("id", { ascending: true })
+    .limit(1)
     .maybeSingle();
 
-  if (!findErr && existing?.id) {
-    const { error: updErr } = await supabase
-      .from("projects")
-      .update({ description: serialized, status: "system_template" })
-      .eq("id", existing.id);
-    if (!updErr) return cleanPayload;
+  if (findErr) {
+    throw new Error(`Failed to lookup global defaults record: ${findErr.message}`);
   }
 
-  const { data: firstTenant } = await supabase
+  if (existing?.id) {
+    const nextStatus = existing.status || "system_template";
+    let { error: updErr } = await supabase
+      .from("projects")
+      .update({ description: serialized, status: nextStatus })
+      .eq("id", existing.id);
+
+    if (updErr && nextStatus === "system_template") {
+      ({ error: updErr } = await supabase
+        .from("projects")
+        .update({ description: serialized, status: "inactive" })
+        .eq("id", existing.id));
+    }
+
+    if (updErr) {
+      throw new Error(`Failed to update global defaults: ${updErr.message}`);
+    }
+    return cleanPayload;
+  }
+
+  const { data: firstTenant, error: tenantErr } = await supabase
     .from("tenants")
     .select("id")
     .limit(1)
     .maybeSingle();
 
-  if (firstTenant?.id) {
-    await supabase.from("projects").insert({
+  if (tenantErr || !firstTenant?.id) {
+    throw new Error(
+      tenantErr?.message || "No tenant found to anchor global defaults record."
+    );
+  }
+
+  let { error: insErr } = await supabase.from("projects").insert({
+    tenant_id: firstTenant.id,
+    name: GLOBAL_DEFAULTS_KEY,
+    description: serialized,
+    status: "system_template",
+  });
+
+  if (insErr) {
+    ({ error: insErr } = await supabase.from("projects").insert({
       tenant_id: firstTenant.id,
       name: GLOBAL_DEFAULTS_KEY,
       description: serialized,
-      status: "system_template",
-    });
+      status: "inactive",
+    }));
+  }
+
+  if (insErr) {
+    throw new Error(`Failed to insert global defaults: ${insErr.message}`);
   }
 
   return cleanPayload;
