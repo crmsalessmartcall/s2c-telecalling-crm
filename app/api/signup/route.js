@@ -44,6 +44,124 @@ function isKeyError(message = "") {
   return lower.includes("invalid api key") || lower.includes("jwt");
 }
 
+function isMissingColumnError(message = "") {
+  const lower = String(message || "").toLowerCase();
+  return (
+    lower.includes("schema cache") ||
+    lower.includes("does not exist") ||
+    lower.includes("column")
+  );
+}
+
+async function sendWelcomeCredentialsEmail({
+  toEmail,
+  adminName,
+  companyName,
+  password,
+  loginUrl,
+}) {
+  const safeLoginUrl = clean(loginUrl) || "https://s2c-telecalling-crm.vercel.app/";
+  const subject = `Welcome to ${companyName} — Your Telecalling CRM Login Credentials`;
+  const textBody = [
+    `Hello ${adminName},`,
+    ``,
+    `Your email verification is complete and your 15-day free trial workspace (${companyName}) is ready.`,
+    ``,
+    `Login URL: ${safeLoginUrl}`,
+    `Username: ${toEmail}`,
+    `Password: ${password || "(set during signup)"}`,
+    ``,
+    `Please sign in using the link above.`,
+  ].join("\n");
+
+  const htmlBody = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #0f172a;">
+      <h2>Welcome to S2C Telecalling CRM</h2>
+      <p>Hello <strong>${adminName}</strong>,</p>
+      <p>Your email verification is complete and your tenant workspace (<strong>${companyName}</strong>) is ready with a 15-day free trial (5 seats).</p>
+      <table cellpadding="6" cellspacing="0" border="0" style="border-collapse: collapse; margin: 12px 0;">
+        <tr><td><strong>Login URL:</strong></td><td><a href="${safeLoginUrl}">${safeLoginUrl}</a></td></tr>
+        <tr><td><strong>Username:</strong></td><td>${toEmail}</td></tr>
+        <tr><td><strong>Password:</strong></td><td>${password || "(set during signup)"}</td></tr>
+      </table>
+      <p>You can now sign in and start using your workspace.</p>
+    </div>
+  `;
+
+  // Option 1: Brevo API (BREVO_API_KEY)
+  const brevoKey = clean(process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || "");
+  const senderEmail = clean(
+    process.env.BREVO_SENDER_EMAIL ||
+      process.env.SMTP_FROM ||
+      process.env.SENDER_EMAIL ||
+      "no-reply@s2c-telecalling-crm.vercel.app"
+  );
+  const senderName = clean(
+    process.env.BREVO_SENDER_NAME || "S2C Telecalling CRM"
+  );
+
+  if (brevoKey) {
+    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-key": brevoKey,
+      },
+      body: JSON.stringify({
+        sender: { name: senderName, email: senderEmail },
+        to: [{ email: toEmail, name: adminName }],
+        subject,
+        htmlContent: htmlBody,
+        textContent: textBody,
+      }),
+    });
+    if (resp.ok) {
+      return { sent: true, provider: "brevo" };
+    }
+    const errText = await resp.text().catch(() => "");
+    return {
+      sent: false,
+      provider: "brevo",
+      reason: errText || `Brevo HTTP ${resp.status}`,
+    };
+  }
+
+  // Option 2: Resend API (RESEND_API_KEY)
+  const resendKey = clean(process.env.RESEND_API_KEY || "");
+  if (resendKey) {
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${resendKey}`,
+      },
+      body: JSON.stringify({
+        from: `${senderName} <${senderEmail}>`,
+        to: [toEmail],
+        subject,
+        html: htmlBody,
+        text: textBody,
+      }),
+    });
+    if (resp.ok) {
+      return { sent: true, provider: "resend" };
+    }
+    const errText = await resp.text().catch(() => "");
+    return {
+      sent: false,
+      provider: "resend",
+      reason: errText || `Resend HTTP ${resp.status}`,
+    };
+  }
+
+  return {
+    sent: false,
+    provider: "none",
+    reason:
+      "Email provider API key (BREVO_API_KEY or RESEND_API_KEY) is not configured in environment variables.",
+  };
+}
+
 async function createUnconfirmedAuthUserViaAdmin(
   adminSupabase,
   { email, password, companyName, adminName, emailRedirectTo }
@@ -55,6 +173,7 @@ async function createUnconfirmedAuthUserViaAdmin(
     user_metadata: {
       company_name: companyName,
       full_name: adminName,
+      pending_password: password,
       role: "tenant_admin",
       pending_tenant_provisioning: true,
     },
@@ -98,11 +217,50 @@ async function findAuthUserByEmail(supabase, email) {
   return null;
 }
 
+async function insertTenantResilient(supabase, payloadWithTrialDates) {
+  const firstTry = await supabase
+    .from("tenants")
+    .insert(payloadWithTrialDates)
+    .select("*")
+    .single();
+
+  if (!firstTry.error && firstTry.data) {
+    return firstTry.data;
+  }
+
+  if (isMissingColumnError(firstTry.error?.message)) {
+    const fallbackPayload = {
+      name: payloadWithTrialDates.name,
+      status: payloadWithTrialDates.status,
+      license_type: payloadWithTrialDates.license_type,
+      max_licenses: payloadWithTrialDates.max_licenses,
+    };
+    const secondTry = await supabase
+      .from("tenants")
+      .insert(fallbackPayload)
+      .select("*")
+      .single();
+
+    if (!secondTry.error && secondTry.data) {
+      return secondTry.data;
+    }
+    throw new Error(
+      secondTry.error?.message || "Failed to create tenant workspace."
+    );
+  }
+
+  throw new Error(
+    firstTry.error?.message || "Failed to create tenant after verification."
+  );
+}
+
 async function provisionVerifiedTenantAdmin(
   supabase,
   authUser,
   fallbackCompany,
-  fallbackName
+  fallbackName,
+  fallbackPassword = "",
+  loginUrl = ""
 ) {
   const email = clean(authUser.email).toLowerCase();
   const meta = authUser.user_metadata || {};
@@ -111,6 +269,9 @@ async function provisionVerifiedTenantAdmin(
   );
   const adminName = clean(
     fallbackName || meta.full_name || email.split("@")[0]
+  );
+  const passwordToShare = clean(
+    fallbackPassword || meta.pending_password || ""
   );
 
   const { data: existingProfile } = await supabase
@@ -123,6 +284,11 @@ async function provisionVerifiedTenantAdmin(
     return {
       alreadyProvisioned: true,
       tenantId: existingProfile.tenant_id,
+      companyName,
+      adminName,
+      email,
+      password: passwordToShare,
+      emailResult: { sent: false, skipped: true },
     };
   }
 
@@ -130,24 +296,14 @@ async function provisionVerifiedTenantAdmin(
   const trialEndsAt = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000);
   const trialSeats = 5;
 
-  const { data: tenant, error: tenantErr } = await supabase
-    .from("tenants")
-    .insert({
-      name: companyName,
-      status: "active",
-      license_type: "trial",
-      max_licenses: trialSeats,
-      trial_starts_at: now.toISOString(),
-      trial_ends_at: trialEndsAt.toISOString(),
-    })
-    .select("*")
-    .single();
-
-  if (tenantErr || !tenant) {
-    throw new Error(
-      tenantErr?.message || "Failed to create tenant after verification."
-    );
-  }
+  const tenant = await insertTenantResilient(supabase, {
+    name: companyName,
+    status: "active",
+    license_type: "trial",
+    max_licenses: trialSeats,
+    trial_starts_at: now.toISOString(),
+    trial_ends_at: trialEndsAt.toISOString(),
+  });
 
   await supabase.from("license_periods").insert({
     tenant_id: tenant.id,
@@ -171,6 +327,7 @@ async function provisionVerifiedTenantAdmin(
       role: "tenant_admin",
       tenant_id: tenant.id,
       status: "active",
+      is_active: true,
       telephony_type: "mobile",
     },
     { onConflict: "id" }
@@ -180,10 +337,36 @@ async function provisionVerifiedTenantAdmin(
     throw new Error(profErr.message || "Failed to create admin profile.");
   }
 
+  // Clear pending_password from user_metadata once provisioned
+  if (meta.pending_password && supabase?.auth?.admin?.updateUserById) {
+    await supabase.auth.admin
+      .updateUserById(authUser.id, {
+        user_metadata: {
+          ...meta,
+          pending_password: null,
+          pending_tenant_provisioning: false,
+        },
+      })
+      .catch(() => {});
+  }
+
+  const emailResult = await sendWelcomeCredentialsEmail({
+    toEmail: email,
+    adminName,
+    companyName,
+    password: passwordToShare,
+    loginUrl,
+  });
+
   return {
     alreadyProvisioned: false,
     tenantId: tenant.id,
     trialEndsAt: trialEndsAt.toISOString(),
+    companyName,
+    adminName,
+    email,
+    password: passwordToShare,
+    emailResult,
   };
 }
 
@@ -260,11 +443,16 @@ export async function POST(req) {
         );
       }
 
+      const origin = new URL(req.url).origin;
+      const loginUrl = clean(body.login_url) || `${origin}/`;
+
       const provisioned = await provisionVerifiedTenantAdmin(
         supabase,
         authUser,
         body.company_name,
-        body.admin_name
+        body.admin_name,
+        body.admin_password,
+        loginUrl
       );
 
       return NextResponse.json({
@@ -273,8 +461,12 @@ export async function POST(req) {
         tenant_created: true,
         already_provisioned: provisioned.alreadyProvisioned,
         tenant_id: provisioned.tenantId,
+        login_url: loginUrl,
+        username: provisioned.email,
+        credentials_email_sent: Boolean(provisioned.emailResult?.sent),
+        credentials_email_info: provisioned.emailResult || null,
         message:
-          "Email verified! Your tenant workspace, 15-day trial, and 5 seats are now active. You can sign in.",
+          "Thank you! Your email verification is completed and your workspace is ready. You can now proceed to sign in.",
       });
     }
 
@@ -334,6 +526,7 @@ export async function POST(req) {
           data: {
             company_name: companyName,
             full_name: adminName,
+            pending_password: adminPassword,
             role: "tenant_admin",
             pending_tenant_provisioning: true,
           },
