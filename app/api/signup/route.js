@@ -467,3 +467,147 @@ export async function POST(req) {
             tenant_created: false,
             error:
               "Email is not verified yet. Tenant workspace has NOT been created. Please click the verification link in your email first.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const origin = new URL(req.url).origin;
+      const loginUrl = clean(body.login_url) || `${origin}/`;
+
+      const provisioned = await provisionVerifiedTenantAdmin(
+        supabase,
+        authUser,
+        body.company_name,
+        body.admin_name,
+        body.admin_password,
+        loginUrl
+      );
+
+      return NextResponse.json({
+        ok: true,
+        verified: true,
+        tenant_created: true,
+        already_provisioned: provisioned.alreadyProvisioned,
+        tenant_id: provisioned.tenantId,
+        login_url: loginUrl,
+        username: provisioned.email,
+        credentials_email_sent: Boolean(provisioned.emailResult?.sent),
+        credentials_email_info: provisioned.emailResult || null,
+        message:
+          "Thank you! Your email verification is completed and your workspace is ready. You can now proceed to sign in.",
+      });
+    }
+
+    const companyName = clean(body.company_name || body.tenant_name || "");
+    const adminName = clean(body.admin_name || body.full_name || "");
+    const adminEmail = clean(body.admin_email || body.email || "").toLowerCase();
+    const adminPassword = String(body.admin_password || body.password || "");
+    const emailRedirectTo =
+      typeof body.email_redirect_to === "string" && clean(body.email_redirect_to)
+        ? clean(body.email_redirect_to)
+        : undefined;
+
+    if (!companyName || !adminName || !adminEmail || !adminPassword) {
+      return NextResponse.json(
+        {
+          error:
+            "Company name, admin name, official email, and password are required.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (adminPassword.length < 6) {
+      return NextResponse.json(
+        { error: "Password must be at least 6 characters." },
+        { status: 400 }
+      );
+    }
+
+    const emailCheck = isOfficialEmail(adminEmail);
+    if (!emailCheck.valid) {
+      return NextResponse.json({ error: emailCheck.reason }, { status: 400 });
+    }
+
+    const { data: existingProfile } = await supabase
+      .from("profiles")
+      .select("id")
+      .ilike("email", adminEmail)
+      .maybeSingle();
+
+    if (existingProfile) {
+      return NextResponse.json(
+        { error: "An account with this email already exists." },
+        { status: 409 }
+      );
+    }
+
+    const anonSupabase = getAnonSupabase();
+    let usedAdminFallback = false;
+
+    if (anonSupabase) {
+      const { error: signUpErr } = await anonSupabase.auth.signUp({
+        email: adminEmail,
+        password: adminPassword,
+        options: {
+          ...(emailRedirectTo ? { emailRedirectTo } : {}),
+          data: {
+            company_name: companyName,
+            full_name: adminName,
+            pending_password: adminPassword,
+            role: "tenant_admin",
+            pending_tenant_provisioning: true,
+          },
+        },
+      });
+
+      if (signUpErr && !/already registered/i.test(signUpErr.message || "")) {
+        if (isKeyError(signUpErr.message)) {
+          await createUnconfirmedAuthUserViaAdmin(supabase, {
+            email: adminEmail,
+            password: adminPassword,
+            companyName,
+            adminName,
+            emailRedirectTo,
+          });
+          usedAdminFallback = true;
+        } else {
+          return NextResponse.json({ error: signUpErr.message }, { status: 400 });
+        }
+      }
+    } else {
+      await createUnconfirmedAuthUserViaAdmin(supabase, {
+        email: adminEmail,
+        password: adminPassword,
+        companyName,
+        adminName,
+        emailRedirectTo,
+      });
+      usedAdminFallback = true;
+    }
+
+    return NextResponse.json(
+      {
+        ok: true,
+        requires_email_verification: true,
+        tenant_created: false,
+        used_admin_fallback: usedAdminFallback,
+        pending_signup: {
+          company_name: companyName,
+          admin_name: adminName,
+          admin_email: adminEmail,
+          trial_seats: 5,
+          trial_days: 15,
+        },
+        message: `Verification email sent to ${adminEmail}. Your tenant will only be created once your email is verified.`,
+      },
+      { status: 201 }
+    );
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Signup failed." },
+      { status: 500 }
+    );
+  }
+}
