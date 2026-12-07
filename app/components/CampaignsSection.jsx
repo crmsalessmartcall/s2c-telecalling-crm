@@ -32,7 +32,7 @@ function getAuthToken(session) {
 }
 
 function isArchivedStatus(status) {
-  return ARCHIVED_STATUSES.includes(String(status || "active").toLowerCase());
+  return ARCHIVED_STATUSES.includes(String(status || "active").trim().toLowerCase());
 }
 
 function hasFutureFollowUp(lead, nowMs = Date.now()) {
@@ -91,6 +91,7 @@ export default function CampaignsSection({
   profile,
   tenants = [],
   teamUsers = [],
+  eligibleAssignees = [],
   campaignMembers = [],
   canDeleteProject: canDeleteProjectProp,
   selectedTenantScope,
@@ -110,13 +111,18 @@ export default function CampaignsSection({
   onReloadAll,
   onNotify,
   onDialLead,
+  onPatchProject,
+  onDeleteProjectLocal,
+  onPatchLeads: onPatchLeadsProp,
+  onDeleteLeads: onDeleteLeadsProp,
   downloadLeadCsvSample,
   buildIngestCurlSample,
 }) {
-  const isAgent = profile?.role === "agent";
-  const isProvisioning = profile?.role === "provisioning";
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const isAgent = normalizedRole === "agent";
+  const isProvisioning = normalizedRole === "provisioning";
   const canSelectTenant =
-    profile?.role === "super_admin" ||
+    normalizedRole === "super_admin" ||
     isProvisioning ||
     Boolean(profile?.permissions?.manage_tenants);
 
@@ -127,12 +133,13 @@ export default function CampaignsSection({
     "tenant_admin",
     "supervisor",
     "team_leader",
-  ].includes(profile?.role);
+    "team_lead",
+  ].includes(normalizedRole);
 
   const canDeleteProject =
     typeof canDeleteProjectProp === "boolean"
       ? canDeleteProjectProp
-      : DELETE_PROJECT_ROLES.has(profile?.role);
+      : DELETE_PROJECT_ROLES.has(normalizedRole);
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
@@ -266,17 +273,17 @@ export default function CampaignsSection({
     for (const m of campaignMembers || []) {
       const cid = getMemberCampaignId(m);
       if (m.user_id === profile.id && cid) {
-        ids.add(cid);
+        ids.add(String(cid));
       }
     }
     for (const [cid, overrides] of Object.entries(localMemberMap)) {
-      if (overrides?.[profile.id] === true) ids.add(cid);
-      if (overrides?.[profile.id] === false) ids.delete(cid);
+      if (overrides?.[profile.id] === true) ids.add(String(cid));
+      if (overrides?.[profile.id] === false) ids.delete(String(cid));
     }
     for (const l of effectiveAllLeads) {
       const pid = l.project_id || l.campaign_id;
       if (l.assigned_to === profile.id && pid) {
-        ids.add(pid);
+        ids.add(String(pid));
       }
     }
     return ids;
@@ -321,7 +328,7 @@ export default function CampaignsSection({
     });
 
     if (isAgent && agentAllowedCampaignIds) {
-      list = list.filter((p) => agentAllowedCampaignIds.has(p.id));
+      list = list.filter((p) => agentAllowedCampaignIds.has(String(p.id)));
     }
 
     return list;
@@ -446,19 +453,42 @@ export default function CampaignsSection({
       (campaignMembers || [])
         .filter((m) => String(getMemberCampaignId(m)) === String(selectedProjectId))
         .map((m) => m.user_id)
+        .filter(Boolean)
     );
+
+    if (
+      activeCampaign?.created_by &&
+      String(activeCampaign.created_by) === String(profile?.id)
+    ) {
+      set.add(profile.id);
+    }
+
     const overrides = localMemberMap[selectedProjectId] || {};
     for (const [uid, isMember] of Object.entries(overrides)) {
       if (isMember) set.add(uid);
       else set.delete(uid);
     }
     return set;
-  }, [campaignMembers, selectedProjectId, localMemberMap]);
+  }, [campaignMembers, selectedProjectId, localMemberMap, activeCampaign?.created_by, profile?.id]);
 
-  const campaignMemberUsers = useMemo(
-    () => (teamUsers || []).filter((u) => assignedMemberIds.has(u.id)),
-    [teamUsers, assignedMemberIds]
-  );
+  const campaignMemberUsers = useMemo(() => {
+    const list = (teamUsers || []).filter((u) => assignedMemberIds.has(u.id));
+    if (
+      profile?.id &&
+      assignedMemberIds.has(profile.id) &&
+      !list.some((u) => String(u.id) === String(profile.id))
+    ) {
+      return [profile, ...list];
+    }
+    return list;
+  }, [teamUsers, assignedMemberIds, profile]);
+
+  const effectiveAssigneesPool = useMemo(() => {
+    if (Array.isArray(eligibleAssignees) && eligibleAssignees.length > 0) {
+      return eligibleAssignees;
+    }
+    return teamUsers || [];
+  }, [eligibleAssignees, teamUsers]);
 
   function openCampaign(projectId) {
     onSelectProject?.(projectId);
@@ -481,6 +511,7 @@ export default function CampaignsSection({
         updated_at: new Date().toISOString(),
       },
     }));
+    onPatchProject?.(projectId, patch);
   }
 
   function updateCampaignConfigState(projectId, updater) {
@@ -513,12 +544,14 @@ export default function CampaignsSection({
       }
       return next;
     });
+    onPatchLeadsProp?.(ids, patch);
   }
 
   function deleteLeadsLocal(leadIds) {
     if (isProvisioning) return;
     const ids = Array.isArray(leadIds) ? leadIds : [leadIds];
     setLocalDeletedLeadIds((prev) => Array.from(new Set([...prev, ...ids])));
+    onDeleteLeadsProp?.(ids);
   }
 
   async function allocateLeadToCurrentUser(lead, { silentReload = false } = {}) {
@@ -579,6 +612,10 @@ export default function CampaignsSection({
 
   async function handleCreateCampaign(e) {
     e.preventDefault();
+    if (!canManageCampaign) {
+      onNotify?.("You are not allowed to create campaigns.");
+      return;
+    }
     const token = getAuthToken(session);
     if (!token || !projectForm.name.trim()) return;
     setCreatingCampaign(true);
@@ -598,18 +635,19 @@ export default function CampaignsSection({
         body: JSON.stringify(payload),
       });
 
-      const createdObj = res.data?.project || {
-        id: `local-proj-${Date.now()}`,
-        name: payload.name,
-        description: payload.description,
-        status: "active",
-        hide_phone_numbers: false,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+      if (!res.ok || !res.data?.project) {
+        onNotify?.(res.data?.error || "Failed to create campaign.");
+        return;
+      }
+
+      const createdObj = {
+        ...res.data.project,
+        status: String(res.data.project.status || "active").toLowerCase(),
+        hide_phone_numbers: Boolean(res.data.project.hide_phone_numbers),
       };
 
-      if (!res.ok && !res.data?.project) {
-        setLocalClonedCampaigns((prev) => [createdObj, ...prev]);
+      if (profile?.id && createdObj.id) {
+        updateLocalMemberState(createdObj.id, profile.id, true);
       }
 
       setProjectForm({ name: "", description: "" });
@@ -648,7 +686,7 @@ export default function CampaignsSection({
           return false;
         }
         if (res.data?.project?.status) {
-          serverStatus = res.data.project.status;
+          serverStatus = String(res.data.project.status).toLowerCase();
         }
       }
 
@@ -701,6 +739,7 @@ export default function CampaignsSection({
         delete next[project.id];
         return next;
       });
+      onDeleteProjectLocal?.(project.id);
       if (selectedProjectId === project.id) {
         onSelectProject?.("");
         setIsWorkspaceOpen(false);
@@ -765,7 +804,11 @@ export default function CampaignsSection({
             tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           }),
         });
-        if (res.ok && res.data?.project?.id) {
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to copy campaign.");
+          return;
+        }
+        if (res.data?.project?.id) {
           newCampaignId = res.data.project.id;
           createdCampaignRecord = { ...createdCampaignRecord, ...res.data.project };
         }
@@ -1379,7 +1422,7 @@ export default function CampaignsSection({
           profile={profile}
           selectedTenantScope={selectedTenantScope}
           campaign={activeCampaign}
-          teamUsers={teamUsers}
+          teamUsers={effectiveAssigneesPool}
           assignedMemberIds={assignedMemberIds}
           campaignLeads={campaignLeads}
           pendingCallLeads={pendingCallLeads}
