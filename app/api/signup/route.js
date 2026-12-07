@@ -1,13 +1,16 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { getServiceSupabase } from "@/lib/supabaseServer";
+import * as supabaseServerModule from "@/lib/supabaseServer";
 import { isOfficialEmail } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
 
 function getSupabaseUrl() {
   return String(
-    process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || ""
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_PROJECT_URL ||
+      ""
   ).trim();
 }
 
@@ -15,6 +18,7 @@ function getAnonKey() {
   return String(
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       process.env.SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       ""
   ).trim();
 }
@@ -23,44 +27,76 @@ function getServiceKey() {
   return String(
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
       process.env.SUPABASE_SERVICE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
       ""
   ).trim();
+}
+
+function createServerClient(url, key) {
+  return createClient(url, key, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
 }
 
 function getAnonSupabase() {
   const url = getSupabaseUrl();
   const anonKey = getAnonKey();
   if (!url || !anonKey) return null;
-  return createClient(url, anonKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
+  try {
+    return createServerClient(url, anonKey);
+  } catch {
+    return null;
+  }
 }
 
 function getAdminSupabase() {
   const url = getSupabaseUrl();
   const serviceKey = getServiceKey();
   if (url && serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
+    try {
+      return createServerClient(url, serviceKey);
+    } catch {
+      // fall through to helper
+    }
   }
   try {
-    return getServiceSupabase();
+    if (typeof supabaseServerModule.getServiceSupabase === "function") {
+      return supabaseServerModule.getServiceSupabase();
+    }
+    if (typeof supabaseServerModule.getAdminSupabase === "function") {
+      return supabaseServerModule.getAdminSupabase();
+    }
   } catch {
     return null;
   }
+  return null;
 }
 
-function formatConfigError(errMessage = "") {
-  const lower = String(errMessage || "").toLowerCase();
-  if (lower.includes("invalid api key") || lower.includes("jwt")) {
-    return "Invalid Supabase API key. Verify NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in your environment variables.";
+function formatSupabaseError(errMessage = "", context = "") {
+  const raw = String(errMessage || "").trim();
+  const lower = raw.toLowerCase();
+  const hasUrl = Boolean(getSupabaseUrl());
+  const hasAnon = Boolean(getAnonKey());
+  const hasService = Boolean(getServiceKey());
+
+  if (!hasUrl || (!hasAnon && !hasService)) {
+    return `Missing Supabase environment variables on server (url=${hasUrl}, anon=${hasAnon}, service=${hasService}). Check Vercel Environment Variables and redeploy.`;
   }
-  return errMessage || "Signup service configuration error.";
+  if (lower.includes("invalid api key") || lower.includes("jwt")) {
+    return `Supabase rejected the API key${context ? ` during ${context}` : ""} (${raw}). Verify NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY belong to the same Supabase project and redeploy.`;
+  }
+  return raw || "Signup service error.";
 }
 
 async function findAuthUserByEmail(adminClient, email) {
-  if (!adminClient?.auth?.admin?.listUsers) return null;
+  if (!adminClient?.auth?.admin?.listUsers) {
+    throw new Error(
+      formatSupabaseError(
+        "Admin user lookup requires SUPABASE_SERVICE_ROLE_KEY.",
+        "user lookup"
+      )
+    );
+  }
   const normalized = String(email || "").trim().toLowerCase();
   let page = 1;
   const perPage = 200;
@@ -71,7 +107,7 @@ async function findAuthUserByEmail(adminClient, email) {
       perPage,
     });
     if (error) {
-      throw new Error(formatConfigError(error.message));
+      throw new Error(formatSupabaseError(error.message, "listUsers"));
     }
     const users = data?.users || [];
     const match = users.find(
@@ -99,11 +135,15 @@ async function provisionVerifiedTenantAdmin(
     fallbackName || meta.full_name || email.split("@")[0]
   ).trim();
 
-  const { data: existingProfile } = await adminClient
+  const { data: existingProfile, error: existingErr } = await adminClient
     .from("profiles")
     .select("id, tenant_id, role")
     .eq("id", authUser.id)
     .maybeSingle();
+
+  if (existingErr) {
+    throw new Error(formatSupabaseError(existingErr.message, "profile lookup"));
+  }
 
   if (existingProfile?.tenant_id) {
     return {
@@ -131,7 +171,10 @@ async function provisionVerifiedTenantAdmin(
 
   if (tenantErr || !tenant) {
     throw new Error(
-      tenantErr?.message || "Failed to create tenant after verification."
+      formatSupabaseError(
+        tenantErr?.message || "Failed to create tenant after verification.",
+        "tenant insert"
+      )
     );
   }
 
@@ -163,7 +206,9 @@ async function provisionVerifiedTenantAdmin(
   );
 
   if (profErr) {
-    throw new Error(profErr.message || "Failed to create admin profile.");
+    throw new Error(
+      formatSupabaseError(profErr.message, "admin profile upsert")
+    );
   }
 
   return {
@@ -178,7 +223,12 @@ export async function GET(req) {
     const adminClient = getAdminSupabase();
     if (!adminClient) {
       return NextResponse.json(
-        { error: formatConfigError("Missing Supabase server credentials.") },
+        {
+          error: formatSupabaseError(
+            "Missing Supabase service configuration.",
+            "GET signup status"
+          ),
+        },
         { status: 500 }
       );
     }
@@ -214,7 +264,7 @@ export async function GET(req) {
     });
   } catch (err) {
     return NextResponse.json(
-      { error: formatConfigError(err?.message) },
+      { error: formatSupabaseError(err?.message, "GET signup status") },
       { status: 500 }
     );
   }
@@ -228,8 +278,9 @@ export async function POST(req) {
     if (!getSupabaseUrl() || (!adminClient && !anonClient)) {
       return NextResponse.json(
         {
-          error: formatConfigError(
-            "Supabase environment variables are missing on the server."
+          error: formatSupabaseError(
+            "Supabase environment variables are missing or invalid on the server.",
+            "client initialization"
           ),
         },
         { status: 500 }
@@ -238,7 +289,6 @@ export async function POST(req) {
 
     const body = await req.json().catch(() => ({}));
 
-    // Step B: Verify email confirmation first, then provision tenant + trial + admin profile
     if (body.action === "check_and_provision") {
       const targetEmail = String(body.email || "").trim().toLowerCase();
       if (!targetEmail) {
@@ -251,8 +301,9 @@ export async function POST(req) {
       if (!adminClient) {
         return NextResponse.json(
           {
-            error: formatConfigError(
-              "SUPABASE_SERVICE_ROLE_KEY is required to verify email confirmation and provision the tenant."
+            error: formatSupabaseError(
+              "SUPABASE_SERVICE_ROLE_KEY is required to verify email confirmation and provision the tenant.",
+              "check_and_provision"
             ),
           },
           { status: 500 }
@@ -295,7 +346,6 @@ export async function POST(req) {
       });
     }
 
-    // Step A: Validate inputs and send verification email ONLY (no tenant/profile row yet)
     const companyName = String(
       body.company_name || body.tenant_name || ""
     ).trim();
@@ -332,11 +382,23 @@ export async function POST(req) {
     }
 
     if (adminClient) {
-      const { data: existingProfile } = await adminClient
+      const { data: existingProfile, error: profLookupErr } = await adminClient
         .from("profiles")
         .select("id")
         .ilike("email", adminEmail)
         .maybeSingle();
+
+      if (profLookupErr) {
+        return NextResponse.json(
+          {
+            error: formatSupabaseError(
+              profLookupErr.message,
+              "existing profile check"
+            ),
+          },
+          { status: 500 }
+        );
+      }
 
       if (existingProfile) {
         return NextResponse.json(
@@ -363,7 +425,7 @@ export async function POST(req) {
 
       if (signUpErr && !/already registered/i.test(signUpErr.message || "")) {
         return NextResponse.json(
-          { error: formatConfigError(signUpErr.message) },
+          { error: formatSupabaseError(signUpErr.message, "auth.signUp") },
           { status: 400 }
         );
       }
@@ -381,7 +443,12 @@ export async function POST(req) {
       });
       if (createErr && !/already/i.test(createErr.message || "")) {
         return NextResponse.json(
-          { error: formatConfigError(createErr.message) },
+          {
+            error: formatSupabaseError(
+              createErr.message,
+              "admin.createUser"
+            ),
+          },
           { status: 400 }
         );
       }
@@ -394,7 +461,12 @@ export async function POST(req) {
         });
         if (linkErr) {
           return NextResponse.json(
-            { error: formatConfigError(linkErr.message) },
+            {
+              error: formatSupabaseError(
+                linkErr.message,
+                "admin.generateLink"
+              ),
+            },
             { status: 400 }
           );
         }
@@ -402,8 +474,9 @@ export async function POST(req) {
     } else {
       return NextResponse.json(
         {
-          error: formatConfigError(
-            "NEXT_PUBLIC_SUPABASE_ANON_KEY is missing for auth signup."
+          error: formatSupabaseError(
+            "NEXT_PUBLIC_SUPABASE_ANON_KEY is missing for auth signup.",
+            "auth signup"
           ),
         },
         { status: 500 }
@@ -428,7 +501,7 @@ export async function POST(req) {
     );
   } catch (err) {
     return NextResponse.json(
-      { error: formatConfigError(err?.message || "Signup failed.") },
+      { error: formatSupabaseError(err?.message || "Signup failed.", "POST /api/signup") },
       { status: 500 }
     );
   }
