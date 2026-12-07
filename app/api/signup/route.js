@@ -1,94 +1,70 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { supabaseConfig } from "@/lib/supabaseConfig";
-import * as supabaseServerModule from "@/lib/supabaseServer";
+import { getServiceSupabase } from "@/lib/supabaseServer";
 import { isOfficialEmail } from "@/lib/hierarchy";
 
 export const dynamic = "force-dynamic";
 
-function getSupabaseUrl() {
-  return String(
-    supabaseConfig?.url ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      process.env.SUPABASE_URL ||
-      ""
-  ).trim();
+function clean(val) {
+  return String(val || "").trim();
 }
 
-function getAnonKey() {
-  return String(
+function getSupabaseUrl() {
+  return clean(
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      supabaseConfig?.url ||
+      ""
+  );
+}
+
+function getAnonOrPublishableKey() {
+  return clean(
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       process.env.SUPABASE_ANON_KEY ||
-      supabaseConfig?.publishableKey ||
       process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       process.env.SUPABASE_PUBLISHABLE_KEY ||
+      supabaseConfig?.publishableKey ||
       ""
-  ).trim();
-}
-
-function getServiceKey() {
-  return String(
-    supabaseConfig?.secretKey ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      process.env.SUPABASE_SERVICE_KEY ||
-      process.env.SUPABASE_SECRET_KEY ||
-      ""
-  ).trim();
+  );
 }
 
 function getAnonSupabase() {
   const url = getSupabaseUrl();
-  const anonKey = getAnonKey();
-  if (!url || !anonKey) return null;
-  return createClient(url, anonKey, {
+  const key = getAnonOrPublishableKey();
+  if (!url || !key) {
+    return null;
+  }
+  return createClient(url, key, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 }
 
-function getAdminSupabase() {
-  const url = getSupabaseUrl();
-  const serviceKey = getServiceKey();
-  if (url && serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-  }
-  try {
-    if (typeof supabaseServerModule.getServiceSupabase === "function") {
-      return supabaseServerModule.getServiceSupabase();
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function formatConfigError(errMessage = "", context = "") {
-  const raw = String(errMessage || "").trim();
+function formatSignupError(message = "", step = "") {
+  const raw = clean(message);
   const lower = raw.toLowerCase();
   if (lower.includes("invalid api key") || lower.includes("jwt")) {
-    return `Supabase rejected the key${context ? ` during ${context}` : ""} (${raw}). Check NEXT_PUBLIC_SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in Vercel for project yabrgtrerjyzahmswbzw, then redeploy.`;
+    return `Supabase rejected the key${step ? ` during ${step}` : ""} (${raw}). Verify NEXT_PUBLIC_SUPABASE_ANON_KEY / NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in Vercel for ${getSupabaseUrl() || "your Supabase project"}, then redeploy.`;
   }
-  return raw || "Signup service configuration error.";
+  return raw || "Signup failed.";
 }
 
-async function findAuthUserByEmail(adminClient, email) {
-  if (!adminClient?.auth?.admin?.listUsers) return null;
-  const normalized = String(email || "").trim().toLowerCase();
+async function findAuthUserByEmail(supabase, email) {
+  const normalized = clean(email).toLowerCase();
   let page = 1;
   const perPage = 200;
-
   while (page <= 10) {
-    const { data, error } = await adminClient.auth.admin.listUsers({
+    const { data, error } = await supabase.auth.admin.listUsers({
       page,
       perPage,
     });
     if (error) {
-      throw new Error(formatConfigError(error.message, "listUsers"));
+      throw new Error(formatSignupError(error.message, "auth.admin.listUsers"));
     }
     const users = data?.users || [];
     const match = users.find(
-      (u) => String(u.email || "").trim().toLowerCase() === normalized
+      (u) => clean(u.email).toLowerCase() === normalized
     );
     if (match) return match;
     if (users.length < perPage) break;
@@ -98,21 +74,21 @@ async function findAuthUserByEmail(adminClient, email) {
 }
 
 async function provisionVerifiedTenantAdmin(
-  adminClient,
+  supabase,
   authUser,
   fallbackCompany,
   fallbackName
 ) {
-  const email = String(authUser.email || "").trim().toLowerCase();
+  const email = clean(authUser.email).toLowerCase();
   const meta = authUser.user_metadata || {};
-  const companyName = String(
+  const companyName = clean(
     fallbackCompany || meta.company_name || `${email.split("@")[0]} Workspace`
-  ).trim();
-  const adminName = String(
+  );
+  const adminName = clean(
     fallbackName || meta.full_name || email.split("@")[0]
-  ).trim();
+  );
 
-  const { data: existingProfile } = await adminClient
+  const { data: existingProfile } = await supabase
     .from("profiles")
     .select("id, tenant_id, role")
     .eq("id", authUser.id)
@@ -129,7 +105,7 @@ async function provisionVerifiedTenantAdmin(
   const trialEndsAt = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000);
   const trialSeats = 5;
 
-  const { data: tenant, error: tenantErr } = await adminClient
+  const { data: tenant, error: tenantErr } = await supabase
     .from("tenants")
     .insert({
       name: companyName,
@@ -148,7 +124,7 @@ async function provisionVerifiedTenantAdmin(
     );
   }
 
-  await adminClient.from("license_periods").insert({
+  await supabase.from("license_periods").insert({
     tenant_id: tenant.id,
     seat_count: trialSeats,
     starts_at: now.toISOString(),
@@ -161,7 +137,7 @@ async function provisionVerifiedTenantAdmin(
     .replace(/[^a-zA-Z0-9_]/g, "_")
     .slice(0, 32);
 
-  const { error: profErr } = await adminClient.from("profiles").upsert(
+  const { error: profErr } = await supabase.from("profiles").upsert(
     {
       id: authUser.id,
       user_id: userCode || `admin_${authUser.id.slice(0, 8)}`,
@@ -188,16 +164,10 @@ async function provisionVerifiedTenantAdmin(
 
 export async function GET(req) {
   try {
-    const adminClient = getAdminSupabase();
-    if (!adminClient) {
-      return NextResponse.json(
-        { error: formatConfigError("Missing Supabase server credentials.") },
-        { status: 500 }
-      );
-    }
-
+    const supabase = getServiceSupabase();
     const { searchParams } = new URL(req.url);
-    const email = String(searchParams.get("email") || "").trim().toLowerCase();
+    const email = clean(searchParams.get("email")).toLowerCase();
+
     if (!email) {
       return NextResponse.json(
         { error: "Email query parameter is required." },
@@ -205,13 +175,13 @@ export async function GET(req) {
       );
     }
 
-    const authUser = await findAuthUserByEmail(adminClient, email);
+    const authUser = await findAuthUserByEmail(supabase, email);
     const verified = Boolean(
       authUser?.email_confirmed_at || authUser?.confirmed_at
     );
 
     const { data: profile } = authUser
-      ? await adminClient
+      ? await supabase
           .from("profiles")
           .select("id, tenant_id, role")
           .eq("id", authUser.id)
@@ -227,7 +197,7 @@ export async function GET(req) {
     });
   } catch (err) {
     return NextResponse.json(
-      { error: formatConfigError(err?.message) },
+      { error: formatSignupError(err?.message, "GET /api/signup") },
       { status: 500 }
     );
   }
@@ -235,24 +205,12 @@ export async function GET(req) {
 
 export async function POST(req) {
   try {
-    const adminClient = getAdminSupabase();
-    const anonClient = getAnonSupabase();
-
-    if (!getSupabaseUrl() || (!adminClient && !anonClient)) {
-      return NextResponse.json(
-        {
-          error: formatConfigError(
-            "Supabase environment variables are missing on the server."
-          ),
-        },
-        { status: 500 }
-      );
-    }
-
+    const supabase = getServiceSupabase();
     const body = await req.json().catch(() => ({}));
 
+    // Step B: User clicked "I Have Verified My Email" -> check confirmation & provision tenant
     if (body.action === "check_and_provision") {
-      const targetEmail = String(body.email || "").trim().toLowerCase();
+      const targetEmail = clean(body.email).toLowerCase();
       if (!targetEmail) {
         return NextResponse.json(
           { error: "Email is required to verify signup status." },
@@ -260,18 +218,7 @@ export async function POST(req) {
         );
       }
 
-      if (!adminClient) {
-        return NextResponse.json(
-          {
-            error: formatConfigError(
-              "SUPABASE_SERVICE_ROLE_KEY is required to verify email confirmation and provision the tenant."
-            ),
-          },
-          { status: 500 }
-        );
-      }
-
-      const authUser = await findAuthUserByEmail(adminClient, targetEmail);
+      const authUser = await findAuthUserByEmail(supabase, targetEmail);
       const isConfirmed = Boolean(
         authUser?.email_confirmed_at || authUser?.confirmed_at
       );
@@ -290,7 +237,7 @@ export async function POST(req) {
       }
 
       const provisioned = await provisionVerifiedTenantAdmin(
-        adminClient,
+        supabase,
         authUser,
         body.company_name,
         body.admin_name
@@ -307,17 +254,14 @@ export async function POST(req) {
       });
     }
 
-    const companyName = String(
-      body.company_name || body.tenant_name || ""
-    ).trim();
-    const adminName = String(body.admin_name || body.full_name || "").trim();
-    const adminEmail = String(body.admin_email || body.email || "")
-      .trim()
-      .toLowerCase();
+    // Step A: Initial signup request -> validate & send verification email ONLY
+    const companyName = clean(body.company_name || body.tenant_name || "");
+    const adminName = clean(body.admin_name || body.full_name || "");
+    const adminEmail = clean(body.admin_email || body.email || "").toLowerCase();
     const adminPassword = String(body.admin_password || body.password || "");
     const emailRedirectTo =
-      typeof body.email_redirect_to === "string" && body.email_redirect_to.trim()
-        ? body.email_redirect_to.trim()
+      typeof body.email_redirect_to === "string" && clean(body.email_redirect_to)
+        ? clean(body.email_redirect_to)
         : undefined;
 
     if (!companyName || !adminName || !adminEmail || !adminPassword) {
@@ -342,23 +286,22 @@ export async function POST(req) {
       return NextResponse.json({ error: emailCheck.reason }, { status: 400 });
     }
 
-    if (adminClient) {
-      const { data: existingProfile } = await adminClient
-        .from("profiles")
-        .select("id")
-        .ilike("email", adminEmail)
-        .maybeSingle();
+    const { data: existingProfile } = await supabase
+      .from("profiles")
+      .select("id")
+      .ilike("email", adminEmail)
+      .maybeSingle();
 
-      if (existingProfile) {
-        return NextResponse.json(
-          { error: "An account with this email already exists." },
-          { status: 409 }
-        );
-      }
+    if (existingProfile) {
+      return NextResponse.json(
+        { error: "An account with this email already exists." },
+        { status: 409 }
+      );
     }
 
-    if (anonClient) {
-      const { error: signUpErr } = await anonClient.auth.signUp({
+    const anonSupabase = getAnonSupabase();
+    if (anonSupabase) {
+      const { error: signUpErr } = await anonSupabase.auth.signUp({
         email: adminEmail,
         password: adminPassword,
         options: {
@@ -374,12 +317,12 @@ export async function POST(req) {
 
       if (signUpErr && !/already registered/i.test(signUpErr.message || "")) {
         return NextResponse.json(
-          { error: formatConfigError(signUpErr.message, "auth.signUp") },
+          { error: formatSignupError(signUpErr.message, "auth.signUp") },
           { status: 400 }
         );
       }
-    } else if (adminClient?.auth?.admin?.createUser) {
-      const { error: createErr } = await adminClient.auth.admin.createUser({
+    } else {
+      const { error: createErr } = await supabase.auth.admin.createUser({
         email: adminEmail,
         password: adminPassword,
         email_confirm: false,
@@ -392,33 +335,27 @@ export async function POST(req) {
       });
       if (createErr && !/already/i.test(createErr.message || "")) {
         return NextResponse.json(
-          { error: formatConfigError(createErr.message, "admin.createUser") },
+          {
+            error: formatSignupError(createErr.message, "auth.admin.createUser"),
+          },
           { status: 400 }
         );
       }
-      if (adminClient?.auth?.admin?.generateLink) {
-        const { error: linkErr } = await adminClient.auth.admin.generateLink({
-          type: "signup",
-          email: adminEmail,
-          password: adminPassword,
-          options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
-        });
-        if (linkErr) {
-          return NextResponse.json(
-            { error: formatConfigError(linkErr.message, "admin.generateLink") },
-            { status: 400 }
-          );
-        }
+
+      const { error: inviteErr } = await supabase.auth.admin.generateLink({
+        type: "signup",
+        email: adminEmail,
+        password: adminPassword,
+        options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
+      });
+      if (inviteErr) {
+        return NextResponse.json(
+          {
+            error: formatSignupError(inviteErr.message, "auth.admin.generateLink"),
+          },
+          { status: 400 }
+        );
       }
-    } else {
-      return NextResponse.json(
-        {
-          error: formatConfigError(
-            "Supabase anon/publishable key is missing for auth signup."
-          ),
-        },
-        { status: 500 }
-      );
     }
 
     return NextResponse.json(
@@ -439,7 +376,7 @@ export async function POST(req) {
     );
   } catch (err) {
     return NextResponse.json(
-      { error: formatConfigError(err?.message || "Signup failed.") },
+      { error: formatSignupError(err?.message || "Signup failed.", "POST /api/signup") },
       { status: 500 }
     );
   }
