@@ -108,14 +108,24 @@ export default function SignupPage() {
       saved = null;
     }
 
+    const hash = window.location.hash || "";
+    const searchParams = new URLSearchParams(window.location.search);
+    const hasExpiredLink =
+      hash.includes("otp_expired") ||
+      hash.toLowerCase().includes("expired") ||
+      hash.toLowerCase().includes("invalid");
     const hasAuthCallback =
-      Boolean(window.location.hash && window.location.hash.length > 1) ||
-      Boolean(new URLSearchParams(window.location.search).get("code")) ||
-      Boolean(new URLSearchParams(window.location.search).get("token_hash"));
+      Boolean(hash && hash.length > 1 && !hasExpiredLink) ||
+      Boolean(searchParams.get("code")) ||
+      Boolean(searchParams.get("token_hash"));
 
     if (saved?.admin_email) {
       setPendingSignup(saved);
-      if (hasAuthCallback) {
+      if (hasExpiredLink) {
+        setErrorMsg(
+          "This verification link has expired or was superseded. Please use the latest verification email or click Resend Verification Email."
+        );
+      } else if (hasAuthCallback) {
         runVerifyAndProvision(saved, true);
       }
     }
@@ -314,11 +324,12 @@ export default function SignupPage() {
             <div>
               Login URL: <strong>{completedSignup.login_url}</strong>
             </div>
-            <div style={{ marginTop: 6, color: "#475569" }}>
-              {completedSignup.credentials_email_sent
-                ? "Your login details (URL, username, and password) have been sent to your email."
-                : "Configure BREVO_API_KEY or RESEND_API_KEY in Vercel to send automated welcome credential emails."}
-            </div>
+            {completedSignup.credentials_email_sent && (
+              <div style={{ marginTop: 6, color: "#15803d" }}>
+                Your login details (URL, username, and password) have been sent
+                to your email.
+              </div>
+            )}
           </div>
 
           <Link
@@ -569,3 +580,6 @@ export default function SignupPage() {
     </div>
   );
 }
+```[cite: 24]
+
+Would you like to test a signup flow next or check any other page or API route?
