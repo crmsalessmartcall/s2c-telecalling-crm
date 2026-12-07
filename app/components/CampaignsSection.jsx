@@ -218,6 +218,19 @@ export default function CampaignsSection({
       }
       return changed ? next : prev;
     });
+
+    setLocalStatusById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [pid, st] of Object.entries(next)) {
+        const srv = serverById.get(String(pid));
+        if (srv?.status && String(srv.status).toLowerCase() === String(st).toLowerCase()) {
+          delete next[pid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [allProjects, activeProjects]);
 
   const effectiveAllLeads = useMemo(() => {
@@ -614,6 +627,8 @@ export default function CampaignsSection({
     setBusyProjectId(project.id);
     try {
       const token = getAuthToken(session);
+      let serverStatus = nextStatus;
+
       if (token) {
         const res = await safeJsonFetch("/api/projects", {
           method: "PATCH",
@@ -632,17 +647,24 @@ export default function CampaignsSection({
           onNotify?.(res.data?.error || "Failed to update campaign status.");
           return false;
         }
+        if (res.data?.project?.status) {
+          serverStatus = res.data.project.status;
+        }
       }
 
-      setLocalStatusById((prev) => ({ ...prev, [project.id]: nextStatus }));
-      if (nextStatus === "archived") {
+      setLocalStatusById((prev) => ({ ...prev, [project.id]: serverStatus }));
+      patchCampaignLocal(project.id, { status: serverStatus });
+
+      if (isArchivedStatus(serverStatus)) {
         setListTab("archived");
         if (selectedProjectId === project.id) setIsWorkspaceOpen(false);
       } else {
         setListTab("active");
       }
+      setCurrentPage(1);
+
       onNotify?.(
-        nextStatus === "archived"
+        isArchivedStatus(serverStatus)
           ? `Archived campaign "${project.name}".`
           : `Restored campaign "${project.name}" to Active.`
       );
@@ -674,6 +696,11 @@ export default function CampaignsSection({
       }
 
       setLocalDeletedIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
+      setLocalStatusById((prev) => {
+        const next = { ...prev };
+        delete next[project.id];
+        return next;
+      });
       if (selectedProjectId === project.id) {
         onSelectProject?.("");
         setIsWorkspaceOpen(false);
@@ -733,6 +760,8 @@ export default function CampaignsSection({
             hide_phone_numbers: Boolean(sourceProject.hide_phone_numbers),
             auto_dial: Boolean(sourceProject.auto_dial),
             status: "active",
+            is_copy: true,
+            copy_from_project_id: sourceProject.id,
             tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
           }),
         });
@@ -808,7 +837,7 @@ export default function CampaignsSection({
   if (!isWorkspaceOpen || !activeCampaign) {
     const totalCount = isAgent
       ? combinedProjects.length
-      : projectsCountAll || combinedProjects.length;
+      : Math.max(projectsCountAll || 0, combinedProjects.length);
     return (
       <section style={{ display: "grid", gap: 14 }}>
         <div
