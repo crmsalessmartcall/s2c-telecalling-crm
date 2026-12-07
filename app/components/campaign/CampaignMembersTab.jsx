@@ -2,7 +2,11 @@
 
 import { useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { canRoleBeAllocatedLeads } from "@/lib/hierarchy";
+import {
+  canRoleBeAllocatedLeads,
+  getDescendantUserIds,
+  HIERARCHY_ADMIN_ROLES,
+} from "@/lib/hierarchy";
 
 export default function CampaignMembersTab({
   session,
@@ -25,13 +29,28 @@ export default function CampaignMembersTab({
   const [transferTargetByUser, setTransferTargetByUser] = useState({});
 
   const projectId = campaign?.id || "";
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const isFullHierarchyAdmin = HIERARCHY_ADMIN_ROLES.has(normalizedRole);
 
-  // Only calling/operational users (TL, Supervisor, Agent) can be allocated leads
-  const allocatableUsers = useMemo(() => {
-    return (Array.isArray(teamUsers) ? teamUsers : []).filter((u) =>
-      canRoleBeAllocatedLeads(u?.role)
+  const subordinateIds = useMemo(() => {
+    if (!profile?.id) return new Set();
+    return getDescendantUserIds(teamUsers || [], profile.id);
+  }, [teamUsers, profile?.id]);
+
+  // Full admins see all allocatable tenant users; SV / TL see themselves + subordinates below them
+  const scopedRosterUsers = useMemo(() => {
+    const list = Array.isArray(teamUsers) ? teamUsers : [];
+    if (isFullHierarchyAdmin) return list;
+    if (!profile?.id) return [];
+    return list.filter(
+      (u) =>
+        String(u.id) === String(profile.id) || subordinateIds.has(String(u.id))
     );
-  }, [teamUsers]);
+  }, [teamUsers, isFullHierarchyAdmin, profile?.id, subordinateIds]);
+
+  const allocatableUsers = useMemo(() => {
+    return scopedRosterUsers.filter((u) => canRoleBeAllocatedLeads(u?.role));
+  }, [scopedRosterUsers]);
 
   const allocatableAssignedMemberIds = useMemo(() => {
     const allowedIds = new Set(allocatableUsers.map((u) => String(u.id)));
@@ -42,7 +61,7 @@ export default function CampaignMembersTab({
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = Array.isArray(teamUsers) ? teamUsers : [];
+    const list = scopedRosterUsers;
     if (!q) return list;
     return list.filter(
       (u) =>
@@ -51,14 +70,24 @@ export default function CampaignMembersTab({
         String(u.email || "").toLowerCase().includes(q) ||
         String(u.role || "").toLowerCase().includes(q)
     );
-  }, [teamUsers, search]);
+  }, [scopedRosterUsers, search]);
+
+  function canModifyUserMembership(targetUser) {
+    if (!canManageCampaign || !targetUser?.id) return false;
+    if (!canRoleBeAllocatedLeads(targetUser.role)) return false;
+    if (isFullHierarchyAdmin) return true;
+    // Creator / top member has access by default and can add/remove subordinates below them
+    return subordinateIds.has(String(targetUser.id));
+  }
 
   async function handleRemoveOrToggleMember(user, currentlyAssigned) {
     if (!projectId || !user?.id) return;
 
-    if (!currentlyAssigned && !canRoleBeAllocatedLeads(user.role)) {
+    if (!canModifyUserMembership(user)) {
       onNotify?.(
-        "Tenant Admin cannot be added to a campaign or allocated leads."
+        !canRoleBeAllocatedLeads(user.role)
+          ? "Tenant Admin cannot be added to a campaign or allocated leads."
+          : "You can only add or remove team members below you in your hierarchy."
       );
       return;
     }
@@ -113,7 +142,7 @@ export default function CampaignMembersTab({
               campaign_id: projectId,
               user_id: user.id,
               tenant_id:
-                profile?.role === "super_admin"
+                normalizedRole === "super_admin"
                   ? selectedTenantScope || undefined
                   : undefined,
             }),
@@ -128,7 +157,7 @@ export default function CampaignMembersTab({
             campaign_id: projectId,
             user_id: user.id,
           });
-          if (profile?.role === "super_admin" && selectedTenantScope) {
+          if (normalizedRole === "super_admin" && selectedTenantScope) {
             params.set("tenant_id", selectedTenantScope);
           }
           const res = await safeJsonFetch(
@@ -259,6 +288,13 @@ export default function CampaignMembersTab({
             Pending leads in project:{" "}
             <strong>{pendingCallLeads.length}</strong>. Use each member&apos;s{" "}
             <strong>User ID</strong> in CSV/API <code>user_id</code> assignment.
+            {!isFullHierarchyAdmin && (
+              <span>
+                {" "}
+                As campaign creator/lead, you have access by default and can add team
+                members below you in your hierarchy.
+              </span>
+            )}
           </div>
         </div>
 
@@ -277,7 +313,7 @@ export default function CampaignMembersTab({
           {canManageCampaign && (
             <button
               type="button"
-              disabled={distributing || allocatableAssignedMemberIds.size === 0}
+              disabled={distributing || allocatableAssignedMemberIds.length === 0}
               onClick={handleDistributePendingLeads}
               style={{
                 padding: "6px 12px",
@@ -319,7 +355,9 @@ export default function CampaignMembersTab({
         <tbody>
           {filteredUsers.map((u) => {
             const isAllocatable = canRoleBeAllocatedLeads(u?.role);
+            const isSelf = String(u.id) === String(profile?.id);
             const isAssigned = isAllocatable && assignedMemberIds.has(u.id);
+            const canToggleThisUser = canModifyUserMembership(u);
             const userLeadCount = (campaignLeads || []).filter(
               (l) => String(l.assigned_to) === String(u.id)
             ).length;
@@ -339,6 +377,18 @@ export default function CampaignMembersTab({
                 </td>
                 <td>
                   <strong>{u.full_name || u.email}</strong>
+                  {isSelf && !isFullHierarchyAdmin && (
+                    <span
+                      style={{
+                        marginLeft: 6,
+                        fontSize: 11,
+                        color: "#047857",
+                        fontWeight: 600,
+                      }}
+                    >
+                      (Default Access)
+                    </span>
+                  )}
                 </td>
                 <td>{u.email}</td>
                 <td>
@@ -373,10 +423,14 @@ export default function CampaignMembersTab({
                 <td>
                   {!isAllocatable ? (
                     <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                  ) : !canToggleThisUser ? (
+                    <span style={{ color: "#64748b", fontSize: 12 }}>
+                      {isAssigned ? "Active" : "View Only"}
+                    </span>
                   ) : (
                     <button
                       type="button"
-                      disabled={!canManageCampaign || savingUserId === u.id}
+                      disabled={savingUserId === u.id}
                       onClick={() => handleRemoveOrToggleMember(u, isAssigned)}
                       style={{
                         padding: "5px 10px",
