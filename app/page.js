@@ -130,6 +130,15 @@ const REPORTING_ROLES = new Set([
   "platform_ops",
 ]);
 
+const SINGLE_SESSION_ROLES = new Set([
+  "agent",
+  "supervisor",
+  "team_lead",
+  "team_leader",
+  "tl",
+]);
+
+const SESSION_TOKEN_KEY = "s2c_active_session_token";
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = [
   "inactive",
@@ -138,6 +147,63 @@ const ARCHIVED_STATUSES = [
   "completed",
   "disabled",
 ];
+
+function isSingleSessionRole(role) {
+  return SINGLE_SESSION_ROLES.has(String(role || "").trim().toLowerCase());
+}
+
+function getDeviceSummary() {
+  if (typeof navigator === "undefined") return "Browser";
+  const ua = navigator.userAgent || "";
+  const isMobile = /Android|iPhone|iPad|Mobile/i.test(ua);
+  const browser = /Edg/i.test(ua)
+    ? "Edge"
+    : /Chrome/i.test(ua)
+    ? "Chrome"
+    : /Firefox/i.test(ua)
+    ? "Firefox"
+    : /Safari/i.test(ua)
+    ? "Safari"
+    : "Browser";
+  return `${isMobile ? "Mobile" : "Desktop"} (${browser})`;
+}
+
+async function registerUserSession(userId, role) {
+  if (!userId) return null;
+  const res = await safeJsonFetch("/api/auth/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "register",
+      user_id: userId,
+      device_info: getDeviceSummary(),
+    }),
+  });
+  const data = res?.data || {};
+  if (data?.session_token && typeof window !== "undefined") {
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, data.session_token);
+  }
+  if (isSingleSessionRole(role)) {
+    await supabase.auth.signOut({ scope: "others" }).catch(() => {});
+  }
+  return data;
+}
+
+async function notifySessionLogout(userId) {
+  if (typeof window === "undefined") return;
+  const token = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+  window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  if (!userId || !token) return;
+  await fetch("/api/auth/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "logout",
+      user_id: userId,
+      session_token: token,
+    }),
+  }).catch(() => {});
+}
 
 class SectionErrorBoundary extends React.Component {
   constructor(props) {
@@ -395,6 +461,63 @@ export default function HomePage() {
       setActiveTab(fallbackTab);
     }
   }, [isTenantAdmin, activeTab, allowedTabs]);
+
+  // Enforce single active session for agent, supervisor, and team_lead/tl
+  useEffect(() => {
+    if (!profile?.id) return;
+    if (!isSingleSessionRole(profile.role)) return;
+
+    let cancelled = false;
+
+    async function validateSession() {
+      if (cancelled || typeof window === "undefined") return;
+      const token = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+
+      if (!token) {
+        const reg = await registerUserSession(profile.id, profile.role);
+        if (!cancelled && reg?.previous_session_terminated && reg?.message) {
+          setStatusMessage(reg.message);
+        }
+        return;
+      }
+
+      const res = await safeJsonFetch("/api/auth/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "validate",
+          user_id: profile.id,
+          session_token: token,
+        }),
+      });
+
+      if (!cancelled && res?.ok && res?.data?.valid === false) {
+        window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+        await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+        hydratedOnceRef.current = false;
+        sessionRef.current = null;
+        profileRef.current = null;
+        setSession(null);
+        setProfile(null);
+        setActiveTab("");
+        setAuthError(
+          res.data?.message ||
+            "You have been logged out because a new session was initiated on another device or tab."
+        );
+      }
+    }
+
+    validateSession();
+    const interval = window.setInterval(validateSession, 15000);
+    const onFocus = () => validateSession();
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [profile?.id, profile?.role]);
 
   const eligibleAllocationUsers = useMemo(() => {
     return (teamUsers || []).filter((u) => canRoleBeAllocatedLeads(u?.role));
@@ -1003,9 +1126,8 @@ export default function HomePage() {
   }, [activeTab, session?.access_token, profile, loadCampaignMembers]);
 
   const hydrateSession = useCallback(
-    async (forceLandingTab = false) => {
+    async (forceLandingTab = false, registerOnLogin = false) => {
       setLoading(true);
-      setStatusMessage("");
       setDismissedExpiryAlert(false);
       try {
         const { data } = await supabase.auth.getSession();
@@ -1050,6 +1172,17 @@ export default function HomePage() {
           return;
         }
 
+        let sessionReg = null;
+        if (registerOnLogin) {
+          sessionReg = await registerUserSession(currentSession.user.id, prof.role);
+        }
+
+        if (registerOnLogin && sessionReg?.previous_session_terminated && sessionReg?.message) {
+          setStatusMessage(sessionReg.message);
+        } else if (registerOnLogin) {
+          setStatusMessage("");
+        }
+
         sessionRef.current = currentSession;
         profileRef.current = prof;
         setSession(currentSession);
@@ -1067,7 +1200,7 @@ export default function HomePage() {
   useEffect(() => {
     if (!hydratedOnceRef.current) {
       hydratedOnceRef.current = true;
-      hydrateSession(true);
+      hydrateSession(true, false);
     }
 
     const { data: listener } = supabase.auth.onAuthStateChange(
@@ -1224,7 +1357,7 @@ export default function HomePage() {
         return;
       }
       hydratedOnceRef.current = true;
-      await hydrateSession(true);
+      await hydrateSession(true, true);
     } finally {
       setSubmittingLogin(false);
     }
@@ -1412,7 +1545,10 @@ export default function HomePage() {
             );
           }
         }}
-        onSignedOut={() => {
+        onSignedOut={async () => {
+          await notifySessionLogout(
+            profileRef.current?.id || sessionRef.current?.user?.id
+          );
           hydratedOnceRef.current = false;
           sessionRef.current = null;
           profileRef.current = null;
