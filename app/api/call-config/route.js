@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getServiceSupabase } from "@/lib/supabaseServer";
 import { recordAdminActivity } from "@/lib/activityTracker";
 
 const UUID_REGEX =
@@ -76,19 +76,6 @@ function isUuid(val) {
   return UUID_REGEX.test(String(val || "").trim());
 }
 
-function getSupabaseServer() {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || "";
-  const key =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    "";
-  if (!url || !key) return null;
-  return createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-}
-
 function getBearerToken(req) {
   const authHeader =
     req.headers.get("authorization") || req.headers.get("Authorization") || "";
@@ -122,6 +109,21 @@ async function resolveCallerProfile(supabase, req) {
   } catch {
     return null;
   }
+}
+
+async function resolveProjectInfo(supabase, projectId) {
+  if (!projectId || !isUuid(projectId)) return null;
+  for (const table of ["projects", "campaigns"]) {
+    const { data, error } = await supabase
+      .from(table)
+      .select("id, name, tenant_id")
+      .eq("id", projectId)
+      .maybeSingle();
+    if (!error && data) {
+      return data;
+    }
+  }
+  return null;
 }
 
 export async function readGlobalCampaignDefaults(supabase) {
@@ -267,17 +269,9 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
     if (isUuid(trimmed)) return trimmed;
   }
 
-  if (projectId && isUuid(projectId)) {
-    for (const table of ["campaigns", "projects"]) {
-      const { data, error } = await supabase
-        .from(table)
-        .select("tenant_id")
-        .eq("id", projectId)
-        .maybeSingle();
-      if (!error && data?.tenant_id && isUuid(data.tenant_id)) {
-        return String(data.tenant_id).trim();
-      }
-    }
+  const projInfo = await resolveProjectInfo(supabase, projectId);
+  if (projInfo?.tenant_id && isUuid(projInfo.tenant_id)) {
+    return String(projInfo.tenant_id).trim();
   }
 
   if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
@@ -302,17 +296,6 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
         .maybeSingle();
       if (profileById?.tenant_id && isUuid(profileById.tenant_id)) {
         return String(profileById.tenant_id).trim();
-      }
-
-      if (authUser.email) {
-        const { data: profileByEmail } = await supabase
-          .from("profiles")
-          .select("tenant_id")
-          .eq("email", authUser.email)
-          .maybeSingle();
-        if (profileByEmail?.tenant_id && isUuid(profileByEmail.tenant_id)) {
-          return String(profileByEmail.tenant_id).trim();
-        }
       }
     }
   }
@@ -445,7 +428,7 @@ async function queryByProjectOrCampaign(supabase, table, idVal) {
 
 export async function GET(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -492,7 +475,7 @@ export async function GET(req) {
 
 export async function POST(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -522,6 +505,7 @@ export async function POST(req) {
       projectId,
       callerProfile,
     });
+    const projInfo = await resolveProjectInfo(supabase, projectId);
 
     let payload = {};
     if (kind === "disposition") {
@@ -582,28 +566,29 @@ export async function POST(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const categoryMap = {
-      disposition: "disposition",
-      field: "campaign",
-      form: "campaign",
-    };
-    const actionMap = {
-      disposition: "disposition_added",
-      field: "campaign_field_added",
-      form: "campaign_form_added",
-    };
+    const effectiveTenantId =
+      data?.tenant_id || projInfo?.tenant_id || tenantId || null;
 
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId: data?.tenant_id || tenantId,
-      actor: callerProfile,
-      category: categoryMap[kind] || "campaign",
-      action: actionMap[kind] || `${kind}_added`,
+      tenantId: effectiveTenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
+      category: kind === "disposition" ? "disposition" : "campaign",
+      action:
+        kind === "disposition"
+          ? "disposition_added"
+          : kind === "field"
+          ? "campaign_field_added"
+          : "campaign_form_added",
       entityType: kind,
       entityId: data?.id || null,
-      entityName: data?.label || data?.name || payload.label || payload.name || kind,
+      entityName:
+        data?.label || data?.name || payload.label || payload.name || kind,
       details: {
-        campaign_id: projectId || "global",
+        campaign: projInfo?.name || projectId || "global",
       },
     });
 
@@ -618,7 +603,7 @@ export async function POST(req) {
 
 export async function PATCH(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -698,18 +683,23 @@ export async function PATCH(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const rowProjId = data?.project_id || data?.campaign_id || null;
+    const projInfo = await resolveProjectInfo(supabase, rowProjId);
     const tenantId = await resolveTenantId({
       supabase,
       req,
       body,
-      projectId: data?.project_id || data?.campaign_id || null,
+      projectId: rowProjId,
       callerProfile,
     });
 
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId: data?.tenant_id || tenantId,
-      actor: callerProfile,
+      tenantId: data?.tenant_id || projInfo?.tenant_id || tenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
       category: kind === "disposition" ? "disposition" : "campaign",
       action:
         kind === "disposition"
@@ -721,7 +711,7 @@ export async function PATCH(req) {
       entityId: data?.id || id,
       entityName: data?.label || data?.name || id,
       details: {
-        campaign_id: data?.project_id || data?.campaign_id || "global",
+        campaign: projInfo?.name || rowProjId || "global",
       },
     });
 
@@ -736,7 +726,7 @@ export async function PATCH(req) {
 
 export async function DELETE(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -792,10 +782,28 @@ export async function DELETE(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const rowProjId =
+      existingRow?.project_id ||
+      existingRow?.campaign_id ||
+      searchParams.get("project_id") ||
+      searchParams.get("campaign_id") ||
+      null;
+    const projInfo = await resolveProjectInfo(supabase, rowProjId);
+    const resolvedTenantId =
+      existingRow?.tenant_id ||
+      projInfo?.tenant_id ||
+      callerProfile?.tenant_id ||
+      searchParams.get("tenant_id") ||
+      body?.tenant_id ||
+      null;
+
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId: existingRow?.tenant_id || callerProfile?.tenant_id || null,
-      actor: callerProfile,
+      tenantId: resolvedTenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
       category: kind === "disposition" ? "disposition" : "campaign",
       action:
         kind === "disposition"
@@ -807,8 +815,7 @@ export async function DELETE(req) {
       entityId: id,
       entityName: existingRow?.label || existingRow?.name || id,
       details: {
-        campaign_id:
-          existingRow?.project_id || existingRow?.campaign_id || "global",
+        campaign: projInfo?.name || rowProjId || "global",
       },
     });
 
