@@ -1,3 +1,4 @@
+javascript
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -5,6 +6,7 @@ import {
   normalizeAndValidatePhone,
   normalizeFieldKey,
 } from "@/lib/ingestHelpers";
+import { recordAdminActivity } from "@/lib/activityTracker";
 
 export const dynamic = "force-dynamic";
 
@@ -73,7 +75,7 @@ export async function POST(req) {
 
     const { data: profile } = await supabase
       .from("profiles")
-      .select("id, role, tenant_id")
+      .select("id, role, tenant_id, full_name, email")
       .eq("id", authData.user.id)
       .maybeSingle();
 
@@ -91,6 +93,16 @@ export async function POST(req) {
         ? body?.tenant_id || profile.tenant_id || null
         : profile.tenant_id || null;
 
+    let campaignName = null;
+    if (projectId) {
+      const { data: proj } = await supabase
+        .from("projects")
+        .select("name")
+        .eq("id", projectId)
+        .maybeSingle();
+      campaignName = proj?.name || null;
+    }
+
     const incomingRows = Array.isArray(body?.rows)
       ? body.rows
       : Array.isArray(body?.leads)
@@ -104,7 +116,6 @@ export async function POST(req) {
       );
     }
 
-    // Load tenant profiles so row.user_id / row.assigned_to maps cleanly to profiles.id (uuid)
     let profileQuery = supabase.from("profiles").select("id, user_id, email");
     if (tenantId) {
       profileQuery = profileQuery.eq("tenant_id", tenantId);
@@ -327,9 +338,29 @@ export async function POST(req) {
       }
     }
 
+    const uploadedCount = createdCount + updatedCount;
+    if (uploadedCount > 0) {
+      await recordAdminActivity({
+        supabaseClient: supabase,
+        tenantId,
+        actor: profile,
+        category: "leads",
+        action: "leads_uploaded",
+        entityType: projectId ? "campaign" : "leads",
+        entityId: projectId || null,
+        entityName: campaignName || projectId || "Bulk Lead Import",
+        details: {
+          uploaded_count: uploadedCount,
+          created_count: createdCount,
+          updated_count: updatedCount,
+          error_count: errors.length,
+        },
+      });
+    }
+
     return NextResponse.json({
       ok: true,
-      uploaded_count: createdCount + updatedCount,
+      uploaded_count: uploadedCount,
       created_count: createdCount,
       updated_count: updatedCount,
       error_count: errors.length,
