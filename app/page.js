@@ -1989,9 +1989,3 @@ export default function HomePage() {
     </div>
   );
 }
-```[cite: 27]
-
----
-
-### One Quick Check on `PortalHeader.jsx` (Logout Button)
-If you want to make sure clicking **Logout** always calls `onSignedOut` cleanly, check `app/components/PortalHeader.jsx`—if you'd like to share it, I can verify that its logout handler calls `supabase.auth.signOut()` and triggers `onSignedOut` so `notifySessionLogout` runs right away[cite: 27].
