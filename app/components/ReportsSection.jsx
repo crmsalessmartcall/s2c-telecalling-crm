@@ -2186,12 +2186,3 @@ export default function ReportsSection({
     </section>
   );
 }
-```
-
-<ElicitationsGroup message="If you run into issues or need help wiring the session backend:">
-  <Elicitation label="Still seeing render error" query="I pasted ReportsSection.jsx and still see a render error. What should I check next?"/>
-  <Elicitation label="Wire /api/reports sessions" query="How do I return user_session_logs from /api/reports so hourly login counts stay accurate?"/>
-  <Elicitation label="Hook login and logout" query="Where should I call register, validate, and logout on /api/auth/session from the frontend?"/>
-</ElicitationsGroup>
-
-<FollowUp label="Want me to wire /api/auth/session on the frontend so sessions log and enforce single login?" query="Yes, show me how to call register, validate, and logout on /api/auth/session from the frontend so sessions are recorded and older sessions are logged out."/>
