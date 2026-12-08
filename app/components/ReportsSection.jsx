@@ -48,6 +48,53 @@ function getUniqueCustomerKey(call) {
   return `call:${String(call?.id || Math.random())}`;
 }
 
+function getSupervisorRefId(user) {
+  return String(
+    user?.reporting_to ||
+      user?.supervisor_id ||
+      user?.manager_id ||
+      user?.team_leader_id ||
+      user?.tl_id ||
+      user?.parent_id ||
+      ""
+  ).trim();
+}
+
+function collectDownwardHierarchyIds(allUsers = [], rootUserId = "") {
+  const rootId = String(rootUserId || "").trim();
+  const included = new Set();
+  if (!rootId) return included;
+  included.add(rootId);
+
+  let added = true;
+  while (added) {
+    added = false;
+    for (const u of allUsers || []) {
+      const uid = String(u?.id || "").trim();
+      if (!uid || included.has(uid)) continue;
+      const parentId = getSupervisorRefId(u);
+      if (parentId && included.has(parentId)) {
+        included.add(uid);
+        added = true;
+      }
+    }
+  }
+  return included;
+}
+
+function isSessionRowActive(sessionRow) {
+  const st = String(sessionRow?.status || "").trim().toLowerCase();
+  if (st === "logged_out" || st === "logout" || st === "ended" || st === "expired") {
+    return false;
+  }
+  const logoutAt =
+    sessionRow?.logout_at || sessionRow?.logged_out_at || sessionRow?.ended_at || "";
+  if (st === "active" || st === "online" || st === "logged_in") {
+    return !logoutAt;
+  }
+  return !logoutAt;
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -137,18 +184,54 @@ export default function ReportsSection({
   const isTenantAdmin = isTenantAdminRole(role);
   const isFullTenantViewer =
     isTenantAdmin ||
-    ["super_admin", "admin", "billing", "support", "noc", "provisioning", "platform_ops"].includes(
-      role
-    );
+    [
+      "super_admin",
+      "admin",
+      "billing",
+      "support",
+      "noc",
+      "provisioning",
+      "platform_ops",
+    ].includes(role);
   const isAgentRole = role === "agent";
 
-  const visibleUsers = useMemo(() => {
-    const baseList = Array.isArray(teamUsers) ? [...teamUsers] : [];
-    if (profile?.id && !baseList.some((u) => String(u.id) === String(profile.id))) {
-      baseList.unshift(profile);
+  const combinedPoolUsers = useMemo(() => {
+    const map = new Map();
+    for (const u of Array.isArray(teamUsers) ? teamUsers : []) {
+      if (u?.id) map.set(String(u.id), u);
     }
-    return resolveHierarchyVisibleUsers(baseList, profile);
+    if (profile?.id && !map.has(String(profile.id))) {
+      map.set(String(profile.id), profile);
+    }
+    return Array.from(map.values());
   }, [teamUsers, profile]);
+
+  const visibleUsers = useMemo(() => {
+    const helperResolved = resolveHierarchyVisibleUsers(combinedPoolUsers, profile);
+    if (isFullTenantViewer) {
+      return helperResolved.length > 0 ? helperResolved : combinedPoolUsers;
+    }
+    if (isAgentRole) {
+      return profile?.id
+        ? combinedPoolUsers.filter((u) => String(u.id) === String(profile.id))
+        : [];
+    }
+
+    const downwardIds = collectDownwardHierarchyIds(combinedPoolUsers, profile?.id);
+    const merged = new Map();
+    for (const u of helperResolved) {
+      if (u?.id) merged.set(String(u.id), u);
+    }
+    for (const u of combinedPoolUsers) {
+      if (u?.id && downwardIds.has(String(u.id))) {
+        merged.set(String(u.id), u);
+      }
+    }
+    if (profile?.id && !merged.has(String(profile.id))) {
+      merged.set(String(profile.id), profile);
+    }
+    return Array.from(merged.values());
+  }, [combinedPoolUsers, profile, isFullTenantViewer, isAgentRole]);
 
   const visibleUserIds = useMemo(
     () => new Set(visibleUsers.map((u) => String(u.id))),
@@ -162,6 +245,24 @@ export default function ReportsSection({
     }
     return map;
   }, [visibleUsers]);
+
+  const activeSessionUserIds = useMemo(() => {
+    const activeSet = new Set();
+    const rawSessions = Array.isArray(reportData?.session_logs)
+      ? reportData.session_logs
+      : [];
+    for (const s of rawSessions) {
+      const uid = String(s?.user_id || s?.profile_id || "").trim();
+      if (!uid) continue;
+      if (isSessionRowActive(s)) {
+        activeSet.add(uid);
+      }
+    }
+    if (profile?.id) {
+      activeSet.add(String(profile.id));
+    }
+    return activeSet;
+  }, [reportData?.session_logs, profile?.id]);
 
   const projectNameById = useMemo(() => {
     const map = {};
@@ -508,6 +609,7 @@ export default function ReportsSection({
 
           const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
           const logoutMs = logoutAt ? new Date(logoutAt).getTime() : NaN;
+          const isStillActive = isSessionRowActive(s);
           const endMs = !Number.isNaN(logoutMs) ? logoutMs : nowMs;
           const durationSec =
             !Number.isNaN(loginMs) && endMs >= loginMs
@@ -519,7 +621,7 @@ export default function ReportsSection({
             rawStatus ||
             (s.terminated_reason
               ? "Replaced by New Session"
-              : logoutAt
+              : !isStillActive && logoutAt
               ? "Logged Out"
               : "Active");
 
@@ -531,7 +633,7 @@ export default function ReportsSection({
             email: u?.email || s.email || "-",
             role: u?.role || s.role || "agent",
             login_at: loginAt,
-            logout_at: logoutAt,
+            logout_at: isStillActive ? "" : logoutAt,
             duration_seconds: durationSec,
             duration_label: durationSec > 0 ? formatHhMmSs(durationSec) : "-",
             status: statusLabel,
@@ -582,7 +684,9 @@ export default function ReportsSection({
           u.last_seen_at &&
           new Date(u.last_seen_at).getTime() <= effectiveEndMs &&
           inDateRange(u.last_seen_at, targetDay.start, new Date(effectiveEndMs));
-        return Boolean(loginOk || logoutOk || seenOk);
+        const isSelfToday =
+          safeSessionYmd === todayIstYmd && String(u.id) === String(profile?.id || "");
+        return Boolean(loginOk || logoutOk || seenOk || isSelfToday);
       })
       .map((u) => {
         const loginAt = u.last_login_at || u.last_seen_at || "";
@@ -593,6 +697,9 @@ export default function ReportsSection({
           !Number.isNaN(loginMs) && !Number.isNaN(logoutMs) && logoutMs >= loginMs
             ? Math.round((logoutMs - loginMs) / 1000)
             : 0;
+        const isActiveNow =
+          activeSessionUserIds.has(String(u.id)) ||
+          (safeSessionYmd === todayIstYmd && String(u.id) === String(profile?.id || ""));
         return {
           id: `prof-sess-${u.id}`,
           user_id: String(u.id),
@@ -601,10 +708,10 @@ export default function ReportsSection({
           email: u.email || "-",
           role: u.role || "agent",
           login_at: loginAt,
-          logout_at: logoutAt,
+          logout_at: isActiveNow ? "" : logoutAt,
           duration_seconds: durationSec,
           duration_label: durationSec > 0 ? formatHhMmSs(durationSec) : "-",
-          status: logoutAt ? "Logged Out" : "Active",
+          status: isActiveNow ? "Active" : logoutAt ? "Logged Out" : "Active",
           device_info: u.last_device || "-",
         };
       })
@@ -618,6 +725,8 @@ export default function ReportsSection({
     visibleUserIds,
     selectedUserId,
     visibleUsers,
+    profile?.id,
+    activeSessionUserIds,
   ]);
 
   const filteredSessionRows = useMemo(() => {
@@ -716,69 +825,70 @@ export default function ReportsSection({
 
       const loggedInUserIds = new Set();
 
-      if (daySessions.length > 0) {
-        for (const s of daySessions) {
-          const uid = String(s.user_id || s.profile_id || "");
-          if (!uid || !allowedSessionUsers.has(uid)) continue;
+      for (const s of daySessions) {
+        const uid = String(s.user_id || s.profile_id || "");
+        if (!uid || !allowedSessionUsers.has(uid)) continue;
 
-          const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
-          const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
-          const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
-          const rawLogoutMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
-          const effectiveLogoutMs = Math.min(
-            Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
-            nowMs
-          );
+        const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+        const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
+        const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+        const stillActive = isSessionRowActive(s);
+        const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
+        const effectiveLogoutMs = Math.min(
+          Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
+          nowMs
+        );
 
-          if (
-            !Number.isNaN(loginMs) &&
-            loginMs <= nowMs &&
-            loginMs <= slotEndMs &&
-            effectiveLogoutMs >= slotStartMs
-          ) {
-            loggedInUserIds.add(uid);
-          }
+        if (
+          !Number.isNaN(loginMs) &&
+          loginMs <= nowMs &&
+          loginMs <= slotEndMs &&
+          effectiveLogoutMs >= slotStartMs
+        ) {
+          loggedInUserIds.add(uid);
         }
-      } else {
-        for (const c of slotCalls) {
-          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
-          const actorId = String(
-            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
-          );
-          if (actorId && allowedSessionUsers.has(actorId)) {
-            loggedInUserIds.add(actorId);
-          }
+      }
+
+      for (const c of slotCalls) {
+        const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+        const actorId = String(
+          c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+        );
+        if (actorId && allowedSessionUsers.has(actorId)) {
+          loggedInUserIds.add(actorId);
         }
+      }
 
-        for (const uid of allowedSessionUsers) {
-          const u = userById[uid];
-          const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
-          const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
-          const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
-          const isCurrentUserSlot =
-            isViewingToday && uid === String(profile?.id || "") && slotStartMs <= nowMs;
+      for (const uid of allowedSessionUsers) {
+        const u = userById[uid];
+        const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
+        const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
+        const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
+        const isCurrentUserSlot =
+          isViewingToday && uid === String(profile?.id || "") && slotStartMs <= nowMs;
 
-          const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= nowMs;
-          const effectiveLogoutMs = !Number.isNaN(logoutMs)
-            ? Math.min(logoutMs, nowMs)
-            : !Number.isNaN(seenMs)
-            ? Math.min(seenMs, nowMs)
-            : nowMs;
+        const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= nowMs;
+        const effectiveLogoutMs = !Number.isNaN(logoutMs)
+          ? Math.min(logoutMs, nowMs)
+          : !Number.isNaN(seenMs)
+          ? Math.min(seenMs, nowMs)
+          : nowMs;
 
-          const activeInSlot =
-            (hasValidLogin && loginMs <= slotEndMs && effectiveLogoutMs >= slotStartMs) ||
-            isCurrentUserSlot;
+        const activeInSlot =
+          (hasValidLogin && loginMs <= slotEndMs && effectiveLogoutMs >= slotStartMs) ||
+          isCurrentUserSlot;
 
-          if (activeInSlot) {
-            loggedInUserIds.add(uid);
-          }
+        if (activeInSlot) {
+          loggedInUserIds.add(uid);
         }
       }
 
       const agentNames = Array.from(loggedInUserIds)
         .map((uid) => {
           const u = userById[uid];
-          return u ? u.full_name || u.email || uid : uid;
+          const baseName = u ? u.full_name || u.email || uid : uid;
+          const roleLabel = u?.role ? String(u.role).replace(/_/g, " ") : "";
+          return roleLabel && !isFullTenantViewer ? `${baseName} (${roleLabel})` : baseName;
         })
         .sort((a, b) => a.localeCompare(b));
 
@@ -811,6 +921,7 @@ export default function ReportsSection({
     const today = getIstDayBounds(0);
     const nowMs = Date.now();
     const rawLogs = Array.isArray(callLogs) ? callLogs : [];
+    const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
 
     const scopedUsers = visibleUsers.filter((u) => {
       if (!u?.id) return false;
@@ -838,6 +949,30 @@ export default function ReportsSection({
         return inDateRange(c.created_at, today.start, today.end);
       });
 
+      const userTodaySessions = rawSessions.filter((s) => {
+        const sUid = String(s?.user_id || s?.profile_id || "").trim();
+        if (sUid !== uid) return false;
+        const loginAt = s?.login_at || s?.logged_in_at || s?.started_at || s?.created_at || "";
+        const logoutAt = s?.logout_at || s?.logged_out_at || s?.ended_at || "";
+        const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+        if (Number.isNaN(loginMs) || loginMs > nowMs) return false;
+        const logoutMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
+        return loginMs <= today.end.getTime() && logoutMs >= today.start.getTime();
+      });
+
+      const latestSessionMs = userTodaySessions.reduce((maxVal, s) => {
+        const loginAt = s?.login_at || s?.logged_in_at || s?.started_at || s?.created_at || "";
+        const logoutAt = s?.logout_at || s?.logged_out_at || s?.ended_at || "";
+        const lMs = loginAt ? new Date(loginAt).getTime() : 0;
+        const oMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
+        return Math.max(maxVal, Number.isNaN(lMs) ? 0 : lMs, Number.isNaN(oMs) ? 0 : oMs);
+      }, 0);
+
+      const hasActiveSessionToday =
+        userTodaySessions.some((s) => isSessionRowActive(s)) ||
+        activeSessionUserIds.has(uid) ||
+        uid === String(profile?.id || "");
+
       const callTimes = userTodayCalls
         .map((c) => new Date(c.created_at).getTime())
         .filter((t) => !Number.isNaN(t))
@@ -855,13 +990,20 @@ export default function ReportsSection({
           ? new Date(u.last_login_at).getTime()
           : 0;
 
-      const latestActivityMs = Math.max(lastCallMs || 0, lastSeenTodayMs, lastLoginTodayMs);
+      const latestActivityMs = Math.max(
+        lastCallMs || 0,
+        lastSeenTodayMs,
+        lastLoginTodayMs,
+        latestSessionMs,
+        hasActiveSessionToday ? nowMs : 0
+      );
 
       const loggedInToday =
         callTimes.length > 0 ||
         lastSeenTodayMs > 0 ||
         lastLoginTodayMs > 0 ||
-        uid === String(profile?.id || "");
+        userTodaySessions.length > 0 ||
+        hasActiveSessionToday;
 
       const active15Min = latestActivityMs > 0 && nowMs - latestActivityMs <= FIFTEEN_MIN_MS;
       const active1Hour = latestActivityMs > 0 && nowMs - latestActivityMs <= ONE_HOUR_MS;
@@ -914,7 +1056,16 @@ export default function ReportsSection({
       active1hCount,
       inactive1hCount,
     };
-  }, [visibleUsers, callLogs, leadById, selectedUserId, selectedProjectId, profile?.id]);
+  }, [
+    visibleUsers,
+    callLogs,
+    reportData?.session_logs,
+    leadById,
+    selectedUserId,
+    selectedProjectId,
+    profile?.id,
+    activeSessionUserIds,
+  ]);
 
   const filteredTrackingRows = useMemo(() => {
     const q = trackingSearch.trim().toLowerCase();
@@ -1747,10 +1898,10 @@ export default function ReportsSection({
       return `Admin View · ${rangeLabel} · ${visibleUsers.length} user(s)`;
     }
     if (role === "supervisor") {
-      return `Supervisor View · ${rangeLabel} · ${visibleUsers.length} visible`;
+      return `Supervisor View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible`;
     }
     if (role === "team_leader" || role === "team_lead") {
-      return `Team Leader View · ${rangeLabel} · ${visibleUsers.length} visible`;
+      return `Team Leader View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible`;
     }
     if (isAgentRole) {
       return `Agent View · ${rangeLabel}`;
