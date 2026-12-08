@@ -580,9 +580,14 @@ export default function ReportsSection({
     );
   }, [normalizedSessions, sessionSearch]);
 
-  // 12-Hour AM/PM Hourly Report (Calls Made + Logged-In Agents per Hour for Selected Date)
+  // 12-Hour AM/PM Hourly Report:
+  // - Counts calls made in each 1-hour slot for the selected date
+  // - Counts distinct logged-in users in each 1-hour slot purely from session/login activity
+  //   (independent of whether calls were made; multiple login/logout events by the same user
+  //    in the same hour slot count as 1 user)
   const hourlyReportRows = useMemo(() => {
     const dayBounds = getIstDayBounds(0, hourlyReportDate);
+    const isViewingToday = (hourlyReportDate || getTodayIstYmd()) === getTodayIstYmd();
     const rawLogs = Array.isArray(callLogs) ? callLogs : [];
 
     const dayCalls = rawLogs.filter((c) => {
@@ -609,18 +614,23 @@ export default function ReportsSection({
     });
 
     const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
+    const allowedSessionUsers = new Set(
+      visibleUsers
+        .filter((u) => {
+          if (!u?.id) return false;
+          if (selectedUserId !== "all" && selectedUserId !== "__unassigned__") {
+            return String(u.id) === String(selectedUserId);
+          }
+          return true;
+        })
+        .map((u) => String(u.id))
+    );
+
     const daySessions = rawSessions.filter((s) => {
       const uid = String(s.user_id || s.profile_id || "");
-      if (!isFullTenantViewer && (!uid || !visibleUserIds.has(uid))) {
-        return false;
-      }
-      if (
-        selectedUserId !== "all" &&
-        selectedUserId !== "__unassigned__" &&
-        uid !== String(selectedUserId)
-      ) {
-        return false;
-      }
+      if (!uid) return false;
+      if (!allowedSessionUsers.has(uid)) return false;
+
       const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
       const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
       return (
@@ -638,27 +648,44 @@ export default function ReportsSection({
       const slotCalls = dayCalls.filter((c) => getIstHourOfDay(c.created_at) === hour24);
       const slotConnected = slotCalls.filter((c) => isConnectedCallRow(c)).length;
 
+      // Deduplicated per hour slot: if a user logs in & out multiple times in the same hour,
+      // adding uid to `loggedInUserIds` counts that user once (1).
+      // If two distinct users log in/out in that hour, both are added so count is 2.
       const loggedInUserIds = new Set();
 
       if (daySessions.length > 0) {
         for (const s of daySessions) {
           const uid = String(s.user_id || s.profile_id || "");
-          if (!uid) continue;
+          if (!uid || !allowedSessionUsers.has(uid)) continue;
+
           const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
           const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
           const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
           const logoutMs = logoutAt ? new Date(logoutAt).getTime() : Date.now();
+
           if (!Number.isNaN(loginMs) && loginMs <= slotEndMs && logoutMs >= slotStartMs) {
             loggedInUserIds.add(uid);
           }
         }
       } else {
-        for (const c of slotCalls) {
-          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
-          const actorId = String(
-            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
-          );
-          if (actorId) loggedInUserIds.add(actorId);
+        // Session-based fallback from user login/last-seen timestamps & active user on Today
+        for (const uid of allowedSessionUsers) {
+          const u = userById[uid];
+          const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
+          const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
+          const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
+          const isCurrentUserToday = isViewingToday && uid === String(profile?.id || "");
+
+          const sessionOverlapsSlot =
+            (!Number.isNaN(loginMs) &&
+              loginMs <= slotEndMs &&
+              (!Number.isNaN(logoutMs) ? logoutMs >= slotStartMs : true)) ||
+            (!Number.isNaN(seenMs) && seenMs >= slotStartMs && seenMs <= slotEndMs) ||
+            isCurrentUserToday;
+
+          if (sessionOverlapsSlot) {
+            loggedInUserIds.add(uid);
+          }
         }
       }
 
@@ -689,7 +716,9 @@ export default function ReportsSection({
     selectedProjectId,
     selectedUserId,
     reportData?.session_logs,
+    visibleUsers,
     userById,
+    profile?.id,
   ]);
 
   const agentTrackingReport = useMemo(() => {
