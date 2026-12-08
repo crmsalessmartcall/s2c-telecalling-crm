@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { supabase } from "@/lib/supabaseClient";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { isOfficialEmail } from "@/lib/hierarchy";
 
 const PENDING_STORAGE_KEY = "s2c_pending_trial_signup";
 const DEFAULT_RESEND_COOLDOWN_SEC = 60;
+
+function clean(val) {
+  return String(val || "").trim();
+}
 
 function extractWaitSeconds(message = "") {
   const text = String(message || "");
@@ -86,7 +89,7 @@ export default function SignupPage() {
         username: res.data.username || signupData.admin_email,
         login_url: res.data.login_url || loginUrl,
         credentials_email_sent: Boolean(res.data.credentials_email_sent),
-        guide_attached: Boolean(res.data.guide_attached),
+        email_reason: res.data?.email_status?.reason || "",
         message:
           res.data.message ||
           "Thank you! Verification is completed and you can now proceed with your user account setup.",
@@ -113,19 +116,17 @@ export default function SignupPage() {
     const queryEmail = clean(searchParams.get("email")).toLowerCase();
     const queryCompany = clean(searchParams.get("company"));
     const queryName = clean(searchParams.get("name"));
-    const queryPw = searchParams.get("pw") || "";
 
-    const effectivePending =
-      saved?.admin_email
-        ? saved
-        : queryEmail
-        ? {
-            company_name: queryCompany || `${queryEmail.split("@")[0]} Workspace`,
-            admin_name: queryName || queryEmail.split("@")[0],
-            admin_email: queryEmail,
-            admin_password: queryPw,
-          }
-        : null;
+    const effectivePending = saved?.admin_email
+      ? saved
+      : queryEmail
+      ? {
+          company_name: queryCompany || `${queryEmail.split("@")[0]} Workspace`,
+          admin_name: queryName || queryEmail.split("@")[0],
+          admin_email: queryEmail,
+          admin_password: "",
+        }
+      : null;
 
     const hash = window.location.hash || "";
     const hasExpiredLink =
@@ -149,10 +150,6 @@ export default function SignupPage() {
     }
   }, [runVerifyAndProvision]);
 
-  function clean(val) {
-    return String(val || "").trim();
-  }
-
   async function handleSendVerification(e) {
     e.preventDefault();
     setErrorMsg("");
@@ -165,9 +162,9 @@ export default function SignupPage() {
       return;
     }
 
-    const cleanCompany = companyName.trim();
-    const cleanName = adminName.trim();
-    const cleanEmail = adminEmail.trim().toLowerCase();
+    const cleanCompany = clean(companyName);
+    const cleanName = clean(adminName);
+    const cleanEmail = clean(adminEmail).toLowerCase();
 
     setSubmitting(true);
     try {
@@ -213,9 +210,19 @@ export default function SignupPage() {
         );
       }
 
-      setInfoMsg(
-        `Verification email sent to ${cleanEmail}. Please check your inbox (and Spam/Junk) and click the verification link. Resend is available if the email does not arrive.`
-      );
+      const mailSent = Boolean(res.data?.verification_email_status?.sent);
+      const mailReason = res.data?.verification_email_status?.reason;
+      if (mailSent) {
+        setInfoMsg(
+          `Verification email sent to ${cleanEmail}. Please check your inbox (and Spam/Junk) and click the verification link.`
+        );
+      } else {
+        setInfoMsg(
+          `Signup started for ${cleanEmail}. If the email does not arrive shortly, use Resend Verification Email.${
+            mailReason ? ` (${mailReason})` : ""
+          }`
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -236,27 +243,30 @@ export default function SignupPage() {
         typeof window !== "undefined"
           ? `${window.location.origin}/signup?${params.toString()}`
           : undefined;
-      const { error } = await supabase.auth.resend({
-        type: "signup",
-        email: pendingSignup.admin_email,
-        options: {
-          ...(redirectTo ? { emailRedirectTo: redirectTo } : {}),
-          data: {
-            company_name: pendingSignup.company_name,
-            full_name: pendingSignup.admin_name,
-            role: "tenant_admin",
-            pending_tenant_provisioning: true,
-          },
-        },
+
+      const res = await safeJsonFetch("/api/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "resend_verification",
+          email: pendingSignup.admin_email,
+          company_name: pendingSignup.company_name,
+          admin_name: pendingSignup.admin_name,
+          admin_password: pendingSignup.admin_password,
+          email_redirect_to: redirectTo,
+        }),
       });
-      if (error) {
-        const parsedSec = extractWaitSeconds(error.message);
+
+      if (!res.ok) {
+        const msg = res.data?.error || "Could not resend verification email.";
+        const parsedSec = extractWaitSeconds(msg);
         if (parsedSec > 0) {
           setResendCooldown(parsedSec);
         }
-        setErrorMsg(error.message);
+        setErrorMsg(msg);
         return;
       }
+
       setResendCooldown(DEFAULT_RESEND_COOLDOWN_SEC);
       setInfoMsg(
         `Verification email resent to ${pendingSignup.admin_email}. Please use this latest email link to verify.`
@@ -356,13 +366,18 @@ export default function SignupPage() {
             <div>
               Login URL: <strong>{completedSignup.login_url}</strong>
             </div>
-            {completedSignup.credentials_email_sent && (
+            {completedSignup.credentials_email_sent ? (
               <div style={{ marginTop: 6, color: "#15803d" }}>
-                Your login details (URL, username, and password)
-                {completedSignup.guide_attached
-                  ? " and the Platform User Guide attachment"
-                  : ""}{" "}
-                have been sent to your email.
+                Your login details (URL, username, and password) and Platform
+                User Guide have been sent to your email.
+              </div>
+            ) : (
+              <div style={{ marginTop: 6, color: "#b45309" }}>
+                Workspace is ready, but the welcome email was not confirmed
+                sent
+                {completedSignup.email_reason
+                  ? `: ${completedSignup.email_reason}`
+                  : "."}
               </div>
             )}
           </div>
