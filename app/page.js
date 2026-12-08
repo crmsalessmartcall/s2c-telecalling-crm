@@ -139,6 +139,7 @@ const SINGLE_SESSION_ROLES = new Set([
 ]);
 
 const SESSION_TOKEN_KEY = "s2c_active_session_token";
+const LAST_ACTIVITY_KEY = "s2c_last_user_activity_ms";
 const DELETE_PROJECT_ROLES = new Set(["super_admin", "tenant_admin"]);
 const ARCHIVED_STATUSES = [
   "inactive",
@@ -182,6 +183,7 @@ async function registerUserSession(userId, role) {
   const data = res?.data || {};
   if (data?.session_token && typeof window !== "undefined") {
     window.sessionStorage.setItem(SESSION_TOKEN_KEY, data.session_token);
+    window.localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
   }
   if (isSingleSessionRole(role)) {
     await supabase.auth.signOut({ scope: "others" }).catch(() => {});
@@ -189,18 +191,22 @@ async function registerUserSession(userId, role) {
   return data;
 }
 
-async function notifySessionLogout(userId) {
+async function notifySessionLogout(userId, reason = "manual") {
   if (typeof window === "undefined") return;
   const token = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
   window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  window.localStorage.removeItem(LAST_ACTIVITY_KEY);
   if (!userId) return;
   await fetch("/api/auth/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    keepalive: true,
     body: JSON.stringify({
       action: "logout",
       user_id: userId,
       session_token: token || "",
+      logout_reason: reason,
+      status: reason === "inactivity" ? "inactivity_logout" : "logged_out",
     }),
   }).catch(() => {});
 }
@@ -341,6 +347,11 @@ export default function HomePage() {
   const [accountSetupSubTabRequest, setAccountSetupSubTabRequest] =
     useState("");
 
+  // Inactivity & Large-Screen Wallboard State
+  const [tenantInactivityMinutes, setTenantInactivityMinutes] = useState(15);
+  const [reportsWallboardMode, setReportsWallboardMode] = useState(false);
+  const [idleWarningSecondsLeft, setIdleWarningSecondsLeft] = useState(null);
+
   const [tenants, setTenants] = useState([]);
   const [selectedTenantScope, setSelectedTenantScope] = useState("");
 
@@ -385,6 +396,8 @@ export default function HomePage() {
   const selectedTenantScopeRef = useRef("");
   const selectedProjectIdRef = useRef("");
   const hydratedOnceRef = useRef(false);
+  const lastActivityMsRef = useRef(Date.now());
+  const loggingOutDueToIdleRef = useRef(false);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -401,6 +414,163 @@ export default function HomePage() {
   useEffect(() => {
     selectedProjectIdRef.current = selectedProjectId;
   }, [selectedProjectId]);
+
+  const effectiveInactivityMinutes = useMemo(() => {
+    const userOverride = Number(profile?.inactivity_timeout_minutes || 0);
+    if (userOverride >= 1) return userOverride;
+    const tenantDefault = Number(tenantInactivityMinutes || 0);
+    if (tenantDefault >= 1) return tenantDefault;
+    return 15;
+  }, [profile?.inactivity_timeout_minutes, tenantInactivityMinutes]);
+
+  const isWallboardKeepAliveActive =
+    activeTab === "Reports" && reportsWallboardMode;
+
+  // Automatically exit Wallboard Mode if user navigates away from Reports
+  useEffect(() => {
+    if (activeTab !== "Reports" && reportsWallboardMode) {
+      setReportsWallboardMode(false);
+    }
+  }, [activeTab, reportsWallboardMode]);
+
+  const recordUserActivity = useCallback(() => {
+    const now = Date.now();
+    lastActivityMsRef.current = now;
+    setIdleWarningSecondsLeft((prev) => (prev !== null ? null : prev));
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+    }
+  }, []);
+
+  const performIdleAutoLogout = useCallback(async (timeoutMins) => {
+    if (loggingOutDueToIdleRef.current) return;
+    loggingOutDueToIdleRef.current = true;
+    const uid = profileRef.current?.id || sessionRef.current?.user?.id;
+    try {
+      await notifySessionLogout(uid, "inactivity");
+      await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+    } finally {
+      hydratedOnceRef.current = false;
+      sessionRef.current = null;
+      profileRef.current = null;
+      selectedProjectIdRef.current = "";
+      setSelectedProjectId("");
+      setFollowUpSingleLeadRequest(null);
+      setDialLeadRequest(null);
+      setReportsWallboardMode(false);
+      setIdleWarningSecondsLeft(null);
+      setSession(null);
+      setProfile(null);
+      setActiveTab("");
+      setAuthError(
+        `You were automatically logged out after ${timeoutMins} minute(s) of inactivity.`
+      );
+      loggingOutDueToIdleRef.current = false;
+    }
+  }, []);
+
+  // Global Inactivity Watcher for ALL roles (agent, TL, supervisor, admin, super_admin)
+  useEffect(() => {
+    if (!session?.user || !profile?.id) return;
+
+    const timeoutMs = effectiveInactivityMinutes * 60 * 1000;
+    const warningWindowMs = Math.min(60 * 1000, Math.floor(timeoutMs / 3));
+
+    const activityEvents = [
+      "mousedown",
+      "mousemove",
+      "keydown",
+      "scroll",
+      "touchstart",
+      "click",
+    ];
+
+    let lastThrottleMs = 0;
+    const onActivity = () => {
+      const now = Date.now();
+      if (now - lastThrottleMs < 2000) return;
+      lastThrottleMs = now;
+      recordUserActivity();
+    };
+
+    for (const ev of activityEvents) {
+      window.addEventListener(ev, onActivity, { passive: true });
+    }
+
+    const onStorageSync = (e) => {
+      if (e.key === LAST_ACTIVITY_KEY && e.newValue) {
+        const parsed = Number(e.newValue);
+        if (!Number.isNaN(parsed) && parsed > lastActivityMsRef.current) {
+          lastActivityMsRef.current = parsed;
+          setIdleWarningSecondsLeft(null);
+        }
+      }
+    };
+    window.addEventListener("storage", onStorageSync);
+
+    const idleInterval = window.setInterval(() => {
+      if (isWallboardKeepAliveActive) {
+        lastActivityMsRef.current = Date.now();
+        setIdleWarningSecondsLeft(null);
+        return;
+      }
+
+      const stored =
+        typeof window !== "undefined"
+          ? Number(window.localStorage.getItem(LAST_ACTIVITY_KEY) || 0)
+          : 0;
+      const latestActivity = Math.max(lastActivityMsRef.current, stored || 0);
+      const idleMs = Date.now() - latestActivity;
+      const remainingMs = timeoutMs - idleMs;
+
+      if (remainingMs <= 0) {
+        window.clearInterval(idleInterval);
+        performIdleAutoLogout(effectiveInactivityMinutes);
+      } else if (remainingMs <= warningWindowMs) {
+        setIdleWarningSecondsLeft(Math.max(1, Math.ceil(remainingMs / 1000)));
+      } else {
+        setIdleWarningSecondsLeft(null);
+      }
+    }, 1000);
+
+    // Send heartbeat every 45s while user is active (or in Reports Wallboard Mode)
+    const heartbeatInterval = window.setInterval(() => {
+      const uid = profileRef.current?.id;
+      const token =
+        typeof window !== "undefined"
+          ? window.sessionStorage.getItem(SESSION_TOKEN_KEY)
+          : "";
+      if (!uid || !token) return;
+      const idleMs = Date.now() - lastActivityMsRef.current;
+      if (isWallboardKeepAliveActive || idleMs < timeoutMs) {
+        fetch("/api/auth/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "heartbeat",
+            user_id: uid,
+            session_token: token,
+          }),
+        }).catch(() => {});
+      }
+    }, 45000);
+
+    return () => {
+      for (const ev of activityEvents) {
+        window.removeEventListener(ev, onActivity);
+      }
+      window.removeEventListener("storage", onStorageSync);
+      window.clearInterval(idleInterval);
+      window.clearInterval(heartbeatInterval);
+    };
+  }, [
+    session?.user,
+    profile?.id,
+    effectiveInactivityMinutes,
+    isWallboardKeepAliveActive,
+    recordUserActivity,
+    performIdleAutoLogout,
+  ]);
 
   const isGlobalStaff = useMemo(() => isGlobalStaffProfile(profile), [profile]);
   const isSuperAdmin = profile?.role === "super_admin";
@@ -785,6 +955,11 @@ export default function HomePage() {
       setTenantLicenseHistory(
         dedupeById(usersRes.data?.license_periods || [])
       );
+      if (usersRes.data?.tenant?.inactivity_timeout_minutes) {
+        setTenantInactivityMinutes(
+          Number(usersRes.data.tenant.inactivity_timeout_minutes)
+        );
+      }
       const activeSeats = Number(
         usersRes.data?.active_seats ?? usersRes.data?.tenant?.max_licenses ?? 0
       );
@@ -1037,6 +1212,11 @@ export default function HomePage() {
         setTenantLicenseHistory(
           dedupeById(uRes.data?.license_periods || [])
         );
+        if (uRes.data?.tenant?.inactivity_timeout_minutes) {
+          setTenantInactivityMinutes(
+            Number(uRes.data.tenant.inactivity_timeout_minutes)
+          );
+        }
 
         if (!globalUser && prof.tenant_id) {
           const activeSeats =
@@ -1245,7 +1425,13 @@ export default function HomePage() {
           sessionReg = await registerUserSession(currentSession.user.id, prof.role);
         }
 
-        if (registerOnLogin && sessionReg?.previous_session_terminated && sessionReg?.message) {
+        recordUserActivity();
+
+        if (
+          registerOnLogin &&
+          sessionReg?.previous_session_terminated &&
+          sessionReg?.message
+        ) {
           setStatusMessage(sessionReg.message);
         } else if (registerOnLogin) {
           setStatusMessage("");
@@ -1262,7 +1448,7 @@ export default function HomePage() {
         setLoading(false);
       }
     },
-    [loadRoleData]
+    [loadRoleData, recordUserActivity]
   );
 
   useEffect(() => {
@@ -1294,6 +1480,7 @@ export default function HomePage() {
 
   const handleDialLeadWithAutoAssign = useCallback(
     async (lead) => {
+      recordUserActivity();
       const prof = profileRef.current || profile;
       if (
         !lead ||
@@ -1336,11 +1523,18 @@ export default function HomePage() {
       setDialLeadRequest(targetLead);
       setActiveTab("Dialer");
     },
-    [profile, hasZeroLicenseForTenantAdmin, isProvisioning, patchLocalLeads]
+    [
+      profile,
+      hasZeroLicenseForTenantAdmin,
+      isProvisioning,
+      patchLocalLeads,
+      recordUserActivity,
+    ]
   );
 
   const handleOpenFollowUpLead = useCallback(
     async (lead) => {
+      recordUserActivity();
       const prof = profileRef.current || profile;
       if (!lead || hasZeroLicenseForTenantAdmin || isProvisioning) return;
       let targetLead = lead;
@@ -1405,6 +1599,7 @@ export default function HomePage() {
       canInspectAllTenants,
       isProvisioning,
       patchLocalLeads,
+      recordUserActivity,
     ]
   );
 
@@ -1555,6 +1750,7 @@ export default function HomePage() {
         disabledTabs={greyedOutTabs}
         activeTab={effectiveActiveTab}
         onSelectTab={async (tab) => {
+          recordUserActivity();
           if (hasZeroLicenseForTenantAdmin && tab !== "Account Setup") {
             setAccountSetupSubTabRequest("payment");
             setActiveTab("Account Setup");
@@ -1615,7 +1811,8 @@ export default function HomePage() {
         }}
         onSignedOut={async () => {
           await notifySessionLogout(
-            profileRef.current?.id || sessionRef.current?.user?.id
+            profileRef.current?.id || sessionRef.current?.user?.id,
+            "manual"
           );
           hydratedOnceRef.current = false;
           sessionRef.current = null;
@@ -1624,6 +1821,8 @@ export default function HomePage() {
           setSelectedProjectId("");
           setFollowUpSingleLeadRequest(null);
           setDialLeadRequest(null);
+          setReportsWallboardMode(false);
+          setIdleWarningSecondsLeft(null);
           setDismissedExpiryAlert(false);
           setAccountSetupSubTabRequest("");
           setForms([]);
@@ -1632,6 +1831,48 @@ export default function HomePage() {
           setActiveTab("");
         }}
       />
+
+      {idleWarningSecondsLeft !== null && !isWallboardKeepAliveActive && (
+        <div
+          style={{
+            padding: "12px 16px",
+            marginBottom: 16,
+            borderRadius: 10,
+            border: "1px solid #ef4444",
+            background: "#fef2f2",
+            color: "#991b1b",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            fontSize: 13,
+            fontWeight: 700,
+          }}
+        >
+          <span>
+            ⏳ Inactivity Alert: You will be logged out automatically in{" "}
+            <strong>{idleWarningSecondsLeft}s</strong> (Idle limit:{" "}
+            {effectiveInactivityMinutes} min).
+          </span>
+          <button
+            type="button"
+            onClick={recordUserActivity}
+            style={{
+              padding: "6px 14px",
+              borderRadius: 7,
+              border: "1px solid #991b1b",
+              background: "#dc2626",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            Stay Signed In
+          </button>
+        </div>
+      )}
 
       {hasZeroLicenseForTenantAdmin && (
         <div
@@ -1972,6 +2213,11 @@ export default function HomePage() {
             teamUsers={hierarchyOnlyTeamUsers}
             activeProjects={visibleAllProjects}
             session={session}
+            wallboardMode={reportsWallboardMode}
+            onToggleWallboardMode={() =>
+              setReportsWallboardMode((prev) => !prev)
+            }
+            inactivityTimeoutMinutes={effectiveInactivityMinutes}
           />
         </SectionErrorBoundary>
       )}
