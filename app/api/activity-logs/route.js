@@ -48,7 +48,10 @@ export async function GET(req) {
       .trim()
       .toLowerCase();
     const requestedTenantId = String(searchParams.get("tenant_id") || "").trim();
-    const limit = Math.min(250, Math.max(20, Number(searchParams.get("limit") || 120)));
+    const limit = Math.min(
+      250,
+      Math.max(20, Number(searchParams.get("limit") || 120))
+    );
 
     const isGlobal = role === "super_admin" || isGlobalStaffProfile(profile);
     const targetTenantId = isGlobal
@@ -64,9 +67,6 @@ export async function GET(req) {
     if (targetTenantId) {
       activityQuery = activityQuery.eq("tenant_id", targetTenantId);
     }
-    if (category && category !== "all") {
-      activityQuery = activityQuery.eq("category", category);
-    }
 
     let inactivitySessionsQuery = supabase
       .from("user_session_logs")
@@ -78,7 +78,10 @@ export async function GET(req) {
       .limit(200);
 
     if (targetTenantId) {
-      inactivitySessionsQuery = inactivitySessionsQuery.eq("tenant_id", targetTenantId);
+      inactivitySessionsQuery = inactivitySessionsQuery.eq(
+        "tenant_id",
+        targetTenantId
+      );
     }
 
     const [actRes, sessRes] = await Promise.all([
@@ -90,6 +93,17 @@ export async function GET(req) {
       return NextResponse.json({ error: actRes.error.message }, { status: 500 });
     }
 
+    const allLogs = Array.isArray(actRes.data) ? actRes.data : [];
+    const filteredLogs =
+      category && category !== "all"
+        ? allLogs.filter(
+            (item) =>
+              String(item?.category || "")
+                .trim()
+                .toLowerCase() === category
+          )
+        : allLogs;
+
     const inactivitySessions = Array.isArray(sessRes.data) ? sessRes.data : [];
     const uniqueInactivityUsers = new Set(
       inactivitySessions.map((s) => String(s.user_id || "")).filter(Boolean)
@@ -97,7 +111,7 @@ export async function GET(req) {
 
     return NextResponse.json({
       ok: true,
-      logs: Array.isArray(actRes.data) ? actRes.data : [],
+      logs: filteredLogs,
       inactivity_stats: {
         total_forced_logouts: inactivitySessions.length,
         unique_users_logged_out: uniqueInactivityUsers.size,
