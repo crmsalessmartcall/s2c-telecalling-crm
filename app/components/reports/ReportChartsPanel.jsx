@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1, unit = "" }) {
   const safeMax = Math.max(1, Number(maxValue || 1));
@@ -92,12 +92,203 @@ function HorizontalBarChart({ title, subtitle, items = [], maxValue = 1, unit = 
   );
 }
 
+function polarToCartesian(cx, cy, radius, angleInDegrees) {
+  const angleInRadians = ((angleInDegrees - 90) * Math.PI) / 180.0;
+  return {
+    x: cx + radius * Math.cos(angleInRadians),
+    y: cy + radius * Math.sin(angleInRadians),
+  };
+}
+
+function describeDonutSlice(cx, cy, outerRadius, innerRadius, startAngle, endAngle) {
+  const sweep = endAngle - startAngle;
+  if (sweep >= 359.99) {
+    return [
+      `M ${cx} ${cy - outerRadius}`,
+      `A ${outerRadius} ${outerRadius} 0 1 0 ${cx} ${cy + outerRadius}`,
+      `A ${outerRadius} ${outerRadius} 0 1 0 ${cx} ${cy - outerRadius}`,
+      `M ${cx} ${cy - innerRadius}`,
+      `A ${innerRadius} ${innerRadius} 0 1 1 ${cx} ${cy + innerRadius}`,
+      `A ${innerRadius} ${innerRadius} 0 1 1 ${cx} ${cy - innerRadius}`,
+      "Z",
+    ].join(" ");
+  }
+
+  const outerStart = polarToCartesian(cx, cy, outerRadius, startAngle);
+  const outerEnd = polarToCartesian(cx, cy, outerRadius, endAngle);
+  const innerEnd = polarToCartesian(cx, cy, innerRadius, endAngle);
+  const innerStart = polarToCartesian(cx, cy, innerRadius, startAngle);
+  const largeArcFlag = sweep > 180 ? 1 : 0;
+
+  return [
+    `M ${outerStart.x} ${outerStart.y}`,
+    `A ${outerRadius} ${outerRadius} 0 ${largeArcFlag} 1 ${outerEnd.x} ${outerEnd.y}`,
+    `L ${innerEnd.x} ${innerEnd.y}`,
+    `A ${innerRadius} ${innerRadius} 0 ${largeArcFlag} 0 ${innerStart.x} ${innerStart.y}`,
+    "Z",
+  ].join(" ");
+}
+
+function DonutChart({ title, subtitle, items = [], centerLabel = "Total" }) {
+  const positiveItems = useMemo(
+    () => (items || []).filter((item) => Number(item.value || 0) > 0),
+    [items]
+  );
+  const totalValue = useMemo(
+    () => positiveItems.reduce((sum, item) => sum + Number(item.value || 0), 0),
+    [positiveItems]
+  );
+
+  const slices = useMemo(() => {
+    if (totalValue <= 0) return [];
+    let currentAngle = 0;
+    return positiveItems.map((item, idx) => {
+      const val = Number(item.value || 0);
+      const angle = (val / totalValue) * 360;
+      const startAngle = currentAngle;
+      const endAngle = currentAngle + angle;
+      currentAngle = endAngle;
+      return {
+        ...item,
+        index: idx,
+        value: val,
+        pct: Math.round((val / totalValue) * 100),
+        path: describeDonutSlice(75, 75, 62, 36, startAngle, endAngle),
+      };
+    });
+  }, [positiveItems, totalValue]);
+
+  return (
+    <div
+      style={{
+        padding: 14,
+        borderRadius: 10,
+        border: "1px solid #cbd5e1",
+        background: "#ffffff",
+      }}
+    >
+      <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>{title}</div>
+      {subtitle && (
+        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2, marginBottom: 10 }}>
+          {subtitle}
+        </div>
+      )}
+
+      {slices.length === 0 ? (
+        <div style={{ fontSize: 12.5, color: "#64748b", padding: "16px 0" }}>
+          No data available for current filters.
+        </div>
+      ) : (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 16,
+            flexWrap: "wrap",
+          }}
+        >
+          <svg
+            viewBox="0 0 150 150"
+            role="img"
+            aria-label={title}
+            style={{ width: 150, height: 150, flexShrink: 0 }}
+          >
+            {slices.map((slice) => (
+              <path
+                key={`${slice.label}-${slice.index}`}
+                d={slice.path}
+                fill={slice.color || "#2563eb"}
+                stroke="#ffffff"
+                strokeWidth="1.5"
+                fillRule="evenodd"
+              />
+            ))}
+            <text
+              x="75"
+              y="71"
+              textAnchor="middle"
+              fontSize="10.5"
+              fontWeight="600"
+              fill="#64748b"
+            >
+              {centerLabel}
+            </text>
+            <text
+              x="75"
+              y="87"
+              textAnchor="middle"
+              fontSize="16"
+              fontWeight="700"
+              fill="#0f172a"
+            >
+              {totalValue}
+            </text>
+          </svg>
+
+          <div style={{ display: "grid", gap: 6, flex: 1, minWidth: 150 }}>
+            {slices.map((slice) => (
+              <div
+                key={`legend-${slice.label}-${slice.index}`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 7, color: "#334155" }}>
+                  <span
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: "50%",
+                      background: slice.color || "#2563eb",
+                      display: "inline-block",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>{slice.label}</span>
+                </span>
+                <strong style={{ color: "#0f172a" }}>
+                  {slice.value} ({slice.pct}%)
+                </strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function ReportChartsPanel({
   summary = {},
   dispositionBreakdown = [],
   campaignBreakdown = [],
   sourceBreakdown = [],
 }) {
+  const [chartStyle, setChartStyle] = useState("all");
+
+  const callConnectDonutItems = useMemo(() => {
+    const connected = Number(summary.connected_calls || 0);
+    const notConnected = Number(summary.not_connected_calls || 0);
+    return [
+      { label: "Connected Calls", value: connected, color: "#16a34a" },
+      { label: "Not Connected", value: notConnected, color: "#dc2626" },
+    ];
+  }, [summary]);
+
+  const funnelDonutItems = useMemo(
+    () => [
+      { label: "Open Leads", value: Number(summary.open_leads || 0), color: "#2563eb" },
+      { label: "Pending / Follow-Up", value: Number(summary.pending_leads || 0), color: "#d97706" },
+      { label: "Completed / Closed", value: Number(summary.completed_leads || 0), color: "#16a34a" },
+      { label: "Unassigned Leads", value: Number(summary.unassigned_leads || 0), color: "#64748b" },
+    ],
+    [summary]
+  );
+
   const callOutcomeBars = useMemo(() => {
     const total = Number(summary.total_calls || 0);
     const connected = Number(summary.connected_calls || 0);
@@ -155,45 +346,101 @@ export default function ReportChartsPanel({
   const campMax = Math.max(1, ...campaignBars.map((i) => i.value));
   const sourceMax = Math.max(1, ...sourceBars.map((i) => i.value));
 
+  const showDonuts = chartStyle === "all" || chartStyle === "donut";
+  const showBars = chartStyle === "all" || chartStyle === "bar";
+
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-        gap: 14,
-        marginBottom: 20,
-      }}
-    >
-      <HorizontalBarChart
-        title="📞 Calling & Connect Chart"
-        subtitle={`Total vs connected vs not-connected calls (${summary.connect_rate || 0}% connect rate)`}
-        items={callOutcomeBars}
-        maxValue={callMax}
-      />
-      <HorizontalBarChart
-        title="🗂️ Lead Funnel & Workload Chart"
-        subtitle="Breakdown of open, follow-up pending, closed, and unassigned leads"
-        items={funnelBars}
-        maxValue={funnelMax}
-      />
-      <HorizontalBarChart
-        title="🏷️ Top Dispositions Chart"
-        subtitle="Call count across top call outcomes"
-        items={dispositionBars}
-        maxValue={dispMax}
-      />
-      <HorizontalBarChart
-        title="📊 Campaign Activity Chart"
-        subtitle="Call / lead volume across top campaigns"
-        items={campaignBars}
-        maxValue={campMax}
-      />
-      <HorizontalBarChart
-        title="📥 Source Lead Intake Chart"
-        subtitle="Leads by acquisition source in current 1-month window"
-        items={sourceBars}
-        maxValue={sourceMax}
-      />
+    <div style={{ marginBottom: 20 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+        {[
+          { id: "all", label: "All Charts (Donut + Bar)" },
+          { id: "donut", label: "Pie / Donut Charts" },
+          { id: "bar", label: "Bar Charts" },
+        ].map((mode) => (
+          <button
+            key={mode.id}
+            type="button"
+            onClick={() => setChartStyle(mode.id)}
+            style={{
+              padding: "5px 11px",
+              borderRadius: 7,
+              border: chartStyle === mode.id ? "1px solid #1d4ed8" : "1px solid #cbd5e1",
+              background: chartStyle === mode.id ? "#2563eb" : "#ffffff",
+              color: chartStyle === mode.id ? "#ffffff" : "#334155",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            {mode.label}
+          </button>
+        ))}
+      </div>
+
+      {showDonuts && (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+            gap: 14,
+            marginBottom: showBars ? 14 : 0,
+          }}
+        >
+          <DonutChart
+            title="🍩 Call Connect Share (Donut)"
+            subtitle={`Connected vs not-connected ratio (${summary.connect_rate || 0}% connect rate)`}
+            items={callConnectDonutItems}
+            centerLabel="Calls"
+          />
+          <DonutChart
+            title="🥧 Lead Funnel Share (Donut)"
+            subtitle="Share of open, pending follow-up, closed, and unassigned leads"
+            items={funnelDonutItems}
+            centerLabel="Leads"
+          />
+        </div>
+      )}
+
+      {showBars && (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+            gap: 14,
+          }}
+        >
+          <HorizontalBarChart
+            title="📞 Calling & Connect Chart"
+            subtitle={`Total vs connected vs not-connected calls (${summary.connect_rate || 0}% connect rate)`}
+            items={callOutcomeBars}
+            maxValue={callMax}
+          />
+          <HorizontalBarChart
+            title="🗂️ Lead Funnel & Workload Chart"
+            subtitle="Breakdown of open, follow-up pending, closed, and unassigned leads"
+            items={funnelBars}
+            maxValue={funnelMax}
+          />
+          <HorizontalBarChart
+            title="🏷️ Top Dispositions Chart"
+            subtitle="Call count across top call outcomes"
+            items={dispositionBars}
+            maxValue={dispMax}
+          />
+          <HorizontalBarChart
+            title="📊 Campaign Activity Chart"
+            subtitle="Call / lead volume across top campaigns"
+            items={campaignBars}
+            maxValue={campMax}
+          />
+          <HorizontalBarChart
+            title="📥 Source Lead Intake Chart"
+            subtitle="Leads by acquisition source in current 1-month window"
+            items={sourceBars}
+            maxValue={sourceMax}
+          />
+        </div>
+      )}
     </div>
   );
 }
