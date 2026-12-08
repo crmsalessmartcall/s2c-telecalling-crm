@@ -15,6 +15,10 @@ export default function ReportTablesAndExports({
   agentBreakdown,
   sourceBreakdown,
   dispositionBreakdown,
+  hourlyReportRows = [],
+  hourlyReportDate = "",
+  setHourlyReportDate = () => {},
+  handleDownloadHourlyCsv = () => {},
   transactionRows,
   filteredCallLogsForTab,
   callSearch,
@@ -37,6 +41,122 @@ export default function ReportTablesAndExports({
   handleToggleSchedule,
   handleDeleteSchedule,
 }) {
+  if (activeReportTab === "hourly_report") {
+    const totalHourlyCalls = hourlyReportRows.reduce(
+      (sum, r) => sum + Number(r.calls_made || 0),
+      0
+    );
+    const peakLoggedInAgents = hourlyReportRows.reduce(
+      (max, r) => Math.max(max, Number(r.logged_in_agents || 0)),
+      0
+    );
+
+    return (
+      <div style={{ marginBottom: 20 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            marginBottom: 12,
+          }}
+        >
+          <div>
+            <h4 style={{ margin: 0 }}>
+              🕒 Hourly Calls &amp; Logged-In Agents Report (12-Hour AM/PM)
+            </h4>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Date: <strong>{hourlyReportDate || dateStamp}</strong> · Total Calls in Day:{" "}
+              <strong>{totalHourlyCalls}</strong> · Peak Logged-In Agents in an Hour:{" "}
+              <strong>{peakLoggedInAgents}</strong>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <label style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
+              Select Date:
+            </label>
+            <input
+              type="date"
+              value={hourlyReportDate}
+              onChange={(e) => setHourlyReportDate(e.target.value)}
+              style={{
+                padding: "5px 8px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={handleDownloadHourlyCsv}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Download Hourly CSV
+            </button>
+          </div>
+        </div>
+
+        <div style={{ overflowX: "auto" }}>
+          <table
+            border="1"
+            cellPadding="8"
+            style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+          >
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>Hour Slot (12-Hr AM/PM)</th>
+                <th>Calls Made</th>
+                <th>Connected Calls</th>
+                <th>Logged-In Agents</th>
+                <th>Logged-In Agent Names</th>
+              </tr>
+            </thead>
+            <tbody>
+              {hourlyReportRows.map((slot) => (
+                <tr key={slot.hour24}>
+                  <td>
+                    <strong>{slot.slot_label}</strong>
+                  </td>
+                  <td>
+                    <strong>{slot.calls_made}</strong>
+                  </td>
+                  <td>{slot.connected_calls}</td>
+                  <td>
+                    <strong>{slot.logged_in_agents}</strong>
+                  </td>
+                  <td>
+                    {slot.agent_names && slot.agent_names.length > 0
+                      ? slot.agent_names.join(", ")
+                      : "-"}
+                  </td>
+                </tr>
+              ))}
+              {hourlyReportRows.length === 0 && (
+                <tr>
+                  <td colSpan="5">No hourly records available for this date.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
   if (activeReportTab === "graphical_charts") {
     return (
       <div style={{ marginBottom: 22 }}>
