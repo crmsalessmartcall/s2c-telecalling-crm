@@ -69,8 +69,7 @@ export async function POST(req) {
       const hadPreviousSession = Boolean(profile.active_session_token);
 
       if (restricted) {
-        // Mark any previous active sessions for this user as kicked_out
-        await supabase
+        const { error: kickErr } = await supabase
           .from("user_session_logs")
           .update({
             status: "kicked_out",
@@ -80,8 +79,14 @@ export async function POST(req) {
           .eq("user_id", userId)
           .eq("status", "active");
 
-        // Save new active session token on profile
-        await supabase
+        if (kickErr) {
+          return NextResponse.json(
+            { error: `Failed to supersede previous session: ${kickErr.message}` },
+            { status: 500 }
+          );
+        }
+
+        const { error: profUpdateErr } = await supabase
           .from("profiles")
           .update({
             active_session_token: newToken,
@@ -89,10 +94,16 @@ export async function POST(req) {
             active_session_device: deviceInfo,
           })
           .eq("id", userId);
+
+        if (profUpdateErr) {
+          return NextResponse.json(
+            { error: `Failed to update active session on profile: ${profUpdateErr.message}` },
+            { status: 500 }
+          );
+        }
       }
 
-      // Insert session audit log for EVERY role (including super_admin, billing, tenant_admin)
-      await supabase.from("user_session_logs").insert({
+      const { error: insertErr } = await supabase.from("user_session_logs").insert({
         user_id: userId,
         tenant_id: profile.tenant_id || null,
         role,
@@ -103,6 +114,13 @@ export async function POST(req) {
         logged_in_at: nowIso,
         last_seen_at: nowIso,
       });
+
+      if (insertErr) {
+        return NextResponse.json(
+          { error: `Failed to insert session log: ${insertErr.message}` },
+          { status: 500 }
+        );
+      }
 
       return NextResponse.json({
         ok: true,
@@ -134,6 +152,17 @@ export async function POST(req) {
         profile.active_session_token &&
         profile.active_session_token !== sessionToken
       ) {
+        // Ensure this old session log row is also marked kicked_out if still active
+        await supabase
+          .from("user_session_logs")
+          .update({
+            status: "kicked_out",
+            ended_at: nowIso,
+            end_reason: "Session token superseded by a newer login",
+          })
+          .eq("session_token", sessionToken)
+          .eq("status", "active");
+
         return NextResponse.json({
           ok: true,
           valid: false,
@@ -143,7 +172,6 @@ export async function POST(req) {
         });
       }
 
-      // Update last_seen_at in session logs
       await supabase
         .from("user_session_logs")
         .update({ last_seen_at: nowIso })
@@ -173,7 +201,7 @@ export async function POST(req) {
           .eq("status", "active");
       }
 
-      if (restricted && profile.active_session_token === sessionToken) {
+      if (restricted && (!sessionToken || profile.active_session_token === sessionToken)) {
         await supabase
           .from("profiles")
           .update({
