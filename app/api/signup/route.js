@@ -53,57 +53,12 @@ function isMissingColumnError(message = "") {
   );
 }
 
-function buildPlatformGuideMarkdown({
-  companyName,
-  adminName,
-  username,
-  loginUrl,
-}) {
-  return `# S2C Telecalling CRM — Customer Onboarding & User Guide
-
-Prepared for: **${adminName}** (${companyName})  
-Login URL: **${loginUrl}**  
-Username: **${username}**
-
----
-
-## 1. Signing In & Profile Setup
-1. Open **${loginUrl}** and sign in with your **Username** and **Password**.
-2. Go to **Profile** in the top navigation bar to update your name, contact/telephony preferences, and password.
-3. Review your **Account Setup** tab to see your active trial/license seats and workspace status.
-
-## 2. Creating Users & Managing Team Roles
-1. Open **Account Setup** (Team / Users section).
-2. Add team members and assign their appropriate role (**Tenant Admin**, **Supervisor**, **Team Lead**, or **Agent**) and telephony mode.
-3. Ensure active seats do not exceed your available license allocation.
-
-## 3. Payments, GST Details & KYC
-1. Open **Account Setup** -> **Billing / Payments / KYC**.
-2. Enter or update your **GSTIN** and billing/company details for invoicing.
-3. Upload required **KYC** documents and submit payment proof/receipts when upgrading seats or renewing licenses so **Billing / Provisioning** can verify and activate them.
-
-## 4. Creating Campaigns & Adding Members
-1. Go to **Campaigns** and create a new campaign with a clear name, dispositions, custom call fields, and privacy/dialer settings.
-2. Add or assign **Supervisors**, **Team Leads**, and **Agents** to the campaign so they can access its leads and calling queues.
-
-## 5. Adding Lead Data (Manual, CSV, and API)
-* **Manual Entry:** Add individual prospect/lead records directly from the UI.
-* **CSV Import:** Upload a \`.csv\` file with lead fields (name, phone, email, custom fields) and map columns to your campaign/lead schema.
-* **REST API Ingestion:** Send leads programmatically via your lead ingestion API endpoint using your configured authentication/headers.
-
-## 6. Making Calls (Prospect Browse, Pending Calls & Dialer)
-* **Prospect Browse:** Manually browse leads and initiate calls on selected prospects one by one.
-* **Pending Calls:** Work through filtered pending/follow-up leads in a continuous preview flow using call outcomes/dispositions and next/stop controls.
-* **Dialer:** Use progressive dialing to step through queued leads efficiently, log dispositions, schedule follow-ups, and record call notes.
-
-## 7. Reports & Live Monitoring
-1. Open **Reports** to monitor call volume, connected vs. not-connected calls, average talk duration, lead funnel status, and top dispositions.
-2. Use filters (date range, campaign, user/team, source, disposition, status) and switch across report tabs (**Overview & Summary**, **Agent Tracking**, **Campaign-Wise**, **Team & Agent Detail**, **Dispositions**, **Call Logs**, and CSV/Excel exports) to track daily performance.
-`;
-}
-
-function toBase64Utf8(str) {
-  return Buffer.from(String(str || ""), "utf8").toString("base64");
+function escapeHtml(val) {
+  return String(val || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 async function sendWelcomeCredentialsEmail({
@@ -113,48 +68,121 @@ async function sendWelcomeCredentialsEmail({
   password,
   loginUrl,
 }) {
+  const platformName = "S2C Telecalling CRM";
   const safeLoginUrl =
     clean(loginUrl) || "https://s2c-telecalling-crm.vercel.app/";
-  const subject = `Welcome to ${companyName} — Login Details & Platform User Guide`;
-
-  const guideContent = buildPlatformGuideMarkdown({
-    companyName,
-    adminName,
-    username: toEmail,
-    loginUrl: safeLoginUrl,
-  });
+  const safePassword = password || "(password set during signup)";
+  const subject = `Login Details — ${platformName} (${companyName})`;
 
   const textBody = [
-    `Hello ${adminName},`,
+    `Login Details — ${platformName}`,
     ``,
-    `Thank you! Your email verification is complete and your workspace (${companyName}) is ready.`,
+    `Hello ${adminName},`,
+    `Your email verification is completed and your workspace (${companyName}) is active (15-Day Free Trial, 5 Seats).`,
+    `Please proceed with your user account setup using the credentials below:`,
     ``,
     `Login URL: ${safeLoginUrl}`,
     `Username: ${toEmail}`,
-    `Password: ${password || "(set during signup)"}`,
+    `Password: ${safePassword}`,
     ``,
-    `Please proceed with your user account setup using the login details above.`,
-    `A complete Platform Onboarding & User Guide is attached to this email.`,
+    `=== PLATFORM QUICK GUIDE (${platformName}) ===`,
+    `1. Sign In & Profile: Open ${safeLoginUrl}, sign in with your Username and Password, and update your details anytime under Profile.`,
+    `2. Create Users: Go to Account Setup to add team members and assign roles (Tenant Admin, Supervisor, Team Lead, Agent).`,
+    `3. Payments, GST & KYC: Go to Account Setup -> Billing / Payments / KYC to add GSTIN, upload KYC documents, and submit payment proofs.`,
+    `4. Campaigns & Team Members: Go to Campaigns to create a campaign and assign Supervisors, Team Leads, and Agents.`,
+    `5. Add Data (Manual, CSV, API): Add leads manually in the UI, import via CSV column mapping, or push leads via the REST API endpoint.`,
+    `6. Make Calls: Call leads via Prospect Browse (manual), Pending Calls (continuous filtered preview), or Dialer (progressive), then log dispositions and follow-ups.`,
+    `7. Reports & Monitoring: Open Reports to monitor call volume, connection rates, talk time, dispositions, and team/campaign performance.`,
   ].join("\n");
 
   const htmlBody = `
-    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #0f172a;">
-      <h2>Welcome to S2C Telecalling CRM</h2>
-      <p>Hello <strong>${adminName}</strong>,</p>
-      <p>Your email verification is completed and your workspace (<strong>${companyName}</strong>) is ready. Please proceed with your user account setup.</p>
-      <table cellpadding="6" cellspacing="0" border="0" style="border-collapse: collapse; margin: 12px 0;">
-        <tr><td><strong>Login URL:</strong></td><td><a href="${safeLoginUrl}">${safeLoginUrl}</a></td></tr>
-        <tr><td><strong>Username:</strong></td><td>${toEmail}</td></tr>
-        <tr><td><strong>Password:</strong></td><td>${password || "(set during signup)"}</td></tr>
-      </table>
-      <p>We have attached the <strong>S2C Telecalling CRM Platform User Guide</strong> covering user creation, payments, GST &amp; KYC, campaigns, manual/CSV/API lead upload, calling modes (Prospect Browse, Pending Calls, Dialer), profile editing, and reporting.</p>
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 680px; margin: 0 auto; background: #f8fafc; padding: 24px; color: #0f172a;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+        <div style="background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%); padding: 24px; color: #ffffff;">
+          <div style="font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.9; font-weight: 700;">
+            ${escapeHtml(platformName)}
+          </div>
+          <h1 style="margin: 6px 0 4px; font-size: 22px; font-weight: 700;">
+            Login Details — ${escapeHtml(platformName)}
+          </h1>
+          <p style="margin: 0; font-size: 14px; opacity: 0.95;">
+            Workspace: <strong>${escapeHtml(companyName)}</strong> • 15-Day Free Trial (5 Seats)
+          </p>
+        </div>
+
+        <div style="padding: 24px;">
+          <p style="margin: 0 0 16px; font-size: 15px; line-height: 1.6;">
+            Hello <strong>${escapeHtml(adminName)}</strong>,
+          </p>
+          <p style="margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #334155;">
+            Thank you! Your email verification is completed and your workspace is ready. Please save this email so you can easily find your login details later and proceed with your user account setup.
+          </p>
+
+          <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 16px 20px; margin-bottom: 24px;">
+            <div style="font-size: 13px; font-weight: 700; color: #1e40af; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 10px;">
+              Your Login Credentials
+            </div>
+            <table cellpadding="6" cellspacing="0" border="0" style="width: 100%; border-collapse: collapse; font-size: 14px;">
+              <tr>
+                <td style="width: 120px; color: #475569; font-weight: 600;">Login URL:</td>
+                <td><a href="${escapeHtml(safeLoginUrl)}" style="color: #1d4ed8; font-weight: 700; text-decoration: none;">${escapeHtml(safeLoginUrl)}</a></td>
+              </tr>
+              <tr>
+                <td style="color: #475569; font-weight: 600;">Username:</td>
+                <td style="font-weight: 700; color: #0f172a;">${escapeHtml(toEmail)}</td>
+              </tr>
+              <tr>
+                <td style="color: #475569; font-weight: 600;">Password:</td>
+                <td style="font-weight: 700; color: #0f172a;">${escapeHtml(safePassword)}</td>
+              </tr>
+            </table>
+            <div style="margin-top: 16px;">
+              <a href="${escapeHtml(safeLoginUrl)}" style="display: inline-block; background: #16a34a; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 10px 18px; border-radius: 8px;">
+                Sign In to ${escapeHtml(platformName)}
+              </a>
+            </div>
+          </div>
+
+          <h2 style="margin: 0 0 12px; font-size: 17px; color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">
+            Platform User Guide — Getting Started
+          </h2>
+
+          <div style="font-size: 14px; line-height: 1.65; color: #334155;">
+            <p style="margin: 10px 0;">
+              <strong>1. Sign In &amp; Edit Profile:</strong> Open the Login URL above, sign in with your Username and Password, and open <strong>Profile</strong> anytime to update your name, contact/telephony settings, or password.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>2. Create Users:</strong> Go to <strong>Account Setup</strong> to create team accounts and assign roles (<strong>Tenant Admin</strong>, <strong>Supervisor</strong>, <strong>Team Lead</strong>, or <strong>Agent</strong>) within your seat limit.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>3. Payments, GST Details &amp; KYC:</strong> In <strong>Account Setup</strong>, open the billing/compliance section to enter your <strong>GST</strong> details, upload <strong>KYC</strong> documents, and submit payment proofs for seat upgrades or renewals.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>4. Create Campaigns &amp; Add Members:</strong> Go to <strong>Campaigns</strong> to create a campaign, configure dispositions/fields, and add <strong>Supervisors</strong>, <strong>Team Leads</strong>, and <strong>Agents</strong> to the campaign.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>5. Add Lead Data (Manual, CSV &amp; API):</strong> Add prospects <strong>Manually</strong> one by one, import bulk records via <strong>CSV</strong> upload with column mapping, or send leads automatically via your <strong>API</strong> lead ingestion endpoint.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>6. Make Calls (Prospect Browse, Pending Calls &amp; Dialer):</strong> Use <strong>Prospect Browse</strong> for manual calling, <strong>Pending Calls</strong> for continuous filtered preview calling, or <strong>Dialer</strong> for progressive dialing—then save dispositions, notes, and follow-ups.
+            </p>
+            <p style="margin: 10px 0;">
+              <strong>7. Reports &amp; Monitoring:</strong> Open <strong>Reports</strong> to monitor live call counts, connected vs. non-connected calls, talk duration, lead status, dispositions, and agent/campaign performance.
+            </p>
+          </div>
+        </div>
+
+        <div style="background: #f1f5f9; padding: 14px 24px; font-size: 12px; color: #64748b; text-align: center;">
+          Sent by ${escapeHtml(platformName)} • Keep your login credentials safe.
+        </div>
+      </div>
     </div>
   `;
 
   const senderName = clean(
     process.env.BREVO_SENDER_NAME ||
       process.env.SMTP_FROM_NAME ||
-      "S2C Telecalling CRM"
+      platformName
   );
   const senderEmail = clean(
     process.env.BREVO_SENDER_EMAIL ||
@@ -162,74 +190,62 @@ async function sendWelcomeCredentialsEmail({
       process.env.SENDER_EMAIL ||
       process.env.BREVO_SMTP_USER ||
       process.env.SMTP_USER ||
-      "no-reply@s2c-telecalling-crm.vercel.app"
+      ""
   );
 
   const brevoApiKey = clean(
     process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
   );
-  if (brevoApiKey) {
-    try {
-      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "api-key": brevoApiKey,
-        },
-        body: JSON.stringify({
-          sender: { name: senderName, email: senderEmail },
-          to: [{ email: toEmail, name: adminName }],
-          subject,
-          htmlContent: htmlBody,
-          textContent: textBody,
-          attachment: [
-            {
-              name: "S2C-Telecalling-CRM-User-Guide.md",
-              content: toBase64Utf8(guideContent),
-            },
-          ],
-        }),
-      });
-      if (resp.ok) {
-        return { sent: true, provider: "brevo-api", attached: true };
-      }
-    } catch {
-      // Ignore send failure
-    }
+
+  if (!brevoApiKey) {
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: "BREVO_API_KEY is not set in environment variables.",
+    };
   }
 
-  const resendKey = clean(process.env.RESEND_API_KEY || "");
-  if (resendKey) {
-    try {
-      const resp = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${resendKey}`,
-        },
-        body: JSON.stringify({
-          from: `${senderName} <${senderEmail}>`,
-          to: [toEmail],
-          subject,
-          html: htmlBody,
-          text: textBody,
-          attachments: [
-            {
-              filename: "S2C-Telecalling-CRM-User-Guide.md",
-              content: toBase64Utf8(guideContent),
-            },
-          ],
-        }),
-      });
-      if (resp.ok) {
-        return { sent: true, provider: "resend", attached: true };
-      }
-    } catch {
-      // Ignore send failure
-    }
+  if (!senderEmail) {
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: "BREVO_SENDER_EMAIL is not set in environment variables.",
+    };
   }
 
-  return { sent: false, provider: "none", attached: false };
+  try {
+    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-key": brevoApiKey,
+      },
+      body: JSON.stringify({
+        sender: { name: senderName, email: senderEmail },
+        to: [{ email: toEmail, name: adminName }],
+        subject,
+        htmlContent: htmlBody,
+        textContent: textBody,
+      }),
+    });
+
+    if (resp.ok) {
+      return { sent: true, provider: "brevo-api" };
+    }
+
+    const errBody = await resp.text().catch(() => "");
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: errBody || `Brevo HTTP ${resp.status}`,
+    };
+  } catch (err) {
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: err?.message || "Failed to call Brevo API",
+    };
+  }
 }
 
 async function createUnconfirmedAuthUserViaAdmin(
@@ -379,6 +395,13 @@ async function provisionVerifiedTenantAdmin(
     .maybeSingle();
 
   if (existingProfile?.tenant_id) {
+    const emailResult = await sendWelcomeCredentialsEmail({
+      toEmail: email,
+      adminName,
+      companyName,
+      password: passwordToShare,
+      loginUrl,
+    });
     return {
       alreadyProvisioned: true,
       tenantId: existingProfile.tenant_id,
@@ -386,7 +409,7 @@ async function provisionVerifiedTenantAdmin(
       adminName,
       email,
       password: passwordToShare,
-      emailResult: { sent: false, skipped: true },
+      emailResult,
     };
   }
 
@@ -562,7 +585,7 @@ export async function POST(req) {
         login_url: loginUrl,
         username: provisioned.email,
         credentials_email_sent: Boolean(provisioned.emailResult?.sent),
-        guide_attached: Boolean(provisioned.emailResult?.attached),
+        email_status: provisioned.emailResult || null,
         message:
           "Thank you! Your email verification is completed and your workspace is ready. Please proceed with your user account setup.",
       });
