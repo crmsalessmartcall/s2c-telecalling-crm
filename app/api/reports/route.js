@@ -167,6 +167,18 @@ function isConnectedCall(callRow) {
   );
 }
 
+function getUniqueCustomerKey(callRow) {
+  if (callRow?.lead_id) {
+    return `lead:${String(callRow.lead_id).trim()}`;
+  }
+  const digits = String(callRow?.phone || "").replace(/\D/g, "");
+  if (digits) {
+    const normalizedPhone = digits.length >= 10 ? digits.slice(-10) : digits;
+    return `phone:${normalizedPhone}`;
+  }
+  return `call:${String(callRow?.id || "")}`;
+}
+
 function resolveAllowedReportUserIds(profiles = [], callerProfile = null) {
   if (!callerProfile?.id) return new Set();
   const myId = String(callerProfile.id);
@@ -234,25 +246,35 @@ export async function GET(req) {
         "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, last_called_at"
       );
 
+    let sessionsQuery = supabase
+      .from("user_session_logs")
+      .select("*")
+      .order("logged_in_at", { ascending: false })
+      .limit(500);
+
     if (tenantId) {
       callsQuery = callsQuery.eq("tenant_id", tenantId);
       leadsQuery = leadsQuery.eq("tenant_id", tenantId);
+      sessionsQuery = sessionsQuery.eq("tenant_id", tenantId);
     }
     if (projectId && projectId !== "all") {
       callsQuery = callsQuery.eq("project_id", projectId);
       leadsQuery = leadsQuery.eq("project_id", projectId);
     }
 
-    const [{ data: calls, error: cErr }, { data: leads, error: lErr }] = await Promise.all([
-      callsQuery,
-      leadsQuery,
-    ]);
+    const [{ data: calls, error: cErr }, { data: leads, error: lErr }, { data: rawSessions }] =
+      await Promise.all([
+        callsQuery,
+        leadsQuery,
+        sessionsQuery.then((res) => (res.error ? { data: [] } : res)),
+      ]);
 
     if (cErr) return NextResponse.json({ error: cErr.message }, { status: 400 });
     if (lErr) return NextResponse.json({ error: lErr.message }, { status: 400 });
 
     let callList = calls || [];
     let leadList = leads || [];
+    let sessionList = Array.isArray(rawSessions) ? rawSessions : [];
     const callerRole = String(caller.profile.role || "").trim().toLowerCase();
     const isFullAdmin = HIERARCHY_ADMIN_ROLES.has(caller.profile.role) || callerRole === "super_admin";
 
@@ -269,6 +291,10 @@ export async function GET(req) {
       }
 
       const allowedUserIds = resolveAllowedReportUserIds(profileRows, caller.profile);
+
+      sessionList = sessionList.filter(
+        (s) => s?.user_id && allowedUserIds.has(String(s.user_id))
+      );
 
       if (callerRole === "agent") {
         leadList = leadList.filter(
@@ -333,6 +359,7 @@ export async function GET(req) {
           const actorId = c?.agent_id || c?.user_id || c?.created_by;
           return String(actorId || "") === String(userIdFilter);
         });
+        sessionList = sessionList.filter((s) => String(s?.user_id || "") === String(userIdFilter));
       }
     }
 
@@ -359,6 +386,7 @@ export async function GET(req) {
     );
 
     const totalCalls = filteredCalls.length;
+    const uniqueCalls = new Set(filteredCalls.map(getUniqueCustomerKey)).size;
     const connectedCalls = filteredCalls.filter(isConnectedCall).length;
     const notConnectedCalls = Math.max(0, totalCalls - connectedCalls);
     const connectRate = totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0;
@@ -434,6 +462,17 @@ export async function GET(req) {
       (a, b) => b.filtered_leads - a.filtered_leads || b.total_leads - a.total_leads
     );
 
+    const formattedSessions = sessionList.map((s) => ({
+      id: s.id,
+      user_id: s.user_id,
+      role: s.role,
+      login_at: s.logged_in_at || s.created_at || "",
+      logout_at: s.ended_at || "",
+      last_seen_at: s.last_seen_at || "",
+      status: s.status || (s.ended_at ? "logged_out" : "active"),
+      device_info: s.device_info || s.ip_address || "-",
+    }));
+
     return NextResponse.json({
       filters: {
         date_preset: dateWindow.preset,
@@ -446,6 +485,7 @@ export async function GET(req) {
       },
       summary: {
         total_calls: totalCalls,
+        unique_calls: uniqueCalls,
         connected_calls: connectedCalls,
         not_connected_calls: notConnectedCalls,
         connect_rate: connectRate,
@@ -459,6 +499,7 @@ export async function GET(req) {
       dispositions: dispositionCounts,
       lead_statuses: leadStatusCounts,
       source_breakdown: sourceBreakdown,
+      session_logs: formattedSessions,
       recent_calls: filteredCalls.slice(0, 25),
     });
   } catch (err) {
