@@ -29,6 +29,16 @@ import {
 import AgentTrackingTab from "@/app/components/reports/AgentTrackingTab";
 import ReportTablesAndExports from "@/app/components/reports/ReportTablesAndExports";
 
+const WALLBOARD_ALLOWED_ROLES = new Set([
+  "supervisor",
+  "team_leader",
+  "team_lead",
+  "tl",
+  "tenant_admin",
+  "admin",
+  "super_admin",
+]);
+
 function capToNotAfterNow(dateObj, nowMs = Date.now()) {
   if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) {
     return new Date(nowMs);
@@ -89,7 +99,8 @@ function isSessionRowActive(sessionRow) {
     st === "logout" ||
     st === "ended" ||
     st === "expired" ||
-    st === "kicked_out"
+    st === "kicked_out" ||
+    st === "inactivity_logout"
   ) {
     return false;
   }
@@ -108,6 +119,9 @@ export default function ReportsSection({
   callLogs = [],
   teamUsers = [],
   activeProjects = [],
+  wallboardMode = false,
+  onToggleWallboardMode,
+  inactivityTimeoutMinutes = 15,
 }) {
   const todayIstYmd = getTodayIstYmd();
 
@@ -128,7 +142,6 @@ export default function ReportsSection({
   const [sessionSearch, setSessionSearch] = useState("");
   const [hourlyReportDate, setHourlyReportDate] = useState(todayIstYmd);
 
-  // Default to "this_month" (automatically capped to max 1 month and never past current time)
   const [datePreset, setDatePreset] = useState("this_month");
   const [previousDayDate, setPreviousDayDate] = useState(getDefaultPreviousDayYmd);
   const [customStart, setCustomStart] = useState("");
@@ -161,7 +174,6 @@ export default function ReportsSection({
     }
   }, [scheduleStorageKey]);
 
-  // Never allow future dates in sessionDateYmd, hourlyReportDate, or previousDayDate
   useEffect(() => {
     const currentToday = getTodayIstYmd();
     if (sessionDateYmd && sessionDateYmd > currentToday) {
@@ -200,6 +212,10 @@ export default function ReportsSection({
       "platform_ops",
     ].includes(role);
   const isAgentRole = role === "agent";
+
+  // Strictly limited to supervisor, team_leader/tl, and admin roles (never agent)
+  const canUseLargeScreenKeepAlive =
+    !isAgentRole && WALLBOARD_ALLOWED_ROLES.has(role);
 
   const combinedPoolUsers = useMemo(() => {
     const map = new Map();
@@ -327,8 +343,6 @@ export default function ReportsSection({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [leads, callLogs]);
 
-  // Every preset and custom date range is strictly capped to a max of 1 month (31 days)
-  // and never includes future dates/times beyond now
   const activeRange = useMemo(() => {
     const now = new Date();
     const nowMs = now.getTime();
@@ -748,8 +762,6 @@ export default function ReportsSection({
     );
   }, [normalizedSessions, sessionSearch]);
 
-  // Strictly count users in a 12-hour slot only when their actual login window or call
-  // overlaps that exact hour slot (never before their actual login timestamp).
   const hourlyReportRows = useMemo(() => {
     const nowMs = Date.now();
     const currentToday = getTodayIstYmd();
@@ -923,8 +935,6 @@ export default function ReportsSection({
     userById,
   ]);
 
-  // Today Login stays green for logged-in users; 15m and 1h call activity are strictly
-  // determined by actual call timestamps (lastCallMs) for every role (agent, TL, supervisor, admin).
   const agentTrackingReport = useMemo(() => {
     const today = getIstDayBounds(0);
     const nowMs = Date.now();
@@ -997,7 +1007,6 @@ export default function ReportsSection({
         userTodaySessions.length > 0 ||
         hasActiveSessionToday;
 
-      // Call-only activity windows for every role
       const active15Min =
         lastCallMs !== null && lastCallMs <= nowMs && nowMs - lastCallMs <= FIFTEEN_MIN_MS;
       const active1Hour =
@@ -1889,20 +1898,21 @@ export default function ReportsSection({
 
   const hierarchySubtitle = useMemo(() => {
     const rangeLabel = `${activeRange.start.toLocaleDateString()} – ${activeRange.end.toLocaleDateString()} (Max 1 Month)`;
+    const idleLabel = `Idle Auto-Logout: ${inactivityTimeoutMinutes}m`;
     if (isFullTenantViewer) {
-      return `Admin View · ${rangeLabel} · ${visibleUsers.length} user(s)`;
+      return `Admin View · ${rangeLabel} · ${visibleUsers.length} user(s) · ${idleLabel}`;
     }
     if (role === "supervisor") {
-      return `Supervisor View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible`;
+      return `Supervisor View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible · ${idleLabel}`;
     }
-    if (role === "team_leader" || role === "team_lead") {
-      return `Team Leader View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible`;
+    if (role === "team_leader" || role === "team_lead" || role === "tl") {
+      return `Team Leader View (24-Hr Hierarchy Scope) · ${rangeLabel} · ${visibleUsers.length} visible · ${idleLabel}`;
     }
     if (isAgentRole) {
-      return `Agent View · ${rangeLabel}`;
+      return `Agent View · ${rangeLabel} · ${idleLabel}`;
     }
-    return `Hierarchy Scope · ${rangeLabel}`;
-  }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length, activeRange]);
+    return `Hierarchy Scope · ${rangeLabel} · ${idleLabel}`;
+  }, [isFullTenantViewer, role, isAgentRole, visibleUsers.length, activeRange, inactivityTimeoutMinutes]);
 
   return (
     <section>
@@ -1922,6 +1932,28 @@ export default function ReportsSection({
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {canUseLargeScreenKeepAlive && typeof onToggleWallboardMode === "function" && (
+            <button
+              type="button"
+              onClick={onToggleWallboardMode}
+              title="Keep session active while displaying Reports on a large screen (Supervisor, TL & Admin only)"
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: wallboardMode ? "1px solid #15803d" : "1px solid #cbd5e1",
+                background: wallboardMode ? "#16a34a" : "#ffffff",
+                color: wallboardMode ? "#ffffff" : "#0f172a",
+                fontWeight: 700,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              {wallboardMode
+                ? "📺 Large Screen Keep-Alive: ON"
+                : "📺 Large Screen Keep-Alive: OFF"}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => handleDownloadMultiSheetWorkbook("crm-multi-sheet-report")}
