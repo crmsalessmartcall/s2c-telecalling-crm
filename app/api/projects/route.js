@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
+import { recordAdminActivity } from "@/lib/activityTracker";
 
 export const dynamic = "force-dynamic";
 
@@ -455,7 +456,6 @@ export async function POST(req) {
 
     const createdProject = normalizeProjectRow(insertRes.data);
 
-    // Ensure creator (including supervisor / team_leader) has default campaign membership
     if (createdProject?.id && caller?.profile?.id) {
       await ensureCreatorCampaignMember(
         supabase,
@@ -473,6 +473,22 @@ export async function POST(req) {
         createdProject.name
       );
     }
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: createdProject.tenant_id || tenantId,
+      actor: caller.profile,
+      category: "campaign",
+      action: "campaign_created",
+      entityType: "campaign",
+      entityId: createdProject.id,
+      entityName: createdProject.name,
+      details: {
+        status: createdProject.status || "active",
+        hide_phone_numbers: createdProject.hide_phone_numbers,
+        is_copied: isCopiedCampaign,
+      },
+    });
 
     return NextResponse.json(
       { project: createdProject, id: createdProject.id },
@@ -640,7 +656,31 @@ export async function PATCH(req) {
       );
     }
 
-    return NextResponse.json({ project: normalizeProjectRow(updateRes.data) });
+    const updatedProject = normalizeProjectRow(updateRes.data);
+    const wasArchived = isArchivedStatus(existing.status);
+    const nowArchived = isArchivedStatus(updatedProject.status);
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: updatedProject.tenant_id || existing.tenant_id || caller.profile.tenant_id,
+      actor: caller.profile,
+      category: "campaign",
+      action:
+        !wasArchived && nowArchived
+          ? "campaign_archived"
+          : wasArchived && !nowArchived
+          ? "campaign_restored"
+          : "campaign_updated",
+      entityType: "campaign",
+      entityId: updatedProject.id,
+      entityName: updatedProject.name,
+      details: {
+        previous_status: existing.status || "active",
+        new_status: updatedProject.status || "active",
+      },
+    });
+
+    return NextResponse.json({ project: updatedProject });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Server error" },
@@ -694,7 +734,7 @@ export async function DELETE(req) {
 
     const { data: existing, error: fetchErr } = await supabase
       .from("projects")
-      .select("id, tenant_id, status")
+      .select("id, name, tenant_id, status")
       .eq("id", projectId)
       .maybeSingle();
 
@@ -726,6 +766,18 @@ export async function DELETE(req) {
     if (delErr) {
       return NextResponse.json({ error: delErr.message }, { status: 400 });
     }
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: existing.tenant_id || caller.profile.tenant_id,
+      actor: caller.profile,
+      category: "campaign",
+      action: "campaign_deleted",
+      entityType: "campaign",
+      entityId: projectId,
+      entityName: existing.name || projectId,
+      details: { previous_status: existing.status || "active" },
+    });
 
     return NextResponse.json({ ok: true, deleted_id: projectId });
   } catch (err) {
