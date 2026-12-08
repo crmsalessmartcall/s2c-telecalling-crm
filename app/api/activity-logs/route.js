@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServiceSupabase } from "@/lib/supabaseServer";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { isGlobalStaffProfile } from "@/lib/accessControl";
 
 export const dynamic = "force-dynamic";
@@ -19,21 +19,8 @@ const ALLOWED_LOG_ROLES = new Set([
   "platform_ops",
 ]);
 
-function getBearerToken(req) {
-  const auth = req.headers.get("authorization") || "";
-  if (auth.toLowerCase().startsWith("bearer ")) {
-    return auth.slice(7).trim();
-  }
-  return "";
-}
-
 export async function GET(req) {
   try {
-    const token = getBearerToken(req);
-    if (!token) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
     const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
@@ -42,17 +29,15 @@ export async function GET(req) {
       );
     }
 
-    const { data: userData, error: authErr } = await supabase.auth.getUser(token);
-    if (authErr || !userData?.user) {
-      return NextResponse.json({ error: "Invalid session token" }, { status: 401 });
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
     }
 
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("id, tenant_id, role, full_name, email, permissions")
-      .eq("id", userData.user.id)
-      .maybeSingle();
-
+    const profile = caller.profile;
     const role = String(profile?.role || "").trim().toLowerCase();
     if (!profile || !ALLOWED_LOG_ROLES.has(role)) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -66,7 +51,9 @@ export async function GET(req) {
     const limit = Math.min(250, Math.max(20, Number(searchParams.get("limit") || 120)));
 
     const isGlobal = role === "super_admin" || isGlobalStaffProfile(profile);
-    const targetTenantId = isGlobal ? requestedTenantId : profile.tenant_id;
+    const targetTenantId = isGlobal
+      ? requestedTenantId || profile.tenant_id || ""
+      : profile.tenant_id || requestedTenantId || "";
 
     let activityQuery = supabase
       .from("admin_activity_logs")
