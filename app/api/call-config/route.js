@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { recordAdminActivity } from "@/lib/activityTracker";
- 
+
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -108,15 +108,17 @@ async function resolveCallerProfile(supabase, req) {
       .select("id, tenant_id, role, full_name, email")
       .eq("id", authUser.id)
       .maybeSingle();
-    return profile || {
-      id: authUser.id,
-      email: authUser.email,
-      tenant_id:
-        authUser.user_metadata?.tenant_id ||
-        authUser.app_metadata?.tenant_id ||
-        null,
-      role: authUser.user_metadata?.role || null,
-    };
+    return (
+      profile || {
+        id: authUser.id,
+        email: authUser.email,
+        tenant_id:
+          authUser.user_metadata?.tenant_id ||
+          authUser.app_metadata?.tenant_id ||
+          null,
+        role: authUser.user_metadata?.role || null,
+      }
+    );
   } catch {
     return null;
   }
@@ -363,6 +365,65 @@ function isMissingColumnError(err, colName) {
   );
 }
 
+const OPTIONAL_SCHEMA_COLS = [
+  "campaign_id",
+  "project_id",
+  "tenant_id",
+  "is_displayed",
+  "is_editable",
+  "secondary_options",
+  "requires_followup",
+  "options",
+  "field_type",
+  "field_key",
+  "key",
+  "linked_dispositions",
+  "fields",
+];
+
+async function safeInsertSingle(supabase, table, initialPayload) {
+  let current = { ...initialPayload };
+  for (let i = 0; i <= OPTIONAL_SCHEMA_COLS.length; i += 1) {
+    const res = await supabase.from(table).insert(current).select().single();
+    if (!res.error) return res;
+
+    const badCol = OPTIONAL_SCHEMA_COLS.find(
+      (col) => col in current && isMissingColumnError(res.error, col)
+    );
+    if (!badCol) return res;
+    delete current[badCol];
+  }
+  return await supabase.from(table).insert(current).select().single();
+}
+
+async function safeUpdateSingle(supabase, table, id, initialUpdates) {
+  let current = { ...initialUpdates };
+  for (let i = 0; i <= OPTIONAL_SCHEMA_COLS.length; i += 1) {
+    if (Object.keys(current).length === 0) {
+      const existing = await supabase
+        .from(table)
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+      return { data: existing.data || { id }, error: existing.error };
+    }
+    const res = await supabase
+      .from(table)
+      .update(current)
+      .eq("id", id)
+      .select()
+      .single();
+    if (!res.error) return res;
+
+    const badCol = OPTIONAL_SCHEMA_COLS.find(
+      (col) => col in current && isMissingColumnError(res.error, col)
+    );
+    if (!badCol) return res;
+    delete current[badCol];
+  }
+  return await supabase.from(table).update(current).eq("id", id).select().single();
+}
+
 async function queryByProjectOrCampaign(supabase, table, idVal) {
   if (!idVal) {
     return await supabase.from(table).select("*");
@@ -478,6 +539,7 @@ export async function POST(req) {
       const label = String(f?.label || f?.name || "").trim();
       const key = String(
         f?.key ||
+          f?.field_key ||
           label
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, "_")
@@ -486,6 +548,7 @@ export async function POST(req) {
       ).trim();
       payload = {
         key,
+        field_key: key,
         label: label || key,
         field_type: f?.field_type || "text",
         options: Array.isArray(f?.options) ? f.options : [],
@@ -513,60 +576,36 @@ export async function POST(req) {
       payload.tenant_id = tenantId;
     }
 
-    let { data, error } = await supabase
-      .from(table)
-      .insert(payload)
-      .select()
-      .single();
-
-    if (error && isMissingColumnError(error, "campaign_id")) {
-      const { campaign_id: _c, ...rest } = payload;
-      ({ data, error } = await supabase
-        .from(table)
-        .insert(rest)
-        .select()
-        .single());
-    } else if (error && isMissingColumnError(error, "project_id")) {
-      const { project_id: _p, ...rest } = payload;
-      ({ data, error } = await supabase
-        .from(table)
-        .insert(rest)
-        .select()
-        .single());
-    }
-
-    if (error && isMissingColumnError(error, "tenant_id")) {
-      const { tenant_id: _t, ...restWithoutTenant } = payload;
-      ({ data, error } = await supabase
-        .from(table)
-        .insert(restWithoutTenant)
-        .select()
-        .single());
-    }
+    const { data, error } = await safeInsertSingle(supabase, table, payload);
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    if (kind === "disposition") {
-      await recordAdminActivity({
-        supabaseClient: supabase,
-        tenantId: data?.tenant_id || tenantId,
-        actor: callerProfile,
-        category: "disposition",
-        action: "disposition_added",
-        entityType: "disposition",
-        entityId: data?.id || null,
-        entityName: data?.name || payload.name || "Disposition",
-        details: {
-          campaign_id: projectId || "global",
-          requires_followup: Boolean(payload.requires_followup),
-          secondary_count: Array.isArray(payload.secondary_options)
-            ? payload.secondary_options.length
-            : 0,
-        },
-      });
-    }
+    const categoryMap = {
+      disposition: "disposition",
+      field: "campaign",
+      form: "campaign",
+    };
+    const actionMap = {
+      disposition: "disposition_added",
+      field: "campaign_field_added",
+      form: "campaign_form_added",
+    };
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: data?.tenant_id || tenantId,
+      actor: callerProfile,
+      category: categoryMap[kind] || "campaign",
+      action: actionMap[kind] || `${kind}_added`,
+      entityType: kind,
+      entityId: data?.id || null,
+      entityName: data?.label || data?.name || payload.label || payload.name || kind,
+      details: {
+        campaign_id: projectId || "global",
+      },
+    });
 
     return NextResponse.json({ ok: true, id: data?.id, item: data, data });
   } catch (err) {
@@ -588,6 +627,7 @@ export async function PATCH(req) {
     }
 
     const body = await req.json();
+    const callerProfile = await resolveCallerProfile(supabase, req);
     const kind = resolveKind(body?.kind || body?.type);
     const table = tableForKind(kind);
     const id = String(
@@ -629,6 +669,9 @@ export async function PATCH(req) {
       updates = {
         ...(f?.label !== undefined ? { label: String(f.label).trim() } : {}),
         ...(f?.key !== undefined ? { key: String(f.key).trim() } : {}),
+        ...(f?.field_key !== undefined
+          ? { field_key: String(f.field_key).trim() }
+          : {}),
         ...(f?.field_type !== undefined ? { field_type: f.field_type } : {}),
         ...(f?.options !== undefined ? { options: f.options } : {}),
         ...(f?.is_editable !== undefined
@@ -649,16 +692,38 @@ export async function PATCH(req) {
       };
     }
 
-    const { data, error } = await supabase
-      .from(table)
-      .update(updates)
-      .eq("id", id)
-      .select()
-      .single();
+    const { data, error } = await safeUpdateSingle(supabase, table, id, updates);
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+
+    const tenantId = await resolveTenantId({
+      supabase,
+      req,
+      body,
+      projectId: data?.project_id || data?.campaign_id || null,
+      callerProfile,
+    });
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: data?.tenant_id || tenantId,
+      actor: callerProfile,
+      category: kind === "disposition" ? "disposition" : "campaign",
+      action:
+        kind === "disposition"
+          ? "disposition_updated"
+          : kind === "field"
+          ? "campaign_field_updated"
+          : "campaign_form_updated",
+      entityType: kind,
+      entityId: data?.id || id,
+      entityName: data?.label || data?.name || id,
+      details: {
+        campaign_id: data?.project_id || data?.campaign_id || "global",
+      },
+    });
 
     return NextResponse.json({ ok: true, id: data?.id, item: data, data });
   } catch (err) {
@@ -716,37 +781,36 @@ export async function DELETE(req) {
 
     const table = tableForKind(kind);
 
-    let existingRow = null;
-    if (kind === "disposition") {
-      const { data: found } = await supabase
-        .from(table)
-        .select("*")
-        .eq("id", id)
-        .maybeSingle();
-      existingRow = found || null;
-    }
+    const { data: existingRow } = await supabase
+      .from(table)
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
 
     const { error } = await supabase.from(table).delete().eq("id", id);
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    if (kind === "disposition") {
-      await recordAdminActivity({
-        supabaseClient: supabase,
-        tenantId: existingRow?.tenant_id || callerProfile?.tenant_id || null,
-        actor: callerProfile,
-        category: "disposition",
-        action: "disposition_deleted",
-        entityType: "disposition",
-        entityId: id,
-        entityName: existingRow?.name || id,
-        details: {
-          campaign_id:
-            existingRow?.project_id || existingRow?.campaign_id || "global",
-        },
-      });
-    }
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: existingRow?.tenant_id || callerProfile?.tenant_id || null,
+      actor: callerProfile,
+      category: kind === "disposition" ? "disposition" : "campaign",
+      action:
+        kind === "disposition"
+          ? "disposition_deleted"
+          : kind === "field"
+          ? "campaign_field_deleted"
+          : "campaign_form_deleted",
+      entityType: kind,
+      entityId: id,
+      entityName: existingRow?.label || existingRow?.name || id,
+      details: {
+        campaign_id:
+          existingRow?.project_id || existingRow?.campaign_id || "global",
+      },
+    });
 
     return NextResponse.json({ ok: true, deleted_id: id });
   } catch (err) {
