@@ -27,6 +27,8 @@ const ADMIN_ROLES = new Set([
   "platform_ops",
 ]);
 
+const TIMEOUT_OPTIONS = [15, 20, 30, 45, 60];
+
 export default function AccountSetupSection({
   session,
   profile,
@@ -52,6 +54,11 @@ export default function AccountSetupSection({
   const canApprovePayments =
     isSuperAdmin || hasPermission(profile, "approve_payments");
 
+  const canManageInactivity =
+    isSuperAdmin ||
+    isGlobalStaff ||
+    ["tenant_admin", "admin"].includes(String(profile?.role || "").toLowerCase());
+
   const visibleSubTabs = useMemo(() => {
     if (isSuperAdmin) {
       return [
@@ -59,6 +66,7 @@ export default function AccountSetupSection({
         { id: "global_settings", label: "Global Settings (New Campaigns)" },
         { id: "internal_access", label: "Global Staff & Access Control" },
         { id: "user_config", label: "Tenant User Configuration" },
+        { id: "activity_tracker", label: "Activity Tracker" },
         { id: "license_history", label: "License History" },
         { id: "payment", label: "Payment" },
         { id: "kyc", label: "KYC" },
@@ -76,12 +84,14 @@ export default function AccountSetupSection({
       if (canApprovePayments || profile?.role === "billing") {
         tabs.push({ id: "payment", label: "Payment (All Tenants)" });
       }
+      tabs.push({ id: "activity_tracker", label: "Activity Tracker" });
       tabs.push({ id: "kyc", label: "KYC" });
       return tabs;
     }
 
     return [
       { id: "user_config", label: "User Configuration" },
+      { id: "activity_tracker", label: "Activity Tracker" },
       { id: "license_history", label: "License History" },
       { id: "payment", label: "Payment" },
       { id: "kyc", label: "KYC" },
@@ -106,6 +116,54 @@ export default function AccountSetupSection({
   const [kycRecord, setKycRecord] = useState(null);
   const [kycSubmissions, setKycSubmissions] = useState([]);
   const [kycLoading, setKycLoading] = useState(false);
+
+  // Configurable Inactivity Timeout state
+  const activeTenantObj = useMemo(() => {
+    const tid = selectedTenantScope || profile?.tenant_id || "";
+    return (tenants || []).find((t) => String(t.id) === String(tid)) || null;
+  }, [tenants, selectedTenantScope, profile?.tenant_id]);
+
+  const [tenantTimeoutMins, setTenantTimeoutMins] = useState(15);
+  const [selectedUserIdForTimeout, setSelectedUserIdForTimeout] = useState("");
+  const [selectedUserTimeoutVal, setSelectedUserTimeoutVal] = useState("default");
+  const [savingTimeout, setSavingTimeout] = useState(false);
+
+  // Activity Tracker state
+  const [activityLogs, setActivityLogs] = useState([]);
+  const [activityCategory, setActivityCategory] = useState("all");
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [inactivityStats, setInactivityStats] = useState({
+    total_forced_logouts: 0,
+    unique_users_logged_out: 0,
+  });
+
+  useEffect(() => {
+    const initialMins = Number(
+      activeTenantObj?.inactivity_timeout_minutes ||
+        profile?.inactivity_timeout_minutes ||
+        15
+    );
+    if (TIMEOUT_OPTIONS.includes(initialMins)) {
+      setTenantTimeoutMins(initialMins);
+    }
+  }, [activeTenantObj?.inactivity_timeout_minutes, profile?.inactivity_timeout_minutes]);
+
+  const tenantScopedUsers = useMemo(
+    () =>
+      (teamUsers || []).filter(
+        (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+      ),
+    [teamUsers]
+  );
+
+  useEffect(() => {
+    if (!selectedUserIdForTimeout && tenantScopedUsers[0]?.id) {
+      const firstId = String(tenantScopedUsers[0].id);
+      setSelectedUserIdForTimeout(firstId);
+      const override = tenantScopedUsers[0]?.inactivity_timeout_minutes;
+      setSelectedUserTimeoutVal(override ? String(override) : "default");
+    }
+  }, [selectedUserIdForTimeout, tenantScopedUsers]);
 
   const kycTenantId = !isGlobalStaff
     ? selectedTenantScope || profile?.tenant_id || ""
@@ -171,6 +229,38 @@ export default function AccountSetupSection({
     }
   }, [session?.access_token, isAuditViewer]);
 
+  const loadActivityLogs = useCallback(async () => {
+    if (!session?.access_token || !isAdmin) return;
+    setActivityLoading(true);
+    try {
+      const params = new URLSearchParams();
+      params.set("category", activityCategory);
+      params.set("limit", "150");
+      const effectiveTenant = selectedTenantScope || profile?.tenant_id || "";
+      if (effectiveTenant) {
+        params.set("tenant_id", effectiveTenant);
+      }
+      const res = await safeJsonFetch(`/api/activity-logs?${params.toString()}`, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (res.ok) {
+        setActivityLogs(Array.isArray(res.data?.logs) ? res.data.logs : []);
+        if (res.data?.inactivity_stats) {
+          setInactivityStats(res.data.inactivity_stats);
+        }
+      }
+    } finally {
+      setActivityLoading(false);
+    }
+  }, [
+    session?.access_token,
+    isAdmin,
+    activityCategory,
+    selectedTenantScope,
+    profile?.tenant_id,
+  ]);
+
   useEffect(() => {
     if (activeSubTab === "kyc" || isAuditViewer) {
       loadKyc();
@@ -178,7 +268,73 @@ export default function AccountSetupSection({
     if (isAuditViewer) {
       loadBillingAlerts();
     }
-  }, [activeSubTab, isAuditViewer, loadKyc, loadBillingAlerts]);
+    if (activeSubTab === "activity_tracker" || activeSubTab === "user_config") {
+      loadActivityLogs();
+    }
+  }, [activeSubTab, isAuditViewer, loadKyc, loadBillingAlerts, loadActivityLogs]);
+
+  async function handleSaveTenantTimeout() {
+    if (!session?.access_token || savingTimeout) return;
+    setSavingTimeout(true);
+    try {
+      const res = await safeJsonFetch("/api/settings/inactivity", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          scope: "tenant",
+          tenant_id: selectedTenantScope || profile?.tenant_id || "",
+          inactivity_timeout_minutes: Number(tenantTimeoutMins),
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save default inactivity timeout.");
+        return;
+      }
+      onNotify?.(
+        `Default inactivity auto-logout set to ${tenantTimeoutMins} minutes.`
+      );
+      await Promise.all([onReload?.(), loadActivityLogs()]);
+    } finally {
+      setSavingTimeout(false);
+    }
+  }
+
+  async function handleSaveUserTimeout() {
+    if (!session?.access_token || !selectedUserIdForTimeout || savingTimeout) return;
+    setSavingTimeout(true);
+    try {
+      const res = await safeJsonFetch("/api/settings/inactivity", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          scope: "user",
+          user_id: selectedUserIdForTimeout,
+          inactivity_timeout_minutes:
+            selectedUserTimeoutVal === "default"
+              ? null
+              : Number(selectedUserTimeoutVal),
+        }),
+      });
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save user inactivity timeout.");
+        return;
+      }
+      onNotify?.(
+        selectedUserTimeoutVal === "default"
+          ? "User reset to Tenant Default inactivity timeout."
+          : `User inactivity timeout set to ${selectedUserTimeoutVal} minutes.`
+      );
+      await Promise.all([onReload?.(), loadActivityLogs()]);
+    } finally {
+      setSavingTimeout(false);
+    }
+  }
 
   const pendingKycCount = useMemo(() => {
     return (kycSubmissions || []).filter((item) =>
@@ -318,14 +474,14 @@ export default function AccountSetupSection({
             </h2>
             <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
               {isSuperAdmin
-                ? "Super Admin — Tenants & Licenses, Global Settings (New Campaigns), Global Staff & Access Control, Tenant User Configuration, License History, Payment, and KYC."
+                ? "Super Admin — Tenants & Licenses, Global Settings (New Campaigns), Global Staff & Access Control, Tenant User Configuration, Activity Tracker, License History, Payment, and KYC."
                 : isGlobalStaff
                 ? `Global ${
                     profile?.role === "noc"
                       ? "NOC (Support Team)"
                       : profile?.role?.toUpperCase()
                   } — All-tenant global scope with configured page & capability access.`
-                : "Tenant Admin — User Configuration, License History, Payment, and KYC."}
+                : "Tenant Admin — User Configuration, Activity Tracker, License History, Payment, and KYC."}
             </p>
           </div>
 
@@ -367,6 +523,18 @@ export default function AccountSetupSection({
                 }}
               >
                 Available: {licenseSummary.available_seats ?? 0}
+              </span>
+              <span
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "#fef2f2",
+                  border: "1px solid #fecaca",
+                  color: "#991b1b",
+                  fontWeight: 700,
+                }}
+              >
+                Forced Idle Logouts: {inactivityStats.total_forced_logouts ?? 0}
               </span>
             </div>
           )}
@@ -420,18 +588,416 @@ export default function AccountSetupSection({
       )}
 
       {activeSubTab === "user_config" && (
-        <TeamLicensesSection
-          session={session}
-          profile={profile}
-          selectedTenantScope={selectedTenantScope}
-          teamUsers={teamUsers.filter(
-            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+        <>
+          {canManageInactivity && (
+            <div
+              style={{
+                padding: "16px 20px",
+                borderRadius: 12,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                display: "grid",
+                gap: 14,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15, color: "#0f172a" }}>
+                    ⏳ Inactivity Auto-Logout Settings (All Roles)
+                  </h3>
+                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Logs out inactive users (Agent, TL, Supervisor, Admin) after the configured idle time. Reports Large Screen Keep-Alive pauses timeout for Supervisor, TL &amp; Admin.
+                  </p>
+                </div>
+                <span
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 999,
+                    background: "#fef2f2",
+                    border: "1px solid #fecaca",
+                    color: "#991b1b",
+                    fontSize: 12,
+                    fontWeight: 700,
+                  }}
+                >
+                  Forced Inactivity Logouts: {inactivityStats.total_forced_logouts} (
+                  {inactivityStats.unique_users_logged_out} users)
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                  gap: 14,
+                }}
+              >
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    border: "1px solid #e2e8f0",
+                    background: "#f8fafc",
+                    display: "grid",
+                    gap: 8,
+                  }}
+                >
+                  <strong style={{ fontSize: 13 }}>
+                    1. Default Inactivity Timeout (Admin Level)
+                  </strong>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <select
+                      value={tenantTimeoutMins}
+                      onChange={(e) => setTenantTimeoutMins(Number(e.target.value))}
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: 7,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 13,
+                        flex: 1,
+                      }}
+                    >
+                      {TIMEOUT_OPTIONS.map((m) => (
+                        <option key={m} value={m}>
+                          {m} Minutes
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={savingTimeout}
+                      onClick={handleSaveTenantTimeout}
+                      style={{
+                        padding: "7px 14px",
+                        borderRadius: 7,
+                        border: "1px solid #1d4ed8",
+                        background: "#1d4ed8",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                        cursor: savingTimeout ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      {savingTimeout ? "Saving..." : "Save Default"}
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    border: "1px solid #e2e8f0",
+                    background: "#f8fafc",
+                    display: "grid",
+                    gap: 8,
+                  }}
+                >
+                  <strong style={{ fontSize: 13 }}>
+                    2. Individual User Override (Optional)
+                  </strong>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <select
+                      value={selectedUserIdForTimeout}
+                      onChange={(e) => {
+                        const uid = e.target.value;
+                        setSelectedUserIdForTimeout(uid);
+                        const found = tenantScopedUsers.find(
+                          (u) => String(u.id) === String(uid)
+                        );
+                        setSelectedUserTimeoutVal(
+                          found?.inactivity_timeout_minutes
+                            ? String(found.inactivity_timeout_minutes)
+                            : "default"
+                        );
+                      }}
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: 7,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 12.5,
+                        flex: 1,
+                        minWidth: 150,
+                      }}
+                    >
+                      {tenantScopedUsers.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.full_name || u.email} ({u.role})
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={selectedUserTimeoutVal}
+                      onChange={(e) => setSelectedUserTimeoutVal(e.target.value)}
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: 7,
+                        border: "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <option value="default">
+                        Tenant Default ({tenantTimeoutMins}m)
+                      </option>
+                      {TIMEOUT_OPTIONS.map((m) => (
+                        <option key={m} value={String(m)}>
+                          {m} Minutes
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      disabled={savingTimeout || !selectedUserIdForTimeout}
+                      onClick={handleSaveUserTimeout}
+                      style={{
+                        padding: "7px 12px",
+                        borderRadius: 7,
+                        border: "1px solid #0f766e",
+                        background: "#0d9488",
+                        color: "#ffffff",
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                        cursor: savingTimeout ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           )}
-          licenseSummary={licenseSummary}
-          licenseHistory={licenseHistory}
-          onReload={onReload}
-          onNotify={onNotify}
-        />
+
+          <TeamLicensesSection
+            session={session}
+            profile={profile}
+            selectedTenantScope={selectedTenantScope}
+            teamUsers={tenantScopedUsers}
+            licenseSummary={licenseSummary}
+            licenseHistory={licenseHistory}
+            onReload={onReload}
+            onNotify={onNotify}
+          />
+        </>
+      )}
+
+      {activeSubTab === "activity_tracker" && (
+        <div
+          style={{
+            padding: "16px 20px",
+            borderRadius: 12,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            display: "grid",
+            gap: 14,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16, color: "#0f172a" }}>
+                📋 Admin Activity Tracker
+              </h3>
+              <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
+                Tracks campaign creation/archive/deletion, lead uploads/deletes, disposition changes, timeout settings, and forced inactivity logouts.
+              </p>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <select
+                value={activityCategory}
+                onChange={(e) => setActivityCategory(e.target.value)}
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  fontSize: 12.5,
+                }}
+              >
+                <option value="all">All Categories</option>
+                <option value="campaign">Campaigns</option>
+                <option value="leads">Lead Uploads / Deletes</option>
+                <option value="disposition">Dispositions</option>
+                <option value="session">Inactivity Logouts</option>
+                <option value="settings">Timeout Settings</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={loadActivityLogs}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#f8fafc",
+                  color: "#0f172a",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+              >
+                Refresh Logs
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 9,
+                border: "1px solid #fecaca",
+                background: "#fef2f2",
+              }}
+            >
+              <div style={{ fontSize: 12, color: "#991b1b", fontWeight: 600 }}>
+                Forced Inactivity Logouts
+              </div>
+              <strong style={{ fontSize: 20, color: "#7f1d1d" }}>
+                {inactivityStats.total_forced_logouts}
+              </strong>
+            </div>
+
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 9,
+                border: "1px solid #fed7aa",
+                background: "#fff7ed",
+              }}
+            >
+              <div style={{ fontSize: 12, color: "#9a3412", fontWeight: 600 }}>
+                Distinct Users Logged Out
+              </div>
+              <strong style={{ fontSize: 20, color: "#7c2d12" }}>
+                {inactivityStats.unique_users_logged_out}
+              </strong>
+            </div>
+
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 9,
+                border: "1px solid #bfdbfe",
+                background: "#eff6ff",
+              }}
+            >
+              <div style={{ fontSize: 12, color: "#1e40af", fontWeight: 600 }}>
+                Tracked Activities Shown
+              </div>
+              <strong style={{ fontSize: 20, color: "#1e3a8a" }}>
+                {activityLogs.length}
+              </strong>
+            </div>
+          </div>
+
+          {activityLoading ? (
+            <div style={{ fontSize: 13, color: "#64748b" }}>Loading activity logs...</div>
+          ) : activityLogs.length === 0 ? (
+            <div
+              style={{
+                padding: 16,
+                borderRadius: 8,
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                fontSize: 13,
+                color: "#64748b",
+              }}
+            >
+              No activity logs recorded yet for the selected filter.
+            </div>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table
+                style={{
+                  width: "100%",
+                  borderCollapse: "collapse",
+                  fontSize: 12.5,
+                }}
+              >
+                <thead>
+                  <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Time
+                    </th>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Who (Actor)
+                    </th>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Role
+                    </th>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Action
+                    </th>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Item / Target
+                    </th>
+                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                      Details
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activityLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", whiteSpace: "nowrap" }}>
+                        {log.created_at
+                          ? new Date(log.created_at).toLocaleString()
+                          : "-"}
+                      </td>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", fontWeight: 600 }}>
+                        {log.actor_name || log.actor_email || "-"}
+                      </td>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9" }}>
+                        {log.actor_role || "-"}
+                      </td>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", fontWeight: 700, color: "#1e3a8a" }}>
+                        {String(log.action || "").replace(/_/g, " ")}
+                      </td>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9" }}>
+                        {log.entity_name || log.entity_id || "-"}
+                      </td>
+                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", color: "#475569" }}>
+                        {log.details && Object.keys(log.details).length > 0
+                          ? Object.entries(log.details)
+                              .map(([k, v]) => `${k}: ${v}`)
+                              .join(" · ")
+                          : "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
 
       {activeSubTab === "license_history" && (
