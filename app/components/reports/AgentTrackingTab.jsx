@@ -1,7 +1,12 @@
 "use client";
 
-import { exportRowsToCsv, formatClock, formatHhMmSs } from "@/app/components/reports/reportHelpers";
- 
+import {
+  exportRowsToCsv,
+  formatClock,
+  formatDateTimeAmPm,
+  formatHhMmSs,
+} from "@/app/components/reports/reportHelpers";
+
 function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inactive" }) {
   return (
     <span
@@ -32,6 +37,38 @@ function StatusIndicator({ active, activeLabel = "Active", inactiveLabel = "Inac
   );
 }
 
+function SessionStatusBadge({ status }) {
+  const normalized = String(status || "active").toLowerCase();
+  const isActive = normalized === "active" || normalized === "online";
+  const isTakeover =
+    normalized.includes("kick") ||
+    normalized.includes("terminat") ||
+    normalized.includes("replaced") ||
+    normalized.includes("superseded");
+
+  const bg = isActive ? "#dcfce7" : isTakeover ? "#fef3c7" : "#f1f5f9";
+  const color = isActive ? "#166534" : isTakeover ? "#92400e" : "#334155";
+  const border = isActive ? "#86efac" : isTakeover ? "#fcd34d" : "#cbd5e1";
+
+  return (
+    <span
+      style={{
+        display: "inline-block",
+        padding: "2px 8px",
+        borderRadius: 999,
+        fontSize: 11.5,
+        fontWeight: 700,
+        background: bg,
+        color,
+        border: `1px solid ${border}`,
+        textTransform: "capitalize",
+      }}
+    >
+      {status || "Logged Out"}
+    </span>
+  );
+}
+
 export default function AgentTrackingTab({
   agentTrackingReport,
   filteredTrackingRows,
@@ -39,6 +76,11 @@ export default function AgentTrackingTab({
   setTrackingFilter,
   trackingSearch,
   setTrackingSearch,
+  sessionRows = [],
+  sessionDateYmd = "",
+  setSessionDateYmd = () => {},
+  sessionSearch = "",
+  setSessionSearch = () => {},
   dateStamp,
 }) {
   const trackingChartSeries = [
@@ -64,7 +106,7 @@ export default function AgentTrackingTab({
       >
         <div>
           <h4 style={{ margin: 0 }}>
-            📊 Graphical Agent Tracking &amp; Daily Calling Activity Report (00:00 – 23:59)
+            📊 Graphical Agent Tracking &amp; Daily Calling Activity Report (12-Hour AM/PM)
           </h4>
           <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
             Agents logged in today: <strong>{agentTrackingReport.loggedInCount}</strong> of{" "}
@@ -218,7 +260,7 @@ export default function AgentTrackingTab({
         </svg>
       </div>
 
-      <div style={{ overflowX: "auto" }}>
+      <div style={{ overflowX: "auto", marginBottom: 24 }}>
         <table
           border="1"
           cellPadding="8"
@@ -283,6 +325,157 @@ export default function AgentTrackingTab({
             )}
           </tbody>
         </table>
+      </div>
+
+      {/* Dedicated Agent Login / Logout Session Report */}
+      <div
+        style={{
+          padding: 14,
+          borderRadius: 10,
+          border: "1px solid #cbd5e1",
+          background: "#ffffff",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            <h4 style={{ margin: 0 }}>
+              🔐 Agent Login &amp; Logout Session Report ({sessionRows.length})
+            </h4>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Tracks when each agent logged in and logged out on the portal for the selected date.
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              type="date"
+              value={sessionDateYmd}
+              onChange={(e) => setSessionDateYmd(e.target.value)}
+              style={{
+                padding: "5px 8px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12,
+              }}
+            />
+            <input
+              type="text"
+              placeholder="Filter agent, status, device..."
+              value={sessionSearch}
+              onChange={(e) => setSessionSearch(e.target.value)}
+              style={{
+                padding: "6px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 12,
+                minWidth: 190,
+              }}
+            />
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToCsv(
+                  `agent-login-logout-sessions-${sessionDateYmd || dateStamp}.csv`,
+                  [
+                    "User ID",
+                    "Agent Name",
+                    "Email",
+                    "Role",
+                    "Login Time",
+                    "Logout Time",
+                    "Session Duration",
+                    "Status",
+                    "Device / Info",
+                  ],
+                  sessionRows.map((s) => [
+                    s.user_code,
+                    s.user_name,
+                    s.email,
+                    s.role,
+                    s.login_at ? formatDateTimeAmPm(s.login_at) : "-",
+                    s.logout_at ? formatDateTimeAmPm(s.logout_at) : "Still Logged In",
+                    s.duration_label,
+                    s.status,
+                    s.device_info,
+                  ])
+                )
+              }
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #0f766e",
+                background: "#0d9488",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              ⬇️ Download Session CSV
+            </button>
+          </div>
+        </div>
+
+        <div style={{ overflowX: "auto" }}>
+          <table
+            border="1"
+            cellPadding="8"
+            style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
+          >
+            <thead>
+              <tr style={{ background: "#f1f5f9" }}>
+                <th>Agent / Email</th>
+                <th>Role</th>
+                <th>Logged In At</th>
+                <th>Logged Out At</th>
+                <th>Session Duration</th>
+                <th>Status</th>
+                <th>Device / Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sessionRows.map((s) => (
+                <tr key={s.id}>
+                  <td>
+                    <div>
+                      <strong>{s.user_name}</strong>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "#64748b" }}>{s.email}</div>
+                  </td>
+                  <td>{s.role}</td>
+                  <td>{s.login_at ? formatDateTimeAmPm(s.login_at) : "-"}</td>
+                  <td>
+                    {s.logout_at ? (
+                      formatDateTimeAmPm(s.logout_at)
+                    ) : (
+                      <span style={{ color: "#15803d", fontWeight: 600 }}>Still Logged In</span>
+                    )}
+                  </td>
+                  <td>{s.duration_label}</td>
+                  <td>
+                    <SessionStatusBadge status={s.status} />
+                  </td>
+                  <td>{s.device_info || "-"}</td>
+                </tr>
+              ))}
+              {sessionRows.length === 0 && (
+                <tr>
+                  <td colSpan="7">No login/logout session records found for the selected date.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );
