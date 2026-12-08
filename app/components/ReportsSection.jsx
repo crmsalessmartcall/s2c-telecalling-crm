@@ -29,6 +29,13 @@ import {
 import AgentTrackingTab from "@/app/components/reports/AgentTrackingTab";
 import ReportTablesAndExports from "@/app/components/reports/ReportTablesAndExports";
 
+function capToNotAfterNow(dateObj, nowMs = Date.now()) {
+  if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) {
+    return new Date(nowMs);
+  }
+  return dateObj.getTime() > nowMs ? new Date(nowMs) : dateObj;
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -37,6 +44,8 @@ export default function ReportsSection({
   teamUsers = [],
   activeProjects = [],
 }) {
+  const todayIstYmd = getTodayIstYmd();
+
   const [activeReportTab, setActiveReportTab] = useState("overview");
   const [selectedUserId, setSelectedUserId] = useState("all");
   const [selectedProjectId, setSelectedProjectId] = useState("all");
@@ -50,11 +59,11 @@ export default function ReportsSection({
   const [trackingFilter, setTrackingFilter] = useState("all");
   const [trackingSearch, setTrackingSearch] = useState("");
 
-  const [sessionDateYmd, setSessionDateYmd] = useState(getTodayIstYmd);
+  const [sessionDateYmd, setSessionDateYmd] = useState(todayIstYmd);
   const [sessionSearch, setSessionSearch] = useState("");
-  const [hourlyReportDate, setHourlyReportDate] = useState(getTodayIstYmd);
+  const [hourlyReportDate, setHourlyReportDate] = useState(todayIstYmd);
 
-  // Default to "this_month" (automatically capped to max 1 month) rather than full inception
+  // Default to "this_month" (automatically capped to max 1 month and never past current time)
   const [datePreset, setDatePreset] = useState("this_month");
   const [previousDayDate, setPreviousDayDate] = useState(getDefaultPreviousDayYmd);
   const [customStart, setCustomStart] = useState("");
@@ -86,6 +95,20 @@ export default function ReportsSection({
       // Ignore storage read errors
     }
   }, [scheduleStorageKey]);
+
+  // Never allow future dates in sessionDateYmd or hourlyReportDate
+  useEffect(() => {
+    const currentToday = getTodayIstYmd();
+    if (sessionDateYmd && sessionDateYmd > currentToday) {
+      setSessionDateYmd(currentToday);
+    }
+    if (hourlyReportDate && hourlyReportDate > currentToday) {
+      setHourlyReportDate(currentToday);
+    }
+    if (previousDayDate && previousDayDate > currentToday) {
+      setPreviousDayDate(currentToday);
+    }
+  }, [sessionDateYmd, hourlyReportDate, previousDayDate]);
 
   const persistSchedules = (nextList) => {
     setSchedules(nextList);
@@ -186,47 +209,55 @@ export default function ReportsSection({
   }, [leads, callLogs]);
 
   // Every preset and custom date range is strictly capped to a max of 1 month (31 days)
+  // and never includes future dates/times beyond now
   const activeRange = useMemo(() => {
+    const now = new Date();
+    const nowMs = now.getTime();
     const today = getIstDayBounds(0);
+    const safeTodayEnd = capToNotAfterNow(today.end, nowMs);
+
     if (datePreset === "today") {
-      return clampOneMonthRange(today.start, today.end);
+      return clampOneMonthRange(today.start, safeTodayEnd);
     }
     if (datePreset === "yesterday") {
       const y = getIstDayBounds(-1);
-      return clampOneMonthRange(y.start, y.end);
+      return clampOneMonthRange(y.start, capToNotAfterNow(y.end, nowMs));
     }
     if (datePreset === "previous_day") {
-      const p = getIstDayBounds(-2, previousDayDate);
-      return clampOneMonthRange(p.start, p.end);
+      const safePrevYmd =
+        previousDayDate && previousDayDate > todayIstYmd ? todayIstYmd : previousDayDate;
+      const p = getIstDayBounds(-2, safePrevYmd);
+      return clampOneMonthRange(p.start, capToNotAfterNow(p.end, nowMs));
     }
     if (datePreset === "last_7_days") {
-      return clampOneMonthRange(getIstDayBounds(-6).start, new Date());
+      return clampOneMonthRange(getIstDayBounds(-6).start, now);
     }
     if (datePreset === "last_1_month" || datePreset === "last_30_days") {
-      return clampOneMonthRange(getIstDayBounds(-30).start, new Date());
+      return clampOneMonthRange(getIstDayBounds(-30).start, now);
     }
     if (datePreset === "this_month") {
-      const now = new Date();
-      const ist = new Date(now.getTime() + IST_OFFSET_MS);
+      const ist = new Date(nowMs + IST_OFFSET_MS);
       const monthStart = new Date(
         Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1, 0, 0, 0, 0) - IST_OFFSET_MS
       );
       return clampOneMonthRange(monthStart, now);
     }
     if (datePreset === "custom") {
-      const end = customEnd ? getIstDayBounds(0, customEnd).end : today.end;
+      const rawEnd = customEnd ? getIstDayBounds(0, customEnd).end : safeTodayEnd;
+      const end = capToNotAfterNow(rawEnd, nowMs);
       const start = customStart
         ? getIstDayBounds(0, customStart).start
         : new Date(end.getTime() - MAX_REPORT_RANGE_MS);
       return clampOneMonthRange(start, end);
     }
-    return clampOneMonthRange(getIstDayBounds(-30).start, new Date());
-  }, [datePreset, previousDayDate, customStart, customEnd]);
+    return clampOneMonthRange(getIstDayBounds(-30).start, now);
+  }, [datePreset, previousDayDate, todayIstYmd, customStart, customEnd]);
 
   const isCustomClamped = useMemo(() => {
     if (datePreset !== "custom" || !customStart || !customEnd) return false;
+    const nowMs = Date.now();
     const rawS = getIstDayBounds(0, customStart).start.getTime();
-    const rawE = getIstDayBounds(0, customEnd).end.getTime();
+    const rawE = capToNotAfterNow(getIstDayBounds(0, customEnd).end, nowMs).getTime();
     return rawE - rawS > MAX_REPORT_RANGE_MS;
   }, [datePreset, customStart, customEnd]);
 
@@ -447,10 +478,14 @@ export default function ReportsSection({
     scopedLeads,
   ]);
 
-  // Build normalized Login / Logout Session Rows
+  // Build normalized Login / Logout Session Rows (no future dates)
   const normalizedSessions = useMemo(() => {
     const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
-    const targetDay = getIstDayBounds(0, sessionDateYmd);
+    const safeSessionYmd =
+      sessionDateYmd && sessionDateYmd > todayIstYmd ? todayIstYmd : sessionDateYmd;
+    const targetDay = getIstDayBounds(0, safeSessionYmd);
+    const nowMs = Date.now();
+    const effectiveEndMs = Math.min(targetDay.end.getTime(), nowMs);
 
     if (rawSessions.length > 0) {
       return rawSessions
@@ -462,7 +497,7 @@ export default function ReportsSection({
 
           const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
           const logoutMs = logoutAt ? new Date(logoutAt).getTime() : NaN;
-          const endMs = !Number.isNaN(logoutMs) ? logoutMs : Date.now();
+          const endMs = !Number.isNaN(logoutMs) ? logoutMs : nowMs;
           const durationSec =
             !Number.isNaN(loginMs) && endMs >= loginMs
               ? Math.round((endMs - loginMs) / 1000)
@@ -503,13 +538,12 @@ export default function ReportsSection({
           ) {
             return false;
           }
-          const overlapsDay =
-            inDateRange(s.login_at, targetDay.start, targetDay.end) ||
-            inDateRange(s.logout_at, targetDay.start, targetDay.end) ||
-            (!s.logout_at &&
-              s.login_at &&
-              new Date(s.login_at).getTime() <= targetDay.end.getTime());
-          return overlapsDay;
+          const loginMs = s.login_at ? new Date(s.login_at).getTime() : NaN;
+          if (Number.isNaN(loginMs) || loginMs > effectiveEndMs) {
+            return false;
+          }
+          const logoutMs = s.logout_at ? new Date(s.logout_at).getTime() : nowMs;
+          return loginMs <= effectiveEndMs && logoutMs >= targetDay.start.getTime();
         })
         .sort(
           (a, b) => new Date(b.login_at || 0).getTime() - new Date(a.login_at || 0).getTime()
@@ -526,10 +560,18 @@ export default function ReportsSection({
         ) {
           return false;
         }
-        const loginOk = u.last_login_at && inDateRange(u.last_login_at, targetDay.start, targetDay.end);
+        const loginOk =
+          u.last_login_at &&
+          new Date(u.last_login_at).getTime() <= effectiveEndMs &&
+          inDateRange(u.last_login_at, targetDay.start, new Date(effectiveEndMs));
         const logoutOk =
-          u.last_logout_at && inDateRange(u.last_logout_at, targetDay.start, targetDay.end);
-        const seenOk = u.last_seen_at && inDateRange(u.last_seen_at, targetDay.start, targetDay.end);
+          u.last_logout_at &&
+          new Date(u.last_logout_at).getTime() <= effectiveEndMs &&
+          inDateRange(u.last_logout_at, targetDay.start, new Date(effectiveEndMs));
+        const seenOk =
+          u.last_seen_at &&
+          new Date(u.last_seen_at).getTime() <= effectiveEndMs &&
+          inDateRange(u.last_seen_at, targetDay.start, new Date(effectiveEndMs));
         return Boolean(loginOk || logoutOk || seenOk);
       })
       .map((u) => {
@@ -560,6 +602,7 @@ export default function ReportsSection({
   }, [
     reportData?.session_logs,
     sessionDateYmd,
+    todayIstYmd,
     userById,
     isFullTenantViewer,
     visibleUserIds,
@@ -581,16 +624,23 @@ export default function ReportsSection({
   }, [normalizedSessions, sessionSearch]);
 
   // 12-Hour AM/PM Hourly Report:
-  // - Counts calls made in each 1-hour slot for the selected date
-  // - Counts distinct logged-in users in each 1-hour slot purely from session/login activity
-  //   (independent of whether calls were made; multiple login/logout events by the same user
-  //    in the same hour slot count as 1 user)
+  // - Never shows future dates or future hour slots that haven't started yet
+  // - Marks a user logged in ONLY during hour slots overlapping their actual session
+  //   (from login_at to logout_at, or login_at to now if still active)
+  // - Counts each distinct user at most once (1) per hour slot even if they log in/out multiple times
   const hourlyReportRows = useMemo(() => {
-    const dayBounds = getIstDayBounds(0, hourlyReportDate);
-    const isViewingToday = (hourlyReportDate || getTodayIstYmd()) === getTodayIstYmd();
+    const nowMs = Date.now();
+    const currentToday = getTodayIstYmd();
+    const safeDateYmd =
+      hourlyReportDate && hourlyReportDate > currentToday ? currentToday : hourlyReportDate;
+    const isViewingToday = safeDateYmd === currentToday;
+    const dayBounds = getIstDayBounds(0, safeDateYmd);
     const rawLogs = Array.isArray(callLogs) ? callLogs : [];
 
     const dayCalls = rawLogs.filter((c) => {
+      const callMs = c?.created_at ? new Date(c.created_at).getTime() : NaN;
+      if (Number.isNaN(callMs) || callMs > nowMs) return false;
+
       const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
       const actorId = String(
         c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
@@ -613,7 +663,6 @@ export default function ReportsSection({
       return inDateRange(c.created_at, dayBounds.start, dayBounds.end);
     });
 
-    const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
     const allowedSessionUsers = new Set(
       visibleUsers
         .filter((u) => {
@@ -626,18 +675,18 @@ export default function ReportsSection({
         .map((u) => String(u.id))
     );
 
+    const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
     const daySessions = rawSessions.filter((s) => {
       const uid = String(s.user_id || s.profile_id || "");
-      if (!uid) return false;
-      if (!allowedSessionUsers.has(uid)) return false;
+      if (!uid || !allowedSessionUsers.has(uid)) return false;
 
       const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
       const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
-      return (
-        inDateRange(loginAt, dayBounds.start, dayBounds.end) ||
-        inDateRange(logoutAt, dayBounds.start, dayBounds.end) ||
-        (!logoutAt && loginAt && new Date(loginAt).getTime() <= dayBounds.end.getTime())
-      );
+      const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+      if (Number.isNaN(loginMs) || loginMs > nowMs) return false;
+
+      const logoutMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
+      return loginMs <= dayBounds.end.getTime() && logoutMs >= dayBounds.start.getTime();
     });
 
     const slots = [];
@@ -645,12 +694,22 @@ export default function ReportsSection({
       const slotStartMs = dayBounds.start.getTime() + hour24 * ONE_HOUR_MS;
       const slotEndMs = slotStartMs + ONE_HOUR_MS - 1;
 
+      // Hour slots that haven't started yet (e.g. after current time on Today) must show 0
+      if (isViewingToday && slotStartMs > nowMs) {
+        slots.push({
+          hour24,
+          slot_label: formatTwelveHourSlotLabel(hour24),
+          calls_made: 0,
+          connected_calls: 0,
+          logged_in_agents: 0,
+          agent_names: [],
+        });
+        continue;
+      }
+
       const slotCalls = dayCalls.filter((c) => getIstHourOfDay(c.created_at) === hour24);
       const slotConnected = slotCalls.filter((c) => isConnectedCallRow(c)).length;
 
-      // Deduplicated per hour slot: if a user logs in & out multiple times in the same hour,
-      // adding uid to `loggedInUserIds` counts that user once (1).
-      // If two distinct users log in/out in that hour, both are added so count is 2.
       const loggedInUserIds = new Set();
 
       if (daySessions.length > 0) {
@@ -661,29 +720,42 @@ export default function ReportsSection({
           const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
           const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
           const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
-          const logoutMs = logoutAt ? new Date(logoutAt).getTime() : Date.now();
+          const rawLogoutMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
+          const effectiveLogoutMs = Math.min(
+            Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
+            nowMs
+          );
 
-          if (!Number.isNaN(loginMs) && loginMs <= slotEndMs && logoutMs >= slotStartMs) {
+          if (
+            !Number.isNaN(loginMs) &&
+            loginMs <= nowMs &&
+            loginMs <= slotEndMs &&
+            effectiveLogoutMs >= slotStartMs
+          ) {
             loggedInUserIds.add(uid);
           }
         }
       } else {
-        // Session-based fallback from user login/last-seen timestamps & active user on Today
+        // Fallback from profile session timestamps (never across whole day or future hours)
         for (const uid of allowedSessionUsers) {
           const u = userById[uid];
           const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
           const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
           const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
-          const isCurrentUserToday = isViewingToday && uid === String(profile?.id || "");
 
-          const sessionOverlapsSlot =
-            (!Number.isNaN(loginMs) &&
-              loginMs <= slotEndMs &&
-              (!Number.isNaN(logoutMs) ? logoutMs >= slotStartMs : true)) ||
-            (!Number.isNaN(seenMs) && seenMs >= slotStartMs && seenMs <= slotEndMs) ||
-            isCurrentUserToday;
+          const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= nowMs;
+          const effectiveLogoutMs = !Number.isNaN(logoutMs)
+            ? Math.min(logoutMs, nowMs)
+            : !Number.isNaN(seenMs)
+            ? Math.min(seenMs, nowMs)
+            : nowMs;
 
-          if (sessionOverlapsSlot) {
+          const activeInSlot =
+            hasValidLogin &&
+            loginMs <= slotEndMs &&
+            effectiveLogoutMs >= slotStartMs;
+
+          if (activeInSlot) {
             loggedInUserIds.add(uid);
           }
         }
@@ -715,10 +787,9 @@ export default function ReportsSection({
     visibleUserIds,
     selectedProjectId,
     selectedUserId,
-    reportData?.session_logs,
     visibleUsers,
+    reportData?.session_logs,
     userById,
-    profile?.id,
   ]);
 
   const agentTrackingReport = useMemo(() => {
@@ -737,6 +808,9 @@ export default function ReportsSection({
     const rows = scopedUsers.map((u) => {
       const uid = String(u.id);
       const userTodayCalls = rawLogs.filter((c) => {
+        const callMs = c?.created_at ? new Date(c.created_at).getTime() : NaN;
+        if (Number.isNaN(callMs) || callMs > nowMs) return false;
+
         const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
         const actorId = String(
           c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
@@ -826,24 +900,6 @@ export default function ReportsSection({
       inactive1hCount,
     };
   }, [visibleUsers, callLogs, leadById, selectedUserId, selectedProjectId, profile?.id]);
-
-  const filteredTrackingRows = useMemo(() => {
-    const q = trackingSearch.trim().toLowerCase();
-    return agentTrackingReport.rows.filter((r) => {
-      if (trackingFilter === "logged_in" && !r.loggedInToday) return false;
-      if (trackingFilter === "not_logged_in" && r.loggedInToday) return false;
-      if (trackingFilter === "active_15m" && !r.active15Min) return false;
-      if (trackingFilter === "active_1h" && !r.active1Hour) return false;
-      if (trackingFilter === "inactive" && r.active1Hour) return false;
-      if (!q) return true;
-      return (
-        String(r.name || "").toLowerCase().includes(q) ||
-        String(r.email || "").toLowerCase().includes(q) ||
-        String(r.user_code || "").toLowerCase().includes(q) ||
-        String(r.role || "").toLowerCase().includes(q)
-      );
-    });
-  }, [agentTrackingReport.rows, trackingFilter, trackingSearch]);
 
   const customFormFieldKeys = useMemo(() => {
     const keys = new Set();
@@ -1518,6 +1574,7 @@ export default function ReportsSection({
   }
 
   function handleResetAllFilters() {
+    const currentToday = getTodayIstYmd();
     setSelectedUserId("all");
     setSelectedProjectId("all");
     setSelectedSource("all");
@@ -1532,9 +1589,9 @@ export default function ReportsSection({
     setCallSearch("");
     setTrackingFilter("all");
     setTrackingSearch("");
-    setSessionDateYmd(getTodayIstYmd());
+    setSessionDateYmd(currentToday);
     setSessionSearch("");
-    setHourlyReportDate(getTodayIstYmd());
+    setHourlyReportDate(currentToday);
   }
 
   function handleAddSchedule(e) {
@@ -1710,7 +1767,7 @@ export default function ReportsSection({
         </div>
       </div>
 
-      {/* Primary & Advanced Filters Bar (Max 1-Month Window Enforced) */}
+      {/* Primary & Advanced Filters Bar (Max 1-Month Window & No Future Dates Enforced) */}
       <div
         style={{
           padding: 12,
@@ -1746,8 +1803,12 @@ export default function ReportsSection({
           {datePreset === "previous_day" && (
             <input
               type="date"
+              max={todayIstYmd}
               value={previousDayDate}
-              onChange={(e) => setPreviousDayDate(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setPreviousDayDate(val && val > todayIstYmd ? todayIstYmd : val);
+              }}
               style={{
                 padding: "5px 8px",
                 borderRadius: 7,
@@ -1762,8 +1823,12 @@ export default function ReportsSection({
             <>
               <input
                 type="date"
+                max={todayIstYmd}
                 value={customStart}
-                onChange={(e) => setCustomStart(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCustomStart(val && val > todayIstYmd ? todayIstYmd : val);
+                }}
                 style={{
                   padding: "5px 8px",
                   borderRadius: 7,
@@ -1774,8 +1839,12 @@ export default function ReportsSection({
               />
               <input
                 type="date"
+                max={todayIstYmd}
                 value={customEnd}
-                onChange={(e) => setCustomEnd(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCustomEnd(val && val > todayIstYmd ? todayIstYmd : val);
+                }}
                 style={{
                   padding: "5px 8px",
                   borderRadius: 7,
@@ -1789,8 +1858,8 @@ export default function ReportsSection({
 
           <span style={{ fontSize: 11.5, color: "#64748b", fontWeight: 600 }}>
             {isCustomClamped
-              ? "Capped to max 1 month (31 days)"
-              : "Max window: 1 month"}
+              ? "Capped to max 1 month (31 days) · No future dates"
+              : "Max window: 1 month · No future dates"}
           </span>
 
           <select
@@ -2032,7 +2101,10 @@ export default function ReportsSection({
           setTrackingSearch={setTrackingSearch}
           sessionRows={filteredSessionRows}
           sessionDateYmd={sessionDateYmd}
-          setSessionDateYmd={setSessionDateYmd}
+          setSessionDateYmd={(val) =>
+            setSessionDateYmd(val && val > todayIstYmd ? todayIstYmd : val)
+          }
+          maxDateYmd={todayIstYmd}
           sessionSearch={sessionSearch}
           setSessionSearch={setSessionSearch}
           dateStamp={dateStamp}
@@ -2042,6 +2114,7 @@ export default function ReportsSection({
           activeReportTab={activeReportTab}
           isAgentRole={isAgentRole}
           dateStamp={dateStamp}
+          maxDateYmd={todayIstYmd}
           summary={summary}
           dispositions={dispositions}
           leadStatuses={leadStatuses}
@@ -2052,7 +2125,9 @@ export default function ReportsSection({
           dispositionBreakdown={dispositionBreakdown}
           hourlyReportRows={hourlyReportRows}
           hourlyReportDate={hourlyReportDate}
-          setHourlyReportDate={setHourlyReportDate}
+          setHourlyReportDate={(val) =>
+            setHourlyReportDate(val && val > todayIstYmd ? todayIstYmd : val)
+          }
           handleDownloadHourlyCsv={handleDownloadHourlyCsv}
           transactionRows={transactionRows}
           filteredCallLogsForTab={filteredCallLogsForTab}
