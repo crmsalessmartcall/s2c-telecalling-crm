@@ -1,5 +1,5 @@
 "use client";
- 
+
 import { useEffect, useMemo, useState } from "react";
 import { isTenantAdminRole } from "@/lib/hierarchy";
 import {
@@ -11,9 +11,13 @@ import {
   extractCustomFormEntries,
   FIFTEEN_MIN_MS,
   formatClock,
+  formatDateTimeAmPm,
   formatHhMmSs,
+  formatTwelveHourSlotLabel,
   getDefaultPreviousDayYmd,
   getIstDayBounds,
+  getIstHourOfDay,
+  getTodayIstYmd,
   inDateRange,
   isConnectedCallRow,
   isNotConnectedDisposition,
@@ -45,6 +49,10 @@ export default function ReportsSection({
 
   const [trackingFilter, setTrackingFilter] = useState("all");
   const [trackingSearch, setTrackingSearch] = useState("");
+
+  const [sessionDateYmd, setSessionDateYmd] = useState(getTodayIstYmd);
+  const [sessionSearch, setSessionSearch] = useState("");
+  const [hourlyReportDate, setHourlyReportDate] = useState(getTodayIstYmd);
 
   // Default to "this_month" (automatically capped to max 1 month) rather than full inception
   const [datePreset, setDatePreset] = useState("this_month");
@@ -437,6 +445,251 @@ export default function ReportsSection({
     onlyScheduledFollowups,
     activeRange,
     scopedLeads,
+  ]);
+
+  // Build normalized Login / Logout Session Rows
+  const normalizedSessions = useMemo(() => {
+    const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
+    const targetDay = getIstDayBounds(0, sessionDateYmd);
+
+    if (rawSessions.length > 0) {
+      return rawSessions
+        .map((s, idx) => {
+          const uid = String(s.user_id || s.profile_id || "");
+          const u = uid ? userById[uid] : null;
+          const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+          const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
+
+          const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+          const logoutMs = logoutAt ? new Date(logoutAt).getTime() : NaN;
+          const endMs = !Number.isNaN(logoutMs) ? logoutMs : Date.now();
+          const durationSec =
+            !Number.isNaN(loginMs) && endMs >= loginMs
+              ? Math.round((endMs - loginMs) / 1000)
+              : Number(s.duration_seconds || 0);
+
+          const rawStatus = String(s.status || "").trim();
+          const statusLabel =
+            rawStatus ||
+            (s.terminated_reason
+              ? "Replaced by New Session"
+              : logoutAt
+              ? "Logged Out"
+              : "Active");
+
+          return {
+            id: s.id || `${uid || "sess"}-${loginAt || idx}`,
+            user_id: uid,
+            user_code: u?.user_id || s.user_code || "-",
+            user_name: u?.full_name || s.user_name || u?.email || s.email || uid || "-",
+            email: u?.email || s.email || "-",
+            role: u?.role || s.role || "agent",
+            login_at: loginAt,
+            logout_at: logoutAt,
+            duration_seconds: durationSec,
+            duration_label: durationSec > 0 ? formatHhMmSs(durationSec) : "-",
+            status: statusLabel,
+            device_info: s.device_info || s.device || s.user_agent || s.ip_address || "-",
+          };
+        })
+        .filter((s) => {
+          if (!isFullTenantViewer && s.user_id && !visibleUserIds.has(s.user_id)) {
+            return false;
+          }
+          if (
+            selectedUserId !== "all" &&
+            selectedUserId !== "__unassigned__" &&
+            s.user_id !== String(selectedUserId)
+          ) {
+            return false;
+          }
+          const overlapsDay =
+            inDateRange(s.login_at, targetDay.start, targetDay.end) ||
+            inDateRange(s.logout_at, targetDay.start, targetDay.end) ||
+            (!s.logout_at &&
+              s.login_at &&
+              new Date(s.login_at).getTime() <= targetDay.end.getTime());
+          return overlapsDay;
+        })
+        .sort(
+          (a, b) => new Date(b.login_at || 0).getTime() - new Date(a.login_at || 0).getTime()
+        );
+    }
+
+    // Fallback when reportData.session_logs is not yet populated: derive from profile timestamps
+    return visibleUsers
+      .filter((u) => {
+        if (
+          selectedUserId !== "all" &&
+          selectedUserId !== "__unassigned__" &&
+          String(u.id) !== String(selectedUserId)
+        ) {
+          return false;
+        }
+        const loginOk = u.last_login_at && inDateRange(u.last_login_at, targetDay.start, targetDay.end);
+        const logoutOk =
+          u.last_logout_at && inDateRange(u.last_logout_at, targetDay.start, targetDay.end);
+        const seenOk = u.last_seen_at && inDateRange(u.last_seen_at, targetDay.start, targetDay.end);
+        return Boolean(loginOk || logoutOk || seenOk);
+      })
+      .map((u) => {
+        const loginAt = u.last_login_at || u.last_seen_at || "";
+        const logoutAt = u.last_logout_at || "";
+        const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+        const logoutMs = logoutAt ? new Date(logoutAt).getTime() : NaN;
+        const durationSec =
+          !Number.isNaN(loginMs) && !Number.isNaN(logoutMs) && logoutMs >= loginMs
+            ? Math.round((logoutMs - loginMs) / 1000)
+            : 0;
+        return {
+          id: `prof-sess-${u.id}`,
+          user_id: String(u.id),
+          user_code: u.user_id || "-",
+          user_name: u.full_name || u.email || String(u.id),
+          email: u.email || "-",
+          role: u.role || "agent",
+          login_at: loginAt,
+          logout_at: logoutAt,
+          duration_seconds: durationSec,
+          duration_label: durationSec > 0 ? formatHhMmSs(durationSec) : "-",
+          status: logoutAt ? "Logged Out" : "Active",
+          device_info: u.last_device || "-",
+        };
+      })
+      .sort((a, b) => new Date(b.login_at || 0).getTime() - new Date(a.login_at || 0).getTime());
+  }, [
+    reportData?.session_logs,
+    sessionDateYmd,
+    userById,
+    isFullTenantViewer,
+    visibleUserIds,
+    selectedUserId,
+    visibleUsers,
+  ]);
+
+  const filteredSessionRows = useMemo(() => {
+    const q = sessionSearch.trim().toLowerCase();
+    if (!q) return normalizedSessions;
+    return normalizedSessions.filter(
+      (s) =>
+        String(s.user_name || "").toLowerCase().includes(q) ||
+        String(s.email || "").toLowerCase().includes(q) ||
+        String(s.role || "").toLowerCase().includes(q) ||
+        String(s.status || "").toLowerCase().includes(q) ||
+        String(s.device_info || "").toLowerCase().includes(q)
+    );
+  }, [normalizedSessions, sessionSearch]);
+
+  // 12-Hour AM/PM Hourly Report (Calls Made + Logged-In Agents per Hour for Selected Date)
+  const hourlyReportRows = useMemo(() => {
+    const dayBounds = getIstDayBounds(0, hourlyReportDate);
+    const rawLogs = Array.isArray(callLogs) ? callLogs : [];
+
+    const dayCalls = rawLogs.filter((c) => {
+      const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+      const actorId = String(
+        c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+      );
+      const pid = String(c.project_id || linkedLead?.project_id || "");
+
+      if (!isFullTenantViewer && (!actorId || !visibleUserIds.has(actorId))) {
+        return false;
+      }
+      if (selectedProjectId !== "all" && pid !== String(selectedProjectId)) {
+        return false;
+      }
+      if (selectedUserId !== "all") {
+        if (selectedUserId === "__unassigned__") {
+          if (!isFullTenantViewer || actorId) return false;
+        } else if (actorId !== String(selectedUserId)) {
+          return false;
+        }
+      }
+      return inDateRange(c.created_at, dayBounds.start, dayBounds.end);
+    });
+
+    const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
+    const daySessions = rawSessions.filter((s) => {
+      const uid = String(s.user_id || s.profile_id || "");
+      if (!isFullTenantViewer && (!uid || !visibleUserIds.has(uid))) {
+        return false;
+      }
+      if (
+        selectedUserId !== "all" &&
+        selectedUserId !== "__unassigned__" &&
+        uid !== String(selectedUserId)
+      ) {
+        return false;
+      }
+      const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+      const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
+      return (
+        inDateRange(loginAt, dayBounds.start, dayBounds.end) ||
+        inDateRange(logoutAt, dayBounds.start, dayBounds.end) ||
+        (!logoutAt && loginAt && new Date(loginAt).getTime() <= dayBounds.end.getTime())
+      );
+    });
+
+    const slots = [];
+    for (let hour24 = 0; hour24 < 24; hour24 += 1) {
+      const slotStartMs = dayBounds.start.getTime() + hour24 * ONE_HOUR_MS;
+      const slotEndMs = slotStartMs + ONE_HOUR_MS - 1;
+
+      const slotCalls = dayCalls.filter((c) => getIstHourOfDay(c.created_at) === hour24);
+      const slotConnected = slotCalls.filter((c) => isConnectedCallRow(c)).length;
+
+      const loggedInUserIds = new Set();
+
+      if (daySessions.length > 0) {
+        for (const s of daySessions) {
+          const uid = String(s.user_id || s.profile_id || "");
+          if (!uid) continue;
+          const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+          const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
+          const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+          const logoutMs = logoutAt ? new Date(logoutAt).getTime() : Date.now();
+          if (!Number.isNaN(loginMs) && loginMs <= slotEndMs && logoutMs >= slotStartMs) {
+            loggedInUserIds.add(uid);
+          }
+        }
+      } else {
+        for (const c of slotCalls) {
+          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+          const actorId = String(
+            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+          );
+          if (actorId) loggedInUserIds.add(actorId);
+        }
+      }
+
+      const agentNames = Array.from(loggedInUserIds)
+        .map((uid) => {
+          const u = userById[uid];
+          return u ? u.full_name || u.email || uid : uid;
+        })
+        .sort((a, b) => a.localeCompare(b));
+
+      slots.push({
+        hour24,
+        slot_label: formatTwelveHourSlotLabel(hour24),
+        calls_made: slotCalls.length,
+        connected_calls: slotConnected,
+        logged_in_agents: loggedInUserIds.size,
+        agent_names: agentNames,
+      });
+    }
+
+    return slots;
+  }, [
+    hourlyReportDate,
+    callLogs,
+    leadById,
+    isFullTenantViewer,
+    visibleUserIds,
+    selectedProjectId,
+    selectedUserId,
+    reportData?.session_logs,
+    userById,
   ]);
 
   const agentTrackingReport = useMemo(() => {
@@ -937,6 +1190,28 @@ export default function ReportsSection({
   const { summary, dispositions, leadStatuses, recentCalls } = computedStats;
   const dateStamp = new Date().toISOString().slice(0, 10);
 
+  function handleDownloadHourlyCsv() {
+    exportRowsToCsv(
+      `hourly-calls-agents-${hourlyReportDate || dateStamp}.csv`,
+      [
+        "Date",
+        "Hour Slot (12-Hr AM/PM)",
+        "Calls Made",
+        "Connected Calls",
+        "Logged-In Agents",
+        "Logged-In Agent Names",
+      ],
+      hourlyReportRows.map((slot) => [
+        hourlyReportDate || dateStamp,
+        slot.slot_label,
+        slot.calls_made,
+        slot.connected_calls,
+        slot.logged_in_agents,
+        (slot.agent_names || []).join("; "),
+      ])
+    );
+  }
+
   function buildTransactionCsvPayload(rowsToExport = transactionRows) {
     const baseHeaders = [
       "Transaction ID",
@@ -992,6 +1267,50 @@ export default function ReportsSection({
     const txPayload = buildTransactionCsvPayload(transactionRows);
 
     exportMultiSheetWorkbook(`${customPrefix}-${dateStamp}.xls`, [
+      {
+        name: "12-Hr Hourly",
+        headers: [
+          "Date",
+          "Hour Slot (12-Hr AM/PM)",
+          "Calls Made",
+          "Connected Calls",
+          "Logged-In Agents",
+          "Logged-In Agent Names",
+        ],
+        rows: hourlyReportRows.map((slot) => [
+          hourlyReportDate || dateStamp,
+          slot.slot_label,
+          slot.calls_made,
+          slot.connected_calls,
+          slot.logged_in_agents,
+          (slot.agent_names || []).join("; "),
+        ]),
+      },
+      {
+        name: "Session Login-Logout",
+        headers: [
+          "User ID",
+          "Agent Name",
+          "Email",
+          "Role",
+          "Logged In At",
+          "Logged Out At",
+          "Session Duration",
+          "Status",
+          "Device / Details",
+        ],
+        rows: filteredSessionRows.map((s) => [
+          s.user_code,
+          s.user_name,
+          s.email,
+          s.role,
+          s.login_at ? formatDateTimeAmPm(s.login_at) : "-",
+          s.logout_at ? formatDateTimeAmPm(s.logout_at) : "Still Logged In",
+          s.duration_label,
+          s.status,
+          s.device_info,
+        ]),
+      },
       {
         name: "Agent Tracking",
         headers: [
@@ -1184,6 +1503,9 @@ export default function ReportsSection({
     setCallSearch("");
     setTrackingFilter("all");
     setTrackingSearch("");
+    setSessionDateYmd(getTodayIstYmd());
+    setSessionSearch("");
+    setHourlyReportDate(getTodayIstYmd());
   }
 
   function handleAddSchedule(e) {
@@ -1267,9 +1589,10 @@ export default function ReportsSection({
   const reportTabs = [
     { id: "overview", label: "Overview & Summary" },
     { id: "graphical_charts", label: "Graphical Charts" },
+    { id: "hourly_report", label: "12-Hr Hourly Report" },
     {
       id: "agent_tracking",
-      label: `Agent Tracking (${agentTrackingReport.loggedInCount}/${agentTrackingReport.totalCount} Logged In)`,
+      label: `Agent & Session Tracking (${agentTrackingReport.loggedInCount}/${agentTrackingReport.totalCount} Logged In)`,
     },
     { id: "campaign", label: `Campaign-Wise (${campaignBreakdown.length})` },
     {
@@ -1678,6 +2001,11 @@ export default function ReportsSection({
           setTrackingFilter={setTrackingFilter}
           trackingSearch={trackingSearch}
           setTrackingSearch={setTrackingSearch}
+          sessionRows={filteredSessionRows}
+          sessionDateYmd={sessionDateYmd}
+          setSessionDateYmd={setSessionDateYmd}
+          sessionSearch={sessionSearch}
+          setSessionSearch={setSessionSearch}
           dateStamp={dateStamp}
         />
       ) : (
@@ -1693,6 +2021,10 @@ export default function ReportsSection({
           agentBreakdown={agentBreakdown}
           sourceBreakdown={sourceBreakdown}
           dispositionBreakdown={dispositionBreakdown}
+          hourlyReportRows={hourlyReportRows}
+          hourlyReportDate={hourlyReportDate}
+          setHourlyReportDate={setHourlyReportDate}
+          handleDownloadHourlyCsv={handleDownloadHourlyCsv}
           transactionRows={transactionRows}
           filteredCallLogsForTab={filteredCallLogsForTab}
           callSearch={callSearch}
