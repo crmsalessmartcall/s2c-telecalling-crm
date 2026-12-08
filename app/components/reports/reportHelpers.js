@@ -24,6 +24,12 @@ export const OPEN_STATUSES = new Set([
   "contacted",
 ]);
 
+export function getTodayIstYmd() {
+  const now = new Date();
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  return ist.toISOString().slice(0, 10);
+}
+
 export function getIstDayBounds(offsetDays = 0, explicitDateStr = "") {
   if (explicitDateStr && /^\d{4}-\d{2}-\d{2}$/.test(explicitDateStr)) {
     const [y, m, d] = explicitDateStr.split("-").map(Number);
@@ -53,10 +59,45 @@ export function getDefaultPreviousDayYmd() {
   return ist.toISOString().slice(0, 10);
 }
 
+export function formatHour24To12AmPm(hour24) {
+  const h = ((Number(hour24) % 24) + 24) % 24;
+  const period = h >= 12 ? "PM" : "AM";
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:00 ${period}`;
+}
+
+export function formatTwelveHourSlotLabel(hour24) {
+  const startLabel = formatHour24To12AmPm(hour24);
+  const endLabel = formatHour24To12AmPm(hour24 + 1);
+  return `${startLabel} – ${endLabel}`;
+}
+
+export function getIstHourOfDay(tsValue) {
+  if (!tsValue) return null;
+  const d = new Date(tsValue);
+  if (Number.isNaN(d.getTime())) return null;
+  const ist = new Date(d.getTime() + IST_OFFSET_MS);
+  return ist.getUTCHours();
+}
+
+export function formatDateTimeAmPm(tsValue) {
+  if (!tsValue) return "-";
+  const d = new Date(tsValue);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
 /**
  * Enforces a maximum 1-month (31-day) window on any report date range.
- * If start is missing, defaults to end - 30 days.
- * If (end - start) exceeds MAX_REPORT_RANGE_MS, clamps start forward to (end - MAX_REPORT_RANGE_MS).
  */
 export function clampOneMonthRange(rawStart, rawEnd) {
   const fallbackEnd = getIstDayBounds(0).end;
@@ -147,7 +188,13 @@ export function formatClock(tsValue) {
   if (!tsValue) return "-";
   const d = new Date(tsValue);
   if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toLocaleTimeString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
 }
 
 export function extractCustomFormEntries(callRow = {}, linkedLead = null) {
