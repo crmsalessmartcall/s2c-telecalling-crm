@@ -7,6 +7,7 @@ export default function ReportTablesAndExports({
   activeReportTab,
   isAgentRole,
   dateStamp,
+  maxDateYmd = "",
   summary,
   dispositions,
   leadStatuses,
@@ -80,6 +81,7 @@ export default function ReportTablesAndExports({
             </label>
             <input
               type="date"
+              max={maxDateYmd || undefined}
               value={hourlyReportDate}
               onChange={(e) => setHourlyReportDate(e.target.value)}
               style={{
@@ -607,6 +609,7 @@ export default function ReportTablesAndExports({
                   "Pending",
                   "Completed",
                   "Total Calls",
+                  "Unique Calls",
                   "Connected Calls",
                   "Connect Rate %",
                   "Total Talk Time (s)",
@@ -621,6 +624,7 @@ export default function ReportTablesAndExports({
                   r.pending_leads,
                   r.completed_leads,
                   r.total_calls,
+                  r.unique_calls ?? r.total_calls,
                   r.connected_calls,
                   `${r.connect_rate}%`,
                   r.total_duration,
@@ -653,6 +657,7 @@ export default function ReportTablesAndExports({
               <th>Pending</th>
               <th>Completed</th>
               <th>Total Calls</th>
+              <th>Unique Calls</th>
               <th>Connected</th>
               <th>Connect %</th>
               <th>Talk Time</th>
@@ -670,6 +675,7 @@ export default function ReportTablesAndExports({
                 <td>{row.pending_leads}</td>
                 <td>{row.completed_leads}</td>
                 <td><strong>{row.total_calls}</strong></td>
+                <td><strong>{row.unique_calls ?? row.total_calls}</strong></td>
                 <td>{row.connected_calls}</td>
                 <td>{row.connect_rate}%</td>
                 <td>{formatDuration(row.total_duration)}</td>
@@ -678,7 +684,7 @@ export default function ReportTablesAndExports({
             ))}
             {agentBreakdown.length === 0 && (
               <tr>
-                <td colSpan="12">No performance data available in your hierarchy scope.</td>
+                <td colSpan="13">No performance data available in your hierarchy scope.</td>
               </tr>
             )}
           </tbody>
