@@ -4,7 +4,6 @@ import { getServiceSupabase } from "@/lib/supabaseServer";
 
 export const dynamic = "force-dynamic";
 
-// Roles restricted to 1 active session at a time
 const SINGLE_SESSION_ROLES = new Set([
   "agent",
   "supervisor",
@@ -34,6 +33,7 @@ export async function POST(req) {
     const action = String(body.action || "").trim();
     const userId = String(body.user_id || "").trim();
     const sessionToken = String(body.session_token || "").trim();
+    const logoutReason = String(body.logout_reason || "manual").trim().toLowerCase();
     const deviceInfo = String(
       body.device_info || req.headers.get("user-agent") || "Unknown Device"
     ).slice(0, 300);
@@ -134,7 +134,7 @@ export async function POST(req) {
       });
     }
 
-    // 2. VALIDATE CURRENT SESSION (HEARTBEAT / TAB FOCUS)
+    // 2. VALIDATE CURRENT SESSION (TAB FOCUS / PERIODIC CHECK)
     if (action === "validate") {
       if (!sessionToken) {
         return NextResponse.json({
@@ -152,7 +152,6 @@ export async function POST(req) {
         profile.active_session_token &&
         profile.active_session_token !== sessionToken
       ) {
-        // Ensure this old session log row is also marked kicked_out if still active
         await supabase
           .from("user_session_logs")
           .update({
@@ -185,23 +184,60 @@ export async function POST(req) {
       });
     }
 
-    // 3. MANUAL LOGOUT
+    // 3. HEARTBEAT FOR ACTIVE / REPORTS LARGE-SCREEN SESSION
+    if (action === "heartbeat") {
+      const nowIso = new Date().toISOString();
+      if (sessionToken) {
+        await supabase
+          .from("user_session_logs")
+          .update({ last_seen_at: nowIso })
+          .eq("user_id", userId)
+          .eq("session_token", sessionToken)
+          .eq("status", "active");
+      } else {
+        await supabase
+          .from("user_session_logs")
+          .update({ last_seen_at: nowIso })
+          .eq("user_id", userId)
+          .eq("status", "active");
+      }
+      return NextResponse.json({ ok: true, last_seen_at: nowIso });
+    }
+
+    // 4. LOGOUT (MANUAL OR INACTIVITY)
     if (action === "logout") {
       const nowIso = new Date().toISOString();
+      const isIdleLogout = logoutReason === "inactivity";
+      const nextStatus = isIdleLogout ? "inactivity_logout" : "logged_out";
+      const reasonText = isIdleLogout
+        ? "Automatically logged out due to inactivity"
+        : "User logged out manually";
 
       if (sessionToken) {
         await supabase
           .from("user_session_logs")
           .update({
-            status: "logged_out",
+            status: nextStatus,
             ended_at: nowIso,
-            end_reason: "User logged out manually",
+            logout_reason: logoutReason,
+            end_reason: reasonText,
           })
           .eq("session_token", sessionToken)
           .eq("status", "active");
+      } else {
+        await supabase
+          .from("user_session_logs")
+          .update({
+            status: nextStatus,
+            ended_at: nowIso,
+            logout_reason: logoutReason,
+            end_reason: reasonText,
+          })
+          .eq("user_id", userId)
+          .eq("status", "active");
       }
 
-      if (restricted && (!sessionToken || profile.active_session_token === sessionToken)) {
+      if (!sessionToken || profile.active_session_token === sessionToken) {
         await supabase
           .from("profiles")
           .update({
@@ -212,7 +248,7 @@ export async function POST(req) {
           .eq("id", userId);
       }
 
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({ ok: true, logout_reason: logoutReason });
     }
 
     return NextResponse.json({ error: "Invalid action." }, { status: 400 });
