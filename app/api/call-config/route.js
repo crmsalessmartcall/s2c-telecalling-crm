@@ -1,5 +1,7 @@
+javascript
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { recordAdminActivity } from "@/lib/activityTracker";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -93,6 +95,32 @@ function getBearerToken(req) {
     req.headers.get("authorization") || req.headers.get("Authorization") || "";
   if (!authHeader.toLowerCase().startsWith("bearer ")) return "";
   return authHeader.slice(7).trim();
+}
+
+async function resolveCallerProfile(supabase, req) {
+  const token = getBearerToken(req);
+  if (!token) return null;
+  try {
+    const { data: userData } = await supabase.auth.getUser(token);
+    const authUser = userData?.user;
+    if (!authUser) return null;
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("id, tenant_id, role, full_name, email")
+      .eq("id", authUser.id)
+      .maybeSingle();
+    return profile || {
+      id: authUser.id,
+      email: authUser.email,
+      tenant_id:
+        authUser.user_metadata?.tenant_id ||
+        authUser.app_metadata?.tenant_id ||
+        null,
+      role: authUser.user_metadata?.role || null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function readGlobalCampaignDefaults(supabase) {
@@ -223,7 +251,7 @@ async function writeGlobalCampaignDefaults(supabase, payload) {
   return cleanPayload;
 }
 
-async function resolveTenantId({ supabase, req, body, projectId }) {
+async function resolveTenantId({ supabase, req, body, projectId, callerProfile }) {
   const candidates = [
     body?.tenant_id,
     body?.tenantId,
@@ -249,6 +277,10 @@ async function resolveTenantId({ supabase, req, body, projectId }) {
         return String(data.tenant_id).trim();
       }
     }
+  }
+
+  if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
+    return String(callerProfile.tenant_id).trim();
   }
 
   const token = getBearerToken(req);
@@ -409,6 +441,7 @@ export async function POST(req) {
     }
 
     const body = await req.json();
+    const callerProfile = await resolveCallerProfile(supabase, req);
 
     if (String(body?.scope || "").trim().toLowerCase() === "global_defaults") {
       const savedDefaults = await writeGlobalCampaignDefaults(supabase, body);
@@ -427,6 +460,7 @@ export async function POST(req) {
       req,
       body,
       projectId,
+      callerProfile,
     });
 
     let payload = {};
@@ -513,6 +547,26 @@ export async function POST(req) {
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    if (kind === "disposition") {
+      await recordAdminActivity({
+        supabaseClient: supabase,
+        tenantId: data?.tenant_id || tenantId,
+        actor: callerProfile,
+        category: "disposition",
+        action: "disposition_added",
+        entityType: "disposition",
+        entityId: data?.id || null,
+        entityName: data?.name || payload.name || "Disposition",
+        details: {
+          campaign_id: projectId || "global",
+          requires_followup: Boolean(payload.requires_followup),
+          secondary_count: Array.isArray(payload.secondary_options)
+            ? payload.secondary_options.length
+            : 0,
+        },
+      });
     }
 
     return NextResponse.json({ ok: true, id: data?.id, item: data, data });
@@ -634,6 +688,7 @@ export async function DELETE(req) {
       body = {};
     }
 
+    const callerProfile = await resolveCallerProfile(supabase, req);
     const kind = resolveKind(
       body?.kind ||
         body?.type ||
@@ -662,9 +717,36 @@ export async function DELETE(req) {
 
     const table = tableForKind(kind);
 
+    let existingRow = null;
+    if (kind === "disposition") {
+      const { data: found } = await supabase
+        .from(table)
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+      existingRow = found || null;
+    }
+
     const { error } = await supabase.from(table).delete().eq("id", id);
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    if (kind === "disposition") {
+      await recordAdminActivity({
+        supabaseClient: supabase,
+        tenantId: existingRow?.tenant_id || callerProfile?.tenant_id || null,
+        actor: callerProfile,
+        category: "disposition",
+        action: "disposition_deleted",
+        entityType: "disposition",
+        entityId: id,
+        entityName: existingRow?.name || id,
+        details: {
+          campaign_id:
+            existingRow?.project_id || existingRow?.campaign_id || "global",
+        },
+      });
     }
 
     return NextResponse.json({ ok: true, deleted_id: id });
