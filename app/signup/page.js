@@ -86,9 +86,10 @@ export default function SignupPage() {
         username: res.data.username || signupData.admin_email,
         login_url: res.data.login_url || loginUrl,
         credentials_email_sent: Boolean(res.data.credentials_email_sent),
+        guide_attached: Boolean(res.data.guide_attached),
         message:
           res.data.message ||
-          "Thank you! Verification is completed and you can now proceed to sign in.",
+          "Thank you! Verification is completed and you can now proceed with your user account setup.",
       });
       setPendingSignup(null);
       setResendCooldown(0);
@@ -123,7 +124,7 @@ export default function SignupPage() {
       setPendingSignup(saved);
       if (hasExpiredLink) {
         setErrorMsg(
-          "This verification link has expired or was superseded. Please use the latest verification email or click Resend Verification Email."
+          "This verification link has expired or was superseded. Please use the latest verification email or wait for the Resend timer if you need a new link."
         );
       } else if (hasAuthCallback) {
         runVerifyAndProvision(saved, true);
@@ -187,7 +188,7 @@ export default function SignupPage() {
       }
 
       setInfoMsg(
-        `Verification email sent to ${cleanEmail}. Your tenant workspace (${cleanCompany}) will only be created after you verify this email address.`
+        `Verification email sent to ${cleanEmail}. Please check your inbox (and Spam/Junk) and click the verification link. Resend is available if the email does not arrive.`
       );
     } finally {
       setSubmitting(false);
@@ -227,7 +228,7 @@ export default function SignupPage() {
       }
       setResendCooldown(DEFAULT_RESEND_COOLDOWN_SEC);
       setInfoMsg(
-        `Verification email resent to ${pendingSignup.admin_email}. Check Spam/Junk if needed.`
+        `Verification email resent to ${pendingSignup.admin_email}. Please use this latest email link to verify.`
       );
     } finally {
       setResending(false);
@@ -326,8 +327,11 @@ export default function SignupPage() {
             </div>
             {completedSignup.credentials_email_sent && (
               <div style={{ marginTop: 6, color: "#15803d" }}>
-                Your login details (URL, username, and password) have been sent
-                to your email.
+                Your login details (URL, username, and password)
+                {completedSignup.guide_attached
+                  ? " and the Platform User Guide attachment"
+                  : ""}{" "}
+                have been sent to your email.
               </div>
             )}
           </div>
