@@ -88,7 +88,7 @@ Username: **${username}**
 
 ## 5. Adding Lead Data (Manual, CSV, and API)
 * **Manual Entry:** Add individual prospect/lead records directly from the UI.
-* **CSV Import:** Upload a `.csv` file with lead fields (name, phone, email, custom fields) and map columns to your campaign/lead schema.
+* **CSV Import:** Upload a \`.csv\` file with lead fields (name, phone, email, custom fields) and map columns to your campaign/lead schema.
 * **REST API Ingestion:** Send leads programmatically via your lead ingestion API endpoint using your configured authentication/headers.
 
 ## 6. Making Calls (Prospect Browse, Pending Calls & Dialer)
@@ -135,13 +135,6 @@ async function sendWelcomeCredentialsEmail({
     ``,
     `Please proceed with your user account setup using the login details above.`,
     `A complete Platform Onboarding & User Guide is attached to this email.`,
-    ``,
-    `--- QUICK SUMMARY ---`,
-    `• Users: Add team members & roles in Account Setup.`,
-    `• Billing & KYC: Add GST details, upload KYC docs, and submit payment proofs in Account Setup.`,
-    `• Campaigns & Leads: Create campaigns, assign members, and add leads via Manual entry, CSV, or API.`,
-    `• Calling: Call via Prospect Browse, Pending Calls, or Dialer and log dispositions/follow-ups.`,
-    `• Profile & Reports: Edit your Profile anytime and monitor performance in Reports.`,
   ].join("\n");
 
   const htmlBody = `
