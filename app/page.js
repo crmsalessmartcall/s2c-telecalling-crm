@@ -193,14 +193,14 @@ async function notifySessionLogout(userId) {
   if (typeof window === "undefined") return;
   const token = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
   window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
-  if (!userId || !token) return;
+  if (!userId) return;
   await fetch("/api/auth/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       action: "logout",
       user_id: userId,
-      session_token: token,
+      session_token: token || "",
     }),
   }).catch(() => {});
 }
@@ -367,6 +367,7 @@ export default function HomePage() {
   const [reportData, setReportData] = useState({
     summary: {
       total_calls: 0,
+      unique_calls: 0,
       connected_calls: 0,
       avg_duration_seconds: 0,
       total_leads: 0,
@@ -375,6 +376,7 @@ export default function HomePage() {
     dispositions: {},
     lead_statuses: {},
     source_breakdown: [],
+    session_logs: [],
     recent_calls: [],
   });
 
@@ -879,6 +881,9 @@ export default function HomePage() {
           source_breakdown: Array.isArray(repRes.data?.source_breakdown)
             ? repRes.data.source_breakdown
             : prev.source_breakdown || [],
+          session_logs: Array.isArray(repRes.data?.session_logs)
+            ? repRes.data.session_logs
+            : prev.session_logs || [],
           recent_calls: dedupeById(repRes.data?.recent_calls || []),
         }));
       }
@@ -1060,6 +1065,12 @@ export default function HomePage() {
       if (role === "tenant_admin" && activeSeatsForTenant <= 0) {
         setActiveTab("Account Setup");
         setAccountSetupSubTabRequest("payment");
+        await loadReportsData(
+          token,
+          profileRef.current || prof,
+          "",
+          globalUser ? tenantScope : ""
+        );
         return;
       }
 
@@ -1110,6 +1121,63 @@ export default function HomePage() {
     },
     [loadCampaignAndLeadsData, loadCampaignMembers, loadReportsData]
   );
+
+  // Auto-refresh report & team session data while Reports tab is active
+  useEffect(() => {
+    const token = sessionRef.current?.access_token || session?.access_token;
+    if (!token || !profile?.id || activeTab !== "Reports") return;
+
+    let cancelled = false;
+    async function refreshLiveReports() {
+      if (cancelled) return;
+      const activeToken = await getBearerToken(
+        null,
+        sessionRef.current?.access_token
+      );
+      const prof = profileRef.current || profile;
+      if (!activeToken || !prof?.id) return;
+      const hasGlobalView =
+        prof?.role === "super_admin" ||
+        prof?.role === "provisioning" ||
+        isGlobalStaffProfile(prof);
+
+      await Promise.all([
+        loadReportsData(
+          activeToken,
+          prof,
+          selectedProjectIdRef.current,
+          hasGlobalView ? selectedTenantScopeRef.current : ""
+        ),
+        safeJsonFetch(
+          isGlobalStaffProfile(prof)
+            ? "/api/tenant/users?scope=global"
+            : "/api/tenant/users",
+          {
+            cache: "no-store",
+            headers: { Authorization: `Bearer ${activeToken}` },
+          }
+        ).then((uRes) => {
+          if (cancelled || !uRes.ok) return;
+          const allReturned = dedupeById(uRes.data?.users || []);
+          const filteredTenantTeam = allReturned.filter(
+            (u) => !GLOBAL_STAFF_ROLES.has(u.role) && u.role !== "super_admin"
+          );
+          setTeamUsers(filteredTenantTeam);
+        }),
+      ]);
+    }
+
+    refreshLiveReports();
+    const timer = window.setInterval(refreshLiveReports, 20000);
+    const onFocus = () => refreshLiveReports();
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [activeTab, profile, session?.access_token, loadReportsData]);
 
   useEffect(() => {
     if (
@@ -1921,3 +1989,9 @@ export default function HomePage() {
     </div>
   );
 }
+```[cite: 27]
+
+---
+
+### One Quick Check on `PortalHeader.jsx` (Logout Button)
+If you want to make sure clicking **Logout** always calls `onSignedOut` cleanly, check `app/components/PortalHeader.jsx`—if you'd like to share it, I can verify that its logout handler calls `supabase.auth.signOut()` and triggers `onSignedOut` so `notifySessionLogout` runs right away[cite: 27].
