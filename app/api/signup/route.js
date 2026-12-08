@@ -61,6 +61,129 @@ function escapeHtml(val) {
     .replace(/"/g, "&quot;");
 }
 
+function getBrevoConfig() {
+  const apiKey = clean(
+    process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
+  );
+  const senderName = clean(
+    process.env.BREVO_SENDER_NAME ||
+      process.env.SMTP_FROM_NAME ||
+      "S2C Telecalling CRM"
+  );
+  const senderEmail = clean(
+    process.env.BREVO_SENDER_EMAIL ||
+      process.env.SMTP_FROM ||
+      process.env.SENDER_EMAIL ||
+      ""
+  );
+  return { apiKey, senderName, senderEmail };
+}
+
+async function sendBrevoTransactionalEmail({
+  toEmail,
+  toName,
+  subject,
+  htmlContent,
+  textContent,
+}) {
+  const { apiKey, senderName, senderEmail } = getBrevoConfig();
+
+  if (!apiKey) {
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: "BREVO_API_KEY is missing in Vercel environment variables.",
+    };
+  }
+  if (!senderEmail) {
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: "BREVO_SENDER_EMAIL is missing in Vercel environment variables.",
+    };
+  }
+
+  try {
+    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "api-key": apiKey,
+      },
+      body: JSON.stringify({
+        sender: { name: senderName, email: senderEmail },
+        to: [{ email: toEmail, name: toName || toEmail }],
+        subject,
+        htmlContent,
+        textContent,
+      }),
+    });
+
+    if (resp.ok) {
+      return { sent: true, provider: "brevo-api" };
+    }
+
+    const errBody = await resp.text().catch(() => "");
+    console.error("[signup] Brevo API error:", resp.status, errBody);
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: errBody || `Brevo HTTP ${resp.status}`,
+    };
+  } catch (err) {
+    console.error("[signup] Brevo fetch error:", err?.message || err);
+    return {
+      sent: false,
+      provider: "brevo-api",
+      reason: err?.message || "Brevo network error",
+    };
+  }
+}
+
+async function sendVerificationLinkEmail({
+  toEmail,
+  adminName,
+  companyName,
+  actionLink,
+}) {
+  const platformName = "S2C Telecalling CRM";
+  const subject = `Confirm your email address — ${platformName}`;
+  const htmlContent = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #f8fafc; color: #0f172a;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px;">
+        <h2 style="margin: 0 0 12px; font-size: 20px; color: #1d4ed8;">Confirm Your Email Address</h2>
+        <p style="margin: 0 0 14px; font-size: 14px; line-height: 1.6;">
+          Hello <strong>${escapeHtml(adminName)}</strong>,
+        </p>
+        <p style="margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #334155;">
+          Please confirm your email address to activate your 15-day free trial workspace for <strong>${escapeHtml(companyName)}</strong> on <strong>${escapeHtml(platformName)}</strong>.
+        </p>
+        <a href="${escapeHtml(actionLink)}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 20px; border-radius: 8px;">
+          Verify Email Address
+        </a>
+        <p style="margin: 20px 0 0; font-size: 12px; color: #64748b; word-break: break-all;">
+          If the button does not work, copy and paste this link into your browser:<br />
+          ${escapeHtml(actionLink)}
+        </p>
+      </div>
+    </div>
+  `;
+  const textContent = [
+    `Hello ${adminName},`,
+    ``,
+    `Please confirm your email address to activate your 15-day free trial workspace (${companyName}) on ${platformName}:`,
+    actionLink,
+  ].join("\n");
+
+  return sendBrevoTransactionalEmail({
+    toEmail,
+    toName: adminName,
+    subject,
+    htmlContent,
+    textContent,
+  });
+}
+
 async function sendWelcomeCredentialsEmail({
   toEmail,
   adminName,
@@ -179,82 +302,16 @@ async function sendWelcomeCredentialsEmail({
     </div>
   `;
 
-  const senderName = clean(
-    process.env.BREVO_SENDER_NAME ||
-      process.env.SMTP_FROM_NAME ||
-      platformName
-  );
-  const senderEmail = clean(
-    process.env.BREVO_SENDER_EMAIL ||
-      process.env.SMTP_FROM ||
-      process.env.SENDER_EMAIL ||
-      process.env.BREVO_SMTP_USER ||
-      process.env.SMTP_USER ||
-      ""
-  );
-
-  const brevoApiKey = clean(
-    process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
-  );
-
-  if (!brevoApiKey) {
-    console.warn("[signup] Welcome email skipped: BREVO_API_KEY is not set");
-    return {
-      sent: false,
-      provider: "brevo-api",
-      reason: "BREVO_API_KEY is not set in environment variables.",
-    };
-  }
-
-  if (!senderEmail) {
-    console.warn("[signup] Welcome email skipped: BREVO_SENDER_EMAIL is not set");
-    return {
-      sent: false,
-      provider: "brevo-api",
-      reason: "BREVO_SENDER_EMAIL is not set in environment variables.",
-    };
-  }
-
-  try {
-    console.log("[signup] Sending welcome credentials email via Brevo API to:", toEmail);
-    const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "api-key": brevoApiKey,
-      },
-      body: JSON.stringify({
-        sender: { name: senderName, email: senderEmail },
-        to: [{ email: toEmail, name: adminName }],
-        subject,
-        htmlContent: htmlBody,
-        textContent: textBody,
-      }),
-    });
-
-    if (resp.ok) {
-      console.log("[signup] Welcome credentials email sent successfully to:", toEmail);
-      return { sent: true, provider: "brevo-api" };
-    }
-
-    const errBody = await resp.text().catch(() => "");
-    console.error("[signup] Brevo API rejected welcome email:", resp.status, errBody);
-    return {
-      sent: false,
-      provider: "brevo-api",
-      reason: errBody || `Brevo HTTP ${resp.status}`,
-    };
-  } catch (err) {
-    console.error("[signup] Brevo API network error:", err?.message || err);
-    return {
-      sent: false,
-      provider: "brevo-api",
-      reason: err?.message || "Failed to call Brevo API",
-    };
-  }
+  return sendBrevoTransactionalEmail({
+    toEmail,
+    toName: adminName,
+    subject,
+    htmlContent: htmlBody,
+    textContent: textBody,
+  });
 }
 
-async function createUnconfirmedAuthUserViaAdmin(
+async function createUnconfirmedAuthUserAndSendLink(
   adminSupabase,
   { email, password, companyName, adminName, emailRedirectTo }
 ) {
@@ -275,17 +332,30 @@ async function createUnconfirmedAuthUserViaAdmin(
     throw new Error(createErr.message);
   }
 
-  if (adminSupabase?.auth?.admin?.generateLink) {
-    const { error: linkErr } = await adminSupabase.auth.admin.generateLink({
+  const { data: linkData, error: linkErr } =
+    await adminSupabase.auth.admin.generateLink({
       type: "signup",
       email,
       password,
       options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
     });
-    if (linkErr) {
-      throw new Error(linkErr.message);
-    }
+
+  if (linkErr) {
+    throw new Error(linkErr.message);
   }
+
+  const actionLink = linkData?.properties?.action_link;
+  if (actionLink) {
+    const mailRes = await sendVerificationLinkEmail({
+      toEmail: email,
+      adminName,
+      companyName,
+      actionLink,
+    });
+    return { actionLink, mailRes };
+  }
+
+  return { actionLink: null, mailRes: { sent: false } };
 }
 
 async function findAuthUserByEmail(supabase, email) {
@@ -401,7 +471,6 @@ async function provisionVerifiedTenantAdmin(
     .maybeSingle();
 
   if (existingProfile?.tenant_id) {
-    console.log("[signup] User already provisioned tenant:", existingProfile.tenant_id);
     const emailResult = await sendWelcomeCredentialsEmail({
       toEmail: email,
       adminName,
@@ -553,14 +622,12 @@ export async function POST(req) {
         );
       }
 
-      console.log("[signup] check_and_provision requested for:", targetEmail);
       const authUser = await findAuthUserByEmail(supabase, targetEmail);
       const isConfirmed = Boolean(
         authUser?.email_confirmed_at || authUser?.confirmed_at
       );
 
       if (!authUser || !isConfirmed) {
-        console.log("[signup] User not verified yet:", targetEmail);
         return NextResponse.json(
           {
             ok: false,
@@ -646,7 +713,7 @@ export async function POST(req) {
 
     const anonSupabase = getAnonSupabase();
     let usedAdminFallback = false;
-    let verificationMailDispatched = false;
+    let verificationMailRes = { sent: false };
 
     const userMeta = {
       company_name: companyName,
@@ -657,7 +724,6 @@ export async function POST(req) {
     };
 
     if (anonSupabase) {
-      console.log("[signup] Calling anonSupabase.auth.signUp for:", adminEmail);
       const { error: signUpErr } = await anonSupabase.auth.signUp({
         email: adminEmail,
         password: adminPassword,
@@ -668,10 +734,8 @@ export async function POST(req) {
       });
 
       if (!signUpErr) {
-        verificationMailDispatched = true;
-        console.log("[signup] Initial signUp succeeded and triggered verification mail for:", adminEmail);
+        verificationMailRes = { sent: true, provider: "supabase-auth" };
       } else if (/already registered/i.test(signUpErr.message || "")) {
-        console.log("[signup] Auth user already exists without profile; triggering signup resend for:", adminEmail);
         const { error: resendErr } = await anonSupabase.auth.resend({
           type: "signup",
           email: adminEmail,
@@ -681,13 +745,11 @@ export async function POST(req) {
           },
         });
         if (resendErr) {
-          console.error("[signup] Resend on existing unprovisioned user failed:", resendErr.message);
           return NextResponse.json({ error: resendErr.message }, { status: 400 });
         }
-        verificationMailDispatched = true;
+        verificationMailRes = { sent: true, provider: "supabase-auth-resend" };
       } else if (isKeyError(signUpErr.message)) {
-        console.warn("[signup] Key error on anon signUp, using admin fallback:", signUpErr.message);
-        await createUnconfirmedAuthUserViaAdmin(supabase, {
+        const fallback = await createUnconfirmedAuthUserAndSendLink(supabase, {
           email: adminEmail,
           password: adminPassword,
           companyName,
@@ -695,14 +757,12 @@ export async function POST(req) {
           emailRedirectTo,
         });
         usedAdminFallback = true;
-        verificationMailDispatched = true;
+        verificationMailRes = fallback.mailRes;
       } else {
-        console.error("[signup] signUp failed:", signUpErr.message);
         return NextResponse.json({ error: signUpErr.message }, { status: 400 });
       }
     } else {
-      console.warn("[signup] anonSupabase missing, using admin fallback for:", adminEmail);
-      await createUnconfirmedAuthUserViaAdmin(supabase, {
+      const fallback = await createUnconfirmedAuthUserAndSendLink(supabase, {
         email: adminEmail,
         password: adminPassword,
         companyName,
@@ -710,16 +770,16 @@ export async function POST(req) {
         emailRedirectTo,
       });
       usedAdminFallback = true;
-      verificationMailDispatched = true;
+      verificationMailRes = fallback.mailRes;
     }
 
     return NextResponse.json(
       {
         ok: true,
         requires_email_verification: true,
-        verification_email_dispatched: verificationMailDispatched,
         tenant_created: false,
         used_admin_fallback: usedAdminFallback,
+        verification_email_status: verificationMailRes,
         pending_signup: {
           company_name: companyName,
           admin_name: adminName,
