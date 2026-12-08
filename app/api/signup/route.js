@@ -53,6 +53,59 @@ function isMissingColumnError(message = "") {
   );
 }
 
+function buildPlatformGuideMarkdown({
+  companyName,
+  adminName,
+  username,
+  loginUrl,
+}) {
+  return `# S2C Telecalling CRM — Customer Onboarding & User Guide
+
+Prepared for: **${adminName}** (${companyName})  
+Login URL: **${loginUrl}**  
+Username: **${username}**
+
+---
+
+## 1. Signing In & Profile Setup
+1. Open **${loginUrl}** and sign in with your **Username** and **Password**.
+2. Go to **Profile** in the top navigation bar to update your name, contact/telephony preferences, and password.
+3. Review your **Account Setup** tab to see your active trial/license seats and workspace status.
+
+## 2. Creating Users & Managing Team Roles
+1. Open **Account Setup** (Team / Users section).
+2. Add team members and assign their appropriate role (**Tenant Admin**, **Supervisor**, **Team Lead**, or **Agent**) and telephony mode.
+3. Ensure active seats do not exceed your available license allocation.
+
+## 3. Payments, GST Details & KYC
+1. Open **Account Setup** -> **Billing / Payments / KYC**.
+2. Enter or update your **GSTIN** and billing/company details for invoicing.
+3. Upload required **KYC** documents and submit payment proof/receipts when upgrading seats or renewing licenses so **Billing / Provisioning** can verify and activate them.
+
+## 4. Creating Campaigns & Adding Members
+1. Go to **Campaigns** and create a new campaign with a clear name, dispositions, custom call fields, and privacy/dialer settings.
+2. Add or assign **Supervisors**, **Team Leads**, and **Agents** to the campaign so they can access its leads and calling queues.
+
+## 5. Adding Lead Data (Manual, CSV, and API)
+* **Manual Entry:** Add individual prospect/lead records directly from the UI.
+* **CSV Import:** Upload a `.csv` file with lead fields (name, phone, email, custom fields) and map columns to your campaign/lead schema.
+* **REST API Ingestion:** Send leads programmatically via your lead ingestion API endpoint using your configured authentication/headers.
+
+## 6. Making Calls (Prospect Browse, Pending Calls & Dialer)
+* **Prospect Browse:** Manually browse leads and initiate calls on selected prospects one by one.
+* **Pending Calls:** Work through filtered pending/follow-up leads in a continuous preview flow using call outcomes/dispositions and next/stop controls.
+* **Dialer:** Use progressive dialing to step through queued leads efficiently, log dispositions, schedule follow-ups, and record call notes.
+
+## 7. Reports & Live Monitoring
+1. Open **Reports** to monitor call volume, connected vs. not-connected calls, average talk duration, lead funnel status, and top dispositions.
+2. Use filters (date range, campaign, user/team, source, disposition, status) and switch across report tabs (**Overview & Summary**, **Agent Tracking**, **Campaign-Wise**, **Team & Agent Detail**, **Dispositions**, **Call Logs**, and CSV/Excel exports) to track daily performance.
+`;
+}
+
+function toBase64Utf8(str) {
+  return Buffer.from(String(str || ""), "utf8").toString("base64");
+}
+
 async function sendWelcomeCredentialsEmail({
   toEmail,
   adminName,
@@ -62,30 +115,46 @@ async function sendWelcomeCredentialsEmail({
 }) {
   const safeLoginUrl =
     clean(loginUrl) || "https://s2c-telecalling-crm.vercel.app/";
-  const subject = `Welcome to ${companyName} — Your Telecalling CRM Login Credentials`;
+  const subject = `Welcome to ${companyName} — Login Details & Platform User Guide`;
+
+  const guideContent = buildPlatformGuideMarkdown({
+    companyName,
+    adminName,
+    username: toEmail,
+    loginUrl: safeLoginUrl,
+  });
+
   const textBody = [
     `Hello ${adminName},`,
     ``,
-    `Your email verification is complete and your 15-day free trial workspace (${companyName}) is ready.`,
+    `Thank you! Your email verification is complete and your workspace (${companyName}) is ready.`,
     ``,
     `Login URL: ${safeLoginUrl}`,
     `Username: ${toEmail}`,
     `Password: ${password || "(set during signup)"}`,
     ``,
-    `Please sign in using the link above.`,
+    `Please proceed with your user account setup using the login details above.`,
+    `A complete Platform Onboarding & User Guide is attached to this email.`,
+    ``,
+    `--- QUICK SUMMARY ---`,
+    `• Users: Add team members & roles in Account Setup.`,
+    `• Billing & KYC: Add GST details, upload KYC docs, and submit payment proofs in Account Setup.`,
+    `• Campaigns & Leads: Create campaigns, assign members, and add leads via Manual entry, CSV, or API.`,
+    `• Calling: Call via Prospect Browse, Pending Calls, or Dialer and log dispositions/follow-ups.`,
+    `• Profile & Reports: Edit your Profile anytime and monitor performance in Reports.`,
   ].join("\n");
 
   const htmlBody = `
     <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #0f172a;">
       <h2>Welcome to S2C Telecalling CRM</h2>
       <p>Hello <strong>${adminName}</strong>,</p>
-      <p>Your email verification is complete and your tenant workspace (<strong>${companyName}</strong>) is ready with a 15-day free trial (5 seats).</p>
+      <p>Your email verification is completed and your workspace (<strong>${companyName}</strong>) is ready. Please proceed with your user account setup.</p>
       <table cellpadding="6" cellspacing="0" border="0" style="border-collapse: collapse; margin: 12px 0;">
         <tr><td><strong>Login URL:</strong></td><td><a href="${safeLoginUrl}">${safeLoginUrl}</a></td></tr>
         <tr><td><strong>Username:</strong></td><td>${toEmail}</td></tr>
         <tr><td><strong>Password:</strong></td><td>${password || "(set during signup)"}</td></tr>
       </table>
-      <p>You can now sign in and start using your workspace.</p>
+      <p>We have attached the <strong>S2C Telecalling CRM Platform User Guide</strong> covering user creation, payments, GST &amp; KYC, campaigns, manual/CSV/API lead upload, calling modes (Prospect Browse, Pending Calls, Dialer), profile editing, and reporting.</p>
     </div>
   `;
 
@@ -103,7 +172,6 @@ async function sendWelcomeCredentialsEmail({
       "no-reply@s2c-telecalling-crm.vercel.app"
   );
 
-  // 1. Brevo HTTP API via fetch (no extra packages needed on Vercel)
   const brevoApiKey = clean(
     process.env.BREVO_API_KEY || process.env.SENDINBLUE_API_KEY || ""
   );
@@ -121,17 +189,22 @@ async function sendWelcomeCredentialsEmail({
           subject,
           htmlContent: htmlBody,
           textContent: textBody,
+          attachment: [
+            {
+              name: "S2C-Telecalling-CRM-User-Guide.md",
+              content: toBase64Utf8(guideContent),
+            },
+          ],
         }),
       });
       if (resp.ok) {
-        return { sent: true, provider: "brevo-api" };
+        return { sent: true, provider: "brevo-api", attached: true };
       }
     } catch {
       // Ignore send failure
     }
   }
 
-  // 2. Resend HTTP API via fetch (optional fallback)
   const resendKey = clean(process.env.RESEND_API_KEY || "");
   if (resendKey) {
     try {
@@ -147,17 +220,23 @@ async function sendWelcomeCredentialsEmail({
           subject,
           html: htmlBody,
           text: textBody,
+          attachments: [
+            {
+              filename: "S2C-Telecalling-CRM-User-Guide.md",
+              content: toBase64Utf8(guideContent),
+            },
+          ],
         }),
       });
       if (resp.ok) {
-        return { sent: true, provider: "resend" };
+        return { sent: true, provider: "resend", attached: true };
       }
     } catch {
       // Ignore send failure
     }
   }
 
-  return { sent: false, provider: "none" };
+  return { sent: false, provider: "none", attached: false };
 }
 
 async function createUnconfirmedAuthUserViaAdmin(
@@ -490,8 +569,9 @@ export async function POST(req) {
         login_url: loginUrl,
         username: provisioned.email,
         credentials_email_sent: Boolean(provisioned.emailResult?.sent),
+        guide_attached: Boolean(provisioned.emailResult?.attached),
         message:
-          "Thank you! Your email verification is completed and your workspace is ready. You can now proceed to sign in.",
+          "Thank you! Your email verification is completed and your workspace is ready. Please proceed with your user account setup.",
       });
     }
 
