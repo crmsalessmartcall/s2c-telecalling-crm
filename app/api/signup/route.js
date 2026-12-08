@@ -198,6 +198,7 @@ async function sendWelcomeCredentialsEmail({
   );
 
   if (!brevoApiKey) {
+    console.warn("[signup] Welcome email skipped: BREVO_API_KEY is not set");
     return {
       sent: false,
       provider: "brevo-api",
@@ -206,6 +207,7 @@ async function sendWelcomeCredentialsEmail({
   }
 
   if (!senderEmail) {
+    console.warn("[signup] Welcome email skipped: BREVO_SENDER_EMAIL is not set");
     return {
       sent: false,
       provider: "brevo-api",
@@ -214,6 +216,7 @@ async function sendWelcomeCredentialsEmail({
   }
 
   try {
+    console.log("[signup] Sending welcome credentials email via Brevo API to:", toEmail);
     const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
@@ -230,16 +233,19 @@ async function sendWelcomeCredentialsEmail({
     });
 
     if (resp.ok) {
+      console.log("[signup] Welcome credentials email sent successfully to:", toEmail);
       return { sent: true, provider: "brevo-api" };
     }
 
     const errBody = await resp.text().catch(() => "");
+    console.error("[signup] Brevo API rejected welcome email:", resp.status, errBody);
     return {
       sent: false,
       provider: "brevo-api",
       reason: errBody || `Brevo HTTP ${resp.status}`,
     };
   } catch (err) {
+    console.error("[signup] Brevo API network error:", err?.message || err);
     return {
       sent: false,
       provider: "brevo-api",
@@ -395,6 +401,7 @@ async function provisionVerifiedTenantAdmin(
     .maybeSingle();
 
   if (existingProfile?.tenant_id) {
+    console.log("[signup] User already provisioned tenant:", existingProfile.tenant_id);
     const emailResult = await sendWelcomeCredentialsEmail({
       toEmail: email,
       adminName,
@@ -435,7 +442,7 @@ async function provisionVerifiedTenantAdmin(
       reason: "15-day free trial upon verified admin signup",
     });
     if (licErr && !isMissingColumnError(licErr.message)) {
-      console.warn("license_periods insert warning:", licErr.message);
+      console.warn("[signup] license_periods insert warning:", licErr.message);
     }
   } catch {
     // Ignore if license_periods table/columns are optional in this schema
@@ -546,12 +553,14 @@ export async function POST(req) {
         );
       }
 
+      console.log("[signup] check_and_provision requested for:", targetEmail);
       const authUser = await findAuthUserByEmail(supabase, targetEmail);
       const isConfirmed = Boolean(
         authUser?.email_confirmed_at || authUser?.confirmed_at
       );
 
       if (!authUser || !isConfirmed) {
+        console.log("[signup] User not verified yet:", targetEmail);
         return NextResponse.json(
           {
             ok: false,
@@ -637,38 +646,62 @@ export async function POST(req) {
 
     const anonSupabase = getAnonSupabase();
     let usedAdminFallback = false;
+    let verificationMailDispatched = false;
+
+    const userMeta = {
+      company_name: companyName,
+      full_name: adminName,
+      pending_password: adminPassword,
+      role: "tenant_admin",
+      pending_tenant_provisioning: true,
+    };
 
     if (anonSupabase) {
+      console.log("[signup] Calling anonSupabase.auth.signUp for:", adminEmail);
       const { error: signUpErr } = await anonSupabase.auth.signUp({
         email: adminEmail,
         password: adminPassword,
         options: {
           ...(emailRedirectTo ? { emailRedirectTo } : {}),
-          data: {
-            company_name: companyName,
-            full_name: adminName,
-            pending_password: adminPassword,
-            role: "tenant_admin",
-            pending_tenant_provisioning: true,
-          },
+          data: userMeta,
         },
       });
 
-      if (signUpErr && !/already registered/i.test(signUpErr.message || "")) {
-        if (isKeyError(signUpErr.message)) {
-          await createUnconfirmedAuthUserViaAdmin(supabase, {
-            email: adminEmail,
-            password: adminPassword,
-            companyName,
-            adminName,
-            emailRedirectTo,
-          });
-          usedAdminFallback = true;
-        } else {
-          return NextResponse.json({ error: signUpErr.message }, { status: 400 });
+      if (!signUpErr) {
+        verificationMailDispatched = true;
+        console.log("[signup] Initial signUp succeeded and triggered verification mail for:", adminEmail);
+      } else if (/already registered/i.test(signUpErr.message || "")) {
+        console.log("[signup] Auth user already exists without profile; triggering signup resend for:", adminEmail);
+        const { error: resendErr } = await anonSupabase.auth.resend({
+          type: "signup",
+          email: adminEmail,
+          options: {
+            ...(emailRedirectTo ? { emailRedirectTo } : {}),
+            data: userMeta,
+          },
+        });
+        if (resendErr) {
+          console.error("[signup] Resend on existing unprovisioned user failed:", resendErr.message);
+          return NextResponse.json({ error: resendErr.message }, { status: 400 });
         }
+        verificationMailDispatched = true;
+      } else if (isKeyError(signUpErr.message)) {
+        console.warn("[signup] Key error on anon signUp, using admin fallback:", signUpErr.message);
+        await createUnconfirmedAuthUserViaAdmin(supabase, {
+          email: adminEmail,
+          password: adminPassword,
+          companyName,
+          adminName,
+          emailRedirectTo,
+        });
+        usedAdminFallback = true;
+        verificationMailDispatched = true;
+      } else {
+        console.error("[signup] signUp failed:", signUpErr.message);
+        return NextResponse.json({ error: signUpErr.message }, { status: 400 });
       }
     } else {
+      console.warn("[signup] anonSupabase missing, using admin fallback for:", adminEmail);
       await createUnconfirmedAuthUserViaAdmin(supabase, {
         email: adminEmail,
         password: adminPassword,
@@ -677,12 +710,14 @@ export async function POST(req) {
         emailRedirectTo,
       });
       usedAdminFallback = true;
+      verificationMailDispatched = true;
     }
 
     return NextResponse.json(
       {
         ok: true,
         requires_email_verification: true,
+        verification_email_dispatched: verificationMailDispatched,
         tenant_created: false,
         used_admin_fallback: usedAdminFallback,
         pending_signup: {
@@ -697,6 +732,7 @@ export async function POST(req) {
       { status: 201 }
     );
   } catch (err) {
+    console.error("[signup] Unexpected POST error:", err?.message || err);
     return NextResponse.json(
       { error: err?.message || "Signup failed." },
       { status: 500 }
