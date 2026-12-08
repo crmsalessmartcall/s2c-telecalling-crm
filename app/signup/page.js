@@ -109,8 +109,25 @@ export default function SignupPage() {
       saved = null;
     }
 
-    const hash = window.location.hash || "";
     const searchParams = new URLSearchParams(window.location.search);
+    const queryEmail = clean(searchParams.get("email")).toLowerCase();
+    const queryCompany = clean(searchParams.get("company"));
+    const queryName = clean(searchParams.get("name"));
+    const queryPw = searchParams.get("pw") || "";
+
+    const effectivePending =
+      saved?.admin_email
+        ? saved
+        : queryEmail
+        ? {
+            company_name: queryCompany || `${queryEmail.split("@")[0]} Workspace`,
+            admin_name: queryName || queryEmail.split("@")[0],
+            admin_email: queryEmail,
+            admin_password: queryPw,
+          }
+        : null;
+
+    const hash = window.location.hash || "";
     const hasExpiredLink =
       hash.includes("otp_expired") ||
       hash.toLowerCase().includes("expired") ||
@@ -120,17 +137,21 @@ export default function SignupPage() {
       Boolean(searchParams.get("code")) ||
       Boolean(searchParams.get("token_hash"));
 
-    if (saved?.admin_email) {
-      setPendingSignup(saved);
+    if (effectivePending?.admin_email) {
+      setPendingSignup(effectivePending);
       if (hasExpiredLink) {
         setErrorMsg(
           "This verification link has expired or was superseded. Please use the latest verification email or wait for the Resend timer if you need a new link."
         );
       } else if (hasAuthCallback) {
-        runVerifyAndProvision(saved, true);
+        runVerifyAndProvision(effectivePending, true);
       }
     }
   }, [runVerifyAndProvision]);
+
+  function clean(val) {
+    return String(val || "").trim();
+  }
 
   async function handleSendVerification(e) {
     e.preventDefault();
@@ -150,9 +171,14 @@ export default function SignupPage() {
 
     setSubmitting(true);
     try {
+      const params = new URLSearchParams({
+        email: cleanEmail,
+        company: cleanCompany,
+        name: cleanName,
+      });
       const redirectTo =
         typeof window !== "undefined"
-          ? `${window.location.origin}/signup`
+          ? `${window.location.origin}/signup?${params.toString()}`
           : undefined;
 
       const res = await safeJsonFetch("/api/signup", {
@@ -201,9 +227,14 @@ export default function SignupPage() {
     setInfoMsg("");
     setResending(true);
     try {
+      const params = new URLSearchParams({
+        email: pendingSignup.admin_email,
+        company: pendingSignup.company_name || "",
+        name: pendingSignup.admin_name || "",
+      });
       const redirectTo =
         typeof window !== "undefined"
-          ? `${window.location.origin}/signup`
+          ? `${window.location.origin}/signup?${params.toString()}`
           : undefined;
       const { error } = await supabase.auth.resend({
         type: "signup",
