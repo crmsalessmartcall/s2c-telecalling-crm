@@ -96,7 +96,7 @@ export default function ReportsSection({
     }
   }, [scheduleStorageKey]);
 
-  // Never allow future dates in sessionDateYmd or hourlyReportDate
+  // Never allow future dates in sessionDateYmd, hourlyReportDate, or previousDayDate
   useEffect(() => {
     const currentToday = getTodayIstYmd();
     if (sessionDateYmd && sessionDateYmd > currentToday) {
@@ -736,12 +736,25 @@ export default function ReportsSection({
           }
         }
       } else {
-        // Fallback from profile session timestamps (never across whole day or future hours)
+        // Fallback when session_logs is empty: include users whose login/seen or calls
+        // overlap this slot (and current logged-in user up to the current slot on Today)
+        for (const c of slotCalls) {
+          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+          const actorId = String(
+            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+          );
+          if (actorId && allowedSessionUsers.has(actorId)) {
+            loggedInUserIds.add(actorId);
+          }
+        }
+
         for (const uid of allowedSessionUsers) {
           const u = userById[uid];
           const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
           const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
           const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
+          const isCurrentUserSlot =
+            isViewingToday && uid === String(profile?.id || "") && slotStartMs <= nowMs;
 
           const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= nowMs;
           const effectiveLogoutMs = !Number.isNaN(logoutMs)
@@ -751,9 +764,8 @@ export default function ReportsSection({
             : nowMs;
 
           const activeInSlot =
-            hasValidLogin &&
-            loginMs <= slotEndMs &&
-            effectiveLogoutMs >= slotStartMs;
+            (hasValidLogin && loginMs <= slotEndMs && effectiveLogoutMs >= slotStartMs) ||
+            isCurrentUserSlot;
 
           if (activeInSlot) {
             loggedInUserIds.add(uid);
@@ -790,6 +802,7 @@ export default function ReportsSection({
     visibleUsers,
     reportData?.session_logs,
     userById,
+    profile?.id,
   ]);
 
   const agentTrackingReport = useMemo(() => {
@@ -900,6 +913,24 @@ export default function ReportsSection({
       inactive1hCount,
     };
   }, [visibleUsers, callLogs, leadById, selectedUserId, selectedProjectId, profile?.id]);
+
+  const filteredTrackingRows = useMemo(() => {
+    const q = trackingSearch.trim().toLowerCase();
+    return agentTrackingReport.rows.filter((r) => {
+      if (trackingFilter === "logged_in" && !r.loggedInToday) return false;
+      if (trackingFilter === "not_logged_in" && r.loggedInToday) return false;
+      if (trackingFilter === "active_15m" && !r.active15Min) return false;
+      if (trackingFilter === "active_1h" && !r.active1Hour) return false;
+      if (trackingFilter === "inactive" && r.active1Hour) return false;
+      if (!q) return true;
+      return (
+        String(r.name || "").toLowerCase().includes(q) ||
+        String(r.email || "").toLowerCase().includes(q) ||
+        String(r.user_code || "").toLowerCase().includes(q) ||
+        String(r.role || "").toLowerCase().includes(q)
+      );
+    });
+  }, [agentTrackingReport.rows, trackingFilter, trackingSearch]);
 
   const customFormFieldKeys = useMemo(() => {
     const keys = new Set();
@@ -2155,3 +2186,12 @@ export default function ReportsSection({
     </section>
   );
 }
+```
+
+<ElicitationsGroup message="If you run into issues or need help wiring the session backend:">
+  <Elicitation label="Still seeing render error" query="I pasted ReportsSection.jsx and still see a render error. What should I check next?"/>
+  <Elicitation label="Wire /api/reports sessions" query="How do I return user_session_logs from /api/reports so hourly login counts stay accurate?"/>
+  <Elicitation label="Hook login and logout" query="Where should I call register, validate, and logout on /api/auth/session from the frontend?"/>
+</ElicitationsGroup>
+
+<FollowUp label="Want me to wire /api/auth/session on the frontend so sessions log and enforce single login?" query="Yes, show me how to call register, validate, and logout on /api/auth/session from the frontend so sessions are recorded and older sessions are logged out."/>
