@@ -84,7 +84,13 @@ function collectDownwardHierarchyIds(allUsers = [], rootUserId = "") {
 
 function isSessionRowActive(sessionRow) {
   const st = String(sessionRow?.status || "").trim().toLowerCase();
-  if (st === "logged_out" || st === "logout" || st === "ended" || st === "expired") {
+  if (
+    st === "logged_out" ||
+    st === "logout" ||
+    st === "ended" ||
+    st === "expired" ||
+    st === "kicked_out"
+  ) {
     return false;
   }
   const logoutAt =
@@ -742,6 +748,8 @@ export default function ReportsSection({
     );
   }, [normalizedSessions, sessionSearch]);
 
+  // Strictly count users in a 12-hour slot only when their actual login window or call
+  // overlaps that exact hour slot (never before their actual login timestamp).
   const hourlyReportRows = useMemo(() => {
     const nowMs = Date.now();
     const currentToday = getTodayIstYmd();
@@ -799,14 +807,20 @@ export default function ReportsSection({
       const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
       if (Number.isNaN(loginMs) || loginMs > nowMs) return false;
 
-      const logoutMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
-      return loginMs <= dayBounds.end.getTime() && logoutMs >= dayBounds.start.getTime();
+      const stillActive = isSessionRowActive(s);
+      const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
+      const effectiveLogoutMs = Math.min(
+        Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
+        dayBounds.end.getTime(),
+        nowMs
+      );
+      return loginMs <= dayBounds.end.getTime() && effectiveLogoutMs >= dayBounds.start.getTime();
     });
 
     const slots = [];
     for (let hour24 = 0; hour24 < 24; hour24 += 1) {
       const slotStartMs = dayBounds.start.getTime() + hour24 * ONE_HOUR_MS;
-      const slotEndMs = slotStartMs + ONE_HOUR_MS - 1;
+      const slotEndMs = Math.min(slotStartMs + ONE_HOUR_MS - 1, nowMs);
 
       if (isViewingToday && slotStartMs > nowMs) {
         slots.push({
@@ -825,61 +839,54 @@ export default function ReportsSection({
 
       const loggedInUserIds = new Set();
 
-      for (const s of daySessions) {
-        const uid = String(s.user_id || s.profile_id || "");
-        if (!uid || !allowedSessionUsers.has(uid)) continue;
+      if (daySessions.length > 0) {
+        for (const s of daySessions) {
+          const uid = String(s.user_id || s.profile_id || "");
+          if (!uid || !allowedSessionUsers.has(uid)) continue;
 
-        const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
-        const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
-        const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
-        const stillActive = isSessionRowActive(s);
-        const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
-        const effectiveLogoutMs = Math.min(
-          Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
-          nowMs
-        );
+          const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+          const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
+          const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+          if (Number.isNaN(loginMs) || loginMs > slotEndMs) continue;
 
-        if (
-          !Number.isNaN(loginMs) &&
-          loginMs <= nowMs &&
-          loginMs <= slotEndMs &&
-          effectiveLogoutMs >= slotStartMs
-        ) {
-          loggedInUserIds.add(uid);
+          const stillActive = isSessionRowActive(s);
+          const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
+          const effectiveLogoutMs = Math.min(
+            Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
+            nowMs
+          );
+
+          if (effectiveLogoutMs >= slotStartMs) {
+            loggedInUserIds.add(uid);
+          }
         }
-      }
-
-      for (const c of slotCalls) {
-        const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
-        const actorId = String(
-          c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
-        );
-        if (actorId && allowedSessionUsers.has(actorId)) {
-          loggedInUserIds.add(actorId);
+      } else {
+        for (const c of slotCalls) {
+          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
+          const actorId = String(
+            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
+          );
+          if (actorId && allowedSessionUsers.has(actorId)) {
+            loggedInUserIds.add(actorId);
+          }
         }
-      }
 
-      for (const uid of allowedSessionUsers) {
-        const u = userById[uid];
-        const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
-        const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
-        const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
-        const isCurrentUserSlot =
-          isViewingToday && uid === String(profile?.id || "") && slotStartMs <= nowMs;
+        for (const uid of allowedSessionUsers) {
+          const u = userById[uid];
+          const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
+          const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
+          const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
 
-        const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= nowMs;
-        const effectiveLogoutMs = !Number.isNaN(logoutMs)
-          ? Math.min(logoutMs, nowMs)
-          : !Number.isNaN(seenMs)
-          ? Math.min(seenMs, nowMs)
-          : nowMs;
+          const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= slotEndMs;
+          const effectiveLogoutMs = !Number.isNaN(logoutMs)
+            ? Math.min(logoutMs, nowMs)
+            : !Number.isNaN(seenMs)
+            ? Math.min(seenMs, nowMs)
+            : nowMs;
 
-        const activeInSlot =
-          (hasValidLogin && loginMs <= slotEndMs && effectiveLogoutMs >= slotStartMs) ||
-          isCurrentUserSlot;
-
-        if (activeInSlot) {
-          loggedInUserIds.add(uid);
+          if (hasValidLogin && effectiveLogoutMs >= slotStartMs) {
+            loggedInUserIds.add(uid);
+          }
         }
       }
 
@@ -914,9 +921,10 @@ export default function ReportsSection({
     visibleUsers,
     reportData?.session_logs,
     userById,
-    profile?.id,
   ]);
 
+  // Today Login stays green for logged-in users; 15m and 1h call activity are strictly
+  // determined by actual call timestamps (lastCallMs) for every role (agent, TL, supervisor, admin).
   const agentTrackingReport = useMemo(() => {
     const today = getIstDayBounds(0);
     const nowMs = Date.now();
@@ -960,14 +968,6 @@ export default function ReportsSection({
         return loginMs <= today.end.getTime() && logoutMs >= today.start.getTime();
       });
 
-      const latestSessionMs = userTodaySessions.reduce((maxVal, s) => {
-        const loginAt = s?.login_at || s?.logged_in_at || s?.started_at || s?.created_at || "";
-        const logoutAt = s?.logout_at || s?.logged_out_at || s?.ended_at || "";
-        const lMs = loginAt ? new Date(loginAt).getTime() : 0;
-        const oMs = logoutAt ? new Date(logoutAt).getTime() : nowMs;
-        return Math.max(maxVal, Number.isNaN(lMs) ? 0 : lMs, Number.isNaN(oMs) ? 0 : oMs);
-      }, 0);
-
       const hasActiveSessionToday =
         userTodaySessions.some((s) => isSessionRowActive(s)) ||
         activeSessionUserIds.has(uid) ||
@@ -990,14 +990,6 @@ export default function ReportsSection({
           ? new Date(u.last_login_at).getTime()
           : 0;
 
-      const latestActivityMs = Math.max(
-        lastCallMs || 0,
-        lastSeenTodayMs,
-        lastLoginTodayMs,
-        latestSessionMs,
-        hasActiveSessionToday ? nowMs : 0
-      );
-
       const loggedInToday =
         callTimes.length > 0 ||
         lastSeenTodayMs > 0 ||
@@ -1005,8 +997,11 @@ export default function ReportsSection({
         userTodaySessions.length > 0 ||
         hasActiveSessionToday;
 
-      const active15Min = latestActivityMs > 0 && nowMs - latestActivityMs <= FIFTEEN_MIN_MS;
-      const active1Hour = latestActivityMs > 0 && nowMs - latestActivityMs <= ONE_HOUR_MS;
+      // Call-only activity windows for every role
+      const active15Min =
+        lastCallMs !== null && lastCallMs <= nowMs && nowMs - lastCallMs <= FIFTEEN_MIN_MS;
+      const active1Hour =
+        lastCallMs !== null && lastCallMs <= nowMs && nowMs - lastCallMs <= ONE_HOUR_MS;
 
       const connectedCalls = userTodayCalls.filter((c) => isConnectedCallRow(c)).length;
       const totalCalls = userTodayCalls.length;
