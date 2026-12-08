@@ -5,6 +5,7 @@ import {
   normalizeAndValidatePhone,
 } from "@/lib/ingestHelpers";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
+import { recordAdminActivity } from "@/lib/activityTracker";
 
 export const dynamic = "force-dynamic";
 
@@ -603,6 +604,15 @@ export async function DELETE(req) {
       );
     }
 
+    let previewQuery = supabase
+      .from("leads")
+      .select("id, name, phone, project_id")
+      .in("id", targetIds);
+    if (tenantId) {
+      previewQuery = previewQuery.eq("tenant_id", tenantId);
+    }
+    const { data: toDeleteRows = [] } = await previewQuery;
+
     let query = supabase.from("leads").delete().in("id", targetIds);
     if (tenantId) {
       query = query.eq("tenant_id", tenantId);
@@ -612,6 +622,33 @@ export async function DELETE(req) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+
+    const deletedCount =
+      Array.isArray(toDeleteRows) && toDeleteRows.length > 0
+        ? toDeleteRows.length
+        : targetIds.length;
+    const sampleNames = (toDeleteRows || [])
+      .slice(0, 3)
+      .map((r) => r?.name || r?.phone || r?.id)
+      .filter(Boolean);
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId,
+      actor: profile,
+      category: "leads",
+      action: "leads_deleted",
+      entityType: "leads",
+      entityId: targetIds.length === 1 ? String(targetIds[0]) : null,
+      entityName:
+        sampleNames.length > 0
+          ? `${deletedCount} lead(s): ${sampleNames.join(", ")}`
+          : `${deletedCount} lead(s)`,
+      details: {
+        deleted_count: deletedCount,
+        lead_ids: targetIds.slice(0, 20),
+      },
+    });
 
     return NextResponse.json({ ok: true, deleted_count: targetIds.length });
   } catch (err) {
