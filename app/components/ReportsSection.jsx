@@ -36,6 +36,18 @@ function capToNotAfterNow(dateObj, nowMs = Date.now()) {
   return dateObj.getTime() > nowMs ? new Date(nowMs) : dateObj;
 }
 
+function getUniqueCustomerKey(call) {
+  if (call?.lead_id) {
+    return `lead:${String(call.lead_id).trim()}`;
+  }
+  const digits = String(call?.phone || "").replace(/\D/g, "");
+  if (digits) {
+    const normalizedPhone = digits.length >= 10 ? digits.slice(-10) : digits;
+    return `phone:${normalizedPhone}`;
+  }
+  return `call:${String(call?.id || Math.random())}`;
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -478,7 +490,6 @@ export default function ReportsSection({
     scopedLeads,
   ]);
 
-  // Build normalized Login / Logout Session Rows (no future dates)
   const normalizedSessions = useMemo(() => {
     const rawSessions = Array.isArray(reportData?.session_logs) ? reportData.session_logs : [];
     const safeSessionYmd =
@@ -550,7 +561,6 @@ export default function ReportsSection({
         );
     }
 
-    // Fallback when reportData.session_logs is not yet populated: derive from profile timestamps
     return visibleUsers
       .filter((u) => {
         if (
@@ -623,11 +633,6 @@ export default function ReportsSection({
     );
   }, [normalizedSessions, sessionSearch]);
 
-  // 12-Hour AM/PM Hourly Report:
-  // - Never shows future dates or future hour slots that haven't started yet
-  // - Marks a user logged in ONLY during hour slots overlapping their actual session
-  //   (from login_at to logout_at, or login_at to now if still active)
-  // - Counts each distinct user at most once (1) per hour slot even if they log in/out multiple times
   const hourlyReportRows = useMemo(() => {
     const nowMs = Date.now();
     const currentToday = getTodayIstYmd();
@@ -694,7 +699,6 @@ export default function ReportsSection({
       const slotStartMs = dayBounds.start.getTime() + hour24 * ONE_HOUR_MS;
       const slotEndMs = slotStartMs + ONE_HOUR_MS - 1;
 
-      // Hour slots that haven't started yet (e.g. after current time on Today) must show 0
       if (isViewingToday && slotStartMs > nowMs) {
         slots.push({
           hour24,
@@ -736,8 +740,6 @@ export default function ReportsSection({
           }
         }
       } else {
-        // Fallback when session_logs is empty: include users whose login/seen or calls
-        // overlap this slot (and current logged-in user up to the current slot on Today)
         for (const c of slotCalls) {
           const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
           const actorId = String(
@@ -1108,8 +1110,10 @@ export default function ReportsSection({
         pending_leads: 0,
         completed_leads: 0,
         total_calls: 0,
+        unique_calls: 0,
         connected_calls: 0,
         total_duration: 0,
+        _uniqueKeys: new Set(),
       });
     }
 
@@ -1131,6 +1135,7 @@ export default function ReportsSection({
       if (!map.has(uid)) continue;
       const row = map.get(uid);
       row.total_calls += 1;
+      row._uniqueKeys.add(getUniqueCustomerKey(c));
       if (c.connected) row.connected_calls += 1;
       row.total_duration += Number(c.duration_seconds || 0);
     }
@@ -1141,6 +1146,7 @@ export default function ReportsSection({
       if (unassignedLeadsCount > 0 || unassignedCalls.length > 0) {
         const uConn = unassignedCalls.filter((c) => c.connected).length;
         const uDur = unassignedCalls.reduce((s, c) => s + Number(c.duration_seconds || 0), 0);
+        const uUniqueKeys = new Set(unassignedCalls.map((c) => getUniqueCustomerKey(c)));
         map.set("__unassigned__", {
           user_id: "__unassigned__",
           user_code: "-",
@@ -1157,15 +1163,18 @@ export default function ReportsSection({
             (l) => !l.assigned_to && classifyLeadBucket(l) === "completed"
           ).length,
           total_calls: unassignedCalls.length,
+          unique_calls: uUniqueKeys.size,
           connected_calls: uConn,
           total_duration: uDur,
+          _uniqueKeys: uUniqueKeys,
         });
       }
     }
 
     return Array.from(map.values())
-      .map((r) => ({
+      .map(({ _uniqueKeys, ...r }) => ({
         ...r,
+        unique_calls: _uniqueKeys ? _uniqueKeys.size : Number(r.unique_calls || 0),
         connect_rate: r.total_calls > 0 ? Math.round((r.connected_calls / r.total_calls) * 100) : 0,
         avg_duration: r.total_calls > 0 ? Math.round(r.total_duration / r.total_calls) : 0,
       }))
@@ -1246,6 +1255,7 @@ export default function ReportsSection({
     ).length;
 
     const totalCalls = normalizedCallRecords.length;
+    const uniqueCalls = new Set(normalizedCallRecords.map((c) => getUniqueCustomerKey(c))).size;
     const connectedCalls = normalizedCallRecords.filter((c) => c.connected).length;
     const totalDuration = normalizedCallRecords.reduce(
       (acc, c) => acc + Number(c.duration_seconds || 0),
@@ -1260,6 +1270,7 @@ export default function ReportsSection({
     return {
       summary: {
         total_calls: totalCalls,
+        unique_calls: uniqueCalls,
         connected_calls: connectedCalls,
         not_connected_calls: Math.max(0, totalCalls - connectedCalls),
         connect_rate: totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0,
@@ -1469,6 +1480,7 @@ export default function ReportsSection({
           "Pending",
           "Completed",
           "Total Calls",
+          "Unique Calls",
           "Connected",
           "Connect %",
           "Talk Time (s)",
@@ -1483,6 +1495,7 @@ export default function ReportsSection({
           r.pending_leads,
           r.completed_leads,
           r.total_calls,
+          r.unique_calls,
           r.connected_calls,
           `${r.connect_rate}%`,
           r.total_duration,
@@ -1684,6 +1697,7 @@ export default function ReportsSection({
 
   const cards = [
     { label: "Total Calls", value: summary.total_calls, icon: "📞", bg: "#eff6ff", border: "#bfdbfe" },
+    { label: "Unique Calls", value: summary.unique_calls, icon: "🎯", bg: "#f0f9ff", border: "#bae6fd" },
     {
       label: "Connected Calls",
       value: `${summary.connected_calls} (${summary.connect_rate}%)`,
