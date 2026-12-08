@@ -89,8 +89,8 @@ export default function PortalHeader({
     if (signingOut) return;
     setSigningOut(true);
     try {
-      await supabase.auth.signOut();
-      onSignedOut?.();
+      await supabase.auth.signOut().catch(() => {});
+      await onSignedOut?.();
     } finally {
       setSigningOut(false);
     }
