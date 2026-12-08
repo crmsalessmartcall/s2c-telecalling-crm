@@ -79,6 +79,7 @@ export default function AgentTrackingTab({
   sessionRows = [],
   sessionDateYmd = "",
   setSessionDateYmd = () => {},
+  maxDateYmd = "",
   sessionSearch = "",
   setSessionSearch = () => {},
   dateStamp,
@@ -358,6 +359,7 @@ export default function AgentTrackingTab({
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input
               type="date"
+              max={maxDateYmd || undefined}
               value={sessionDateYmd}
               onChange={(e) => setSessionDateYmd(e.target.value)}
               style={{
