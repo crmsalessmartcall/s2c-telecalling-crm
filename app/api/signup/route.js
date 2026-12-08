@@ -355,7 +355,7 @@ async function createUnconfirmedAuthUserAndSendLink(
     return { actionLink, mailRes };
   }
 
-  return { actionLink: null, mailRes: { sent: false } };
+  return { actionLink: null, mailRes: { sent: false, reason: "Missing action_link" } };
 }
 
 async function findAuthUserByEmail(supabase, email) {
@@ -612,6 +612,91 @@ export async function POST(req) {
   try {
     const supabase = getServiceSupabase();
     const body = await req.json().catch(() => ({}));
+
+    if (body.action === "resend_verification") {
+      const targetEmail = clean(body.email).toLowerCase();
+      if (!targetEmail) {
+        return NextResponse.json(
+          { error: "Email is required to resend verification." },
+          { status: 400 }
+        );
+      }
+
+      const authUser = await findAuthUserByEmail(supabase, targetEmail);
+      const meta = authUser?.user_metadata || {};
+      const companyName = clean(
+        body.company_name || meta.company_name || `${targetEmail.split("@")[0]} Workspace`
+      );
+      const adminName = clean(
+        body.admin_name || meta.full_name || targetEmail.split("@")[0]
+      );
+      const emailRedirectTo =
+        typeof body.email_redirect_to === "string" && clean(body.email_redirect_to)
+          ? clean(body.email_redirect_to)
+          : undefined;
+
+      const { data: linkData, error: linkErr } =
+        await supabase.auth.admin.generateLink({
+          type: "signup",
+          email: targetEmail,
+          password:
+            clean(body.admin_password || meta.pending_password || "") ||
+            undefined,
+          options: emailRedirectTo ? { redirectTo: emailRedirectTo } : undefined,
+        });
+
+      const actionLink = linkData?.properties?.action_link;
+      if (!linkErr && actionLink) {
+        const mailRes = await sendVerificationLinkEmail({
+          toEmail: targetEmail,
+          adminName,
+          companyName,
+          actionLink,
+        });
+        if (!mailRes.sent) {
+          return NextResponse.json(
+            { error: mailRes.reason || "Failed to resend verification email." },
+            { status: 500 }
+          );
+        }
+        return NextResponse.json({
+          ok: true,
+          verification_email_status: mailRes,
+        });
+      }
+
+      const anonSupabase = getAnonSupabase();
+      if (anonSupabase) {
+        const { error: resendErr } = await anonSupabase.auth.resend({
+          type: "signup",
+          email: targetEmail,
+          options: {
+            ...(emailRedirectTo ? { emailRedirectTo } : {}),
+            data: {
+              company_name: companyName,
+              full_name: adminName,
+              role: "tenant_admin",
+              pending_tenant_provisioning: true,
+            },
+          },
+        });
+        if (resendErr) {
+          return NextResponse.json({ error: resendErr.message }, { status: 400 });
+        }
+        return NextResponse.json({
+          ok: true,
+          verification_email_status: {
+            sent: true,
+            provider: "supabase-auth-resend",
+          },
+        });
+      }
+
+      return NextResponse.json(
+        { error: linkErr?.message || "Failed to resend verification email." },
+        { status: 400 }
+      );
+    }
 
     if (body.action === "check_and_provision") {
       const targetEmail = clean(body.email).toLowerCase();
