@@ -35,6 +35,13 @@ export async function GET(req) {
     }
 
     const supabase = getServiceSupabase();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured" },
+        { status: 500 }
+      );
+    }
+
     const { data: userData, error: authErr } = await supabase.auth.getUser(token);
     if (authErr || !userData?.user) {
       return NextResponse.json({ error: "Invalid session token" }, { status: 401 });
@@ -52,7 +59,9 @@ export async function GET(req) {
     }
 
     const { searchParams } = new URL(req.url);
-    const category = String(searchParams.get("category") || "all").trim().toLowerCase();
+    const category = String(searchParams.get("category") || "all")
+      .trim()
+      .toLowerCase();
     const requestedTenantId = String(searchParams.get("tenant_id") || "").trim();
     const limit = Math.min(250, Math.max(20, Number(searchParams.get("limit") || 120)));
 
@@ -74,7 +83,9 @@ export async function GET(req) {
 
     let inactivitySessionsQuery = supabase
       .from("user_session_logs")
-      .select("id, user_id, tenant_id, role, status, logout_reason, end_reason, ended_at, logged_in_at")
+      .select(
+        "id, user_id, tenant_id, role, status, logout_reason, end_reason, ended_at, logged_in_at"
+      )
       .or("logout_reason.eq.inactivity,status.eq.inactivity_logout")
       .order("ended_at", { ascending: false })
       .limit(200);
