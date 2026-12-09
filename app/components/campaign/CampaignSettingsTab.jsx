@@ -57,25 +57,12 @@ function normalizeFormFields(fields = []) {
   });
 }
 
-function renderTemplatePreview(text, contextMap = {}) {
-  const raw = String(text || "");
-  return raw.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, token) => {
-    const key = String(token || "").trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(contextMap, key)) {
-      return String(contextMap[key] ?? "");
-    }
-    return match;
-  });
-}
-
 const SETTINGS_SECTIONS = [
   { id: "all", label: "All Settings" },
   { id: "disposition", label: "Disposition" },
   { id: "fields", label: "Campaign Field" },
   { id: "forms", label: "Create Form" },
   { id: "whatsapp", label: "WhatsApp Templates" },
-  { id: "sms", label: "SMS Templates" },
-  { id: "email", label: "Email Templates" },
 ];
 
 export default function CampaignSettingsTab({
@@ -90,15 +77,11 @@ export default function CampaignSettingsTab({
   customFields = [],
   dispositions = [],
   forms = [],
-  smsTemplates = [],
-  emailTemplates = [],
   canManageCampaign,
   onReloadAll,
   onNotify,
   onPatchCampaign,
   onUpdateCampaignConfig,
-  onSmsTemplatesChange,
-  onEmailTemplatesChange,
 }) {
   const currentCampaign = campaign || project || null;
   const incomingFields =
@@ -228,58 +211,6 @@ export default function CampaignSettingsTab({
     dynamic: {},
   });
 
-  // SMS Templates state
-  const [localSmsTemplates, setLocalSmsTemplates] = useState(() =>
-    Array.isArray(smsTemplates) ? smsTemplates : []
-  );
-  const [smsForm, setSmsForm] = useState({
-    name: "",
-    sender_id: "",
-    dlt_template_id: "",
-    body: "",
-    is_active: true,
-  });
-  const [editingSmsId, setEditingSmsId] = useState(null);
-  const [editingSmsForm, setEditingSmsForm] = useState({
-    name: "",
-    sender_id: "",
-    dlt_template_id: "",
-    body: "",
-    is_active: true,
-  });
-  const [savingSms, setSavingSms] = useState(false);
-
-  // Email Templates state
-  const [localEmailTemplates, setLocalEmailTemplates] = useState(() =>
-    Array.isArray(emailTemplates) ? emailTemplates : []
-  );
-  const [emailForm, setEmailForm] = useState({
-    name: "",
-    subject: "",
-    body: "",
-    is_active: true,
-  });
-  const [editingEmailId, setEditingEmailId] = useState(null);
-  const [editingEmailForm, setEditingEmailForm] = useState({
-    name: "",
-    subject: "",
-    body: "",
-    is_active: true,
-  });
-  const [savingEmail, setSavingEmail] = useState(false);
-
-  useEffect(() => {
-    if (Array.isArray(smsTemplates)) {
-      setLocalSmsTemplates(smsTemplates);
-    }
-  }, [smsTemplates]);
-
-  useEffect(() => {
-    if (Array.isArray(emailTemplates)) {
-      setLocalEmailTemplates(emailTemplates);
-    }
-  }, [emailTemplates]);
-
   useEffect(() => {
     const nextFlags = {};
     for (const cf of resolvedCallFields || []) {
@@ -299,51 +230,10 @@ export default function CampaignSettingsTab({
     );
   }, [resolvedCallFields]);
 
-  const campaignSmsTemplates = useMemo(() => {
-    const list = Array.isArray(localSmsTemplates) ? localSmsTemplates : [];
-    if (!currentCampaign?.id) return list;
-    const filtered = list.filter((t) => {
-      const pid = t?.project_id || t?.campaign_id || "";
-      return !pid || String(pid) === String(currentCampaign.id);
-    });
-    return filtered.length > 0 ? filtered : list.filter((t) => !t?.project_id && !t?.campaign_id);
-  }, [localSmsTemplates, currentCampaign?.id]);
-
-  const campaignEmailTemplates = useMemo(() => {
-    const list = Array.isArray(localEmailTemplates) ? localEmailTemplates : [];
-    if (!currentCampaign?.id) return list;
-    const filtered = list.filter((t) => {
-      const pid = t?.project_id || t?.campaign_id || "";
-      return !pid || String(pid) === String(currentCampaign.id);
-    });
-    return filtered.length > 0 ? filtered : list.filter((t) => !t?.project_id && !t?.campaign_id);
-  }, [localEmailTemplates, currentCampaign?.id]);
-
-  const mergeSampleMap = useMemo(() => {
-    const map = {
-      name: "Rahul Sharma",
-      customer_name: "Rahul Sharma",
-      phone: "9876543210",
-      email: "rahul@example.com",
-      campaign: currentCampaign?.name || "Campaign",
-      campaign_name: currentCampaign?.name || "Campaign",
-      agent_name: profile?.full_name || profile?.email || "Agent",
-    };
-    for (const cf of resolvedCallFields || []) {
-      const k = toKey(cf?.field_key || cf?.label);
-      if (k && !Object.prototype.hasOwnProperty.call(map, k)) {
-        map[k] = `[${cf.label || k}]`;
-      }
-    }
-    return map;
-  }, [currentCampaign?.name, profile?.full_name, profile?.email, resolvedCallFields]);
-
   const sectionCounts = {
     disposition: dispositions.length,
     fields: resolvedCallFields.length,
     forms: forms.length,
-    sms: campaignSmsTemplates.length,
-    email: campaignEmailTemplates.length,
   };
 
   const visibleFormsForDisposition = (forms || []).filter((fm) => {
@@ -377,16 +267,6 @@ export default function CampaignSettingsTab({
     return profile?.role === "super_admin" && selectedTenantScope
       ? { tenant_id: selectedTenantScope }
       : {};
-  }
-
-  function syncSmsTemplatesState(nextList) {
-    setLocalSmsTemplates(nextList);
-    onSmsTemplatesChange?.(nextList);
-  }
-
-  function syncEmailTemplatesState(nextList) {
-    setLocalEmailTemplates(nextList);
-    onEmailTemplatesChange?.(nextList);
   }
 
   async function handleToggleHidePhone(nextChecked) {
@@ -1107,302 +987,10 @@ export default function CampaignSettingsTab({
     await onReloadAll?.();
   }
 
-  // --- SMS Templates CRUD (in Settings tab) ---
-  async function handleAddSmsTemplate(e) {
-    e.preventDefault();
-    if (!effectiveCanManage || !smsForm.name.trim() || !smsForm.body.trim() || !currentCampaign?.id)
-      return;
-    setSavingSms(true);
-    try {
-      const cleanName = smsForm.name.trim();
-      const cleanSenderId = smsForm.sender_id.trim();
-      const cleanDltId = smsForm.dlt_template_id.trim();
-      const cleanBody = smsForm.body.trim();
-
-      let created = {
-        id: `sms-${Date.now()}`,
-        name: cleanName,
-        sender_id: cleanSenderId,
-        dlt_template_id: cleanDltId,
-        body: cleanBody,
-        is_active: Boolean(smsForm.is_active),
-        campaign_id: currentCampaign.id,
-        project_id: currentCampaign.id,
-        created_at: new Date().toISOString(),
-      };
-
-      if (session?.access_token) {
-        const res = await safeJsonFetch("/api/sms-templates", {
-          method: "POST",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            name: cleanName,
-            sender_id: cleanSenderId || null,
-            dlt_template_id: cleanDltId || null,
-            body: cleanBody,
-            is_active: Boolean(smsForm.is_active),
-            campaign_id: currentCampaign.id,
-            project_id: currentCampaign.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-        if (res.ok && (res.data?.template || res.data?.sms_template || res.data?.data)) {
-          const srvTpl = res.data.template || res.data.sms_template || res.data.data;
-          created = { ...created, ...srvTpl };
-        }
-      }
-
-      syncSmsTemplatesState([created, ...(localSmsTemplates || [])]);
-      setSmsForm({
-        name: "",
-        sender_id: "",
-        dlt_template_id: "",
-        body: "",
-        is_active: true,
-      });
-      onNotify?.(`Saved SMS template "${cleanName}".`);
-    } finally {
-      setSavingSms(false);
-    }
-  }
-
-  function startEditSmsTemplate(tpl) {
-    setEditingSmsId(tpl.id);
-    setEditingSmsForm({
-      name: tpl.name || "",
-      sender_id: tpl.sender_id || tpl.senderId || "",
-      dlt_template_id: tpl.dlt_template_id || tpl.dltTemplateId || "",
-      body: tpl.body || tpl.message || tpl.content || "",
-      is_active: tpl.is_active !== false,
-    });
-  }
-
-  async function handleSaveSmsEdit(e, tpl) {
-    e.preventDefault();
-    if (!effectiveCanManage || !tpl?.id || !editingSmsForm.name.trim() || !editingSmsForm.body.trim())
-      return;
-    setSavingSms(true);
-    try {
-      const updatedFields = {
-        name: editingSmsForm.name.trim(),
-        sender_id: editingSmsForm.sender_id.trim(),
-        dlt_template_id: editingSmsForm.dlt_template_id.trim(),
-        body: editingSmsForm.body.trim(),
-        is_active: Boolean(editingSmsForm.is_active),
-      };
-
-      if (session?.access_token) {
-        await safeJsonFetch("/api/sms-templates", {
-          method: "PATCH",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            id: tpl.id,
-            ...updatedFields,
-            campaign_id: currentCampaign?.id,
-            project_id: currentCampaign?.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-      }
-
-      const nextList = (localSmsTemplates || []).map((item) =>
-        item.id === tpl.id ? { ...item, ...updatedFields } : item
-      );
-      syncSmsTemplatesState(nextList);
-      setEditingSmsId(null);
-      onNotify?.(`Updated SMS template "${updatedFields.name}".`);
-    } finally {
-      setSavingSms(false);
-    }
-  }
-
-  async function handleDeleteSmsTemplate(tpl) {
-    if (!effectiveCanManage || !tpl?.id) return;
-    const confirmed =
-      typeof window === "undefined"
-        ? true
-        : window.confirm(`Delete SMS template "${tpl.name}"?`);
-    if (!confirmed) return;
-
-    if (session?.access_token) {
-      const params = new URLSearchParams({ id: tpl.id });
-      if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      await safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
-        method: "DELETE",
-        headers: buildTemplateAuthHeaders(),
-      });
-    }
-
-    const nextList = (localSmsTemplates || []).filter((item) => item.id !== tpl.id);
-    syncSmsTemplatesState(nextList);
-    if (editingSmsId === tpl.id) setEditingSmsId(null);
-    onNotify?.(`Deleted SMS template "${tpl.name}".`);
-  }
-
-  // --- Email Templates CRUD (in Settings tab) ---
-  async function handleAddEmailTemplate(e) {
-    e.preventDefault();
-    if (
-      !effectiveCanManage ||
-      !emailForm.name.trim() ||
-      !emailForm.subject.trim() ||
-      !emailForm.body.trim() ||
-      !currentCampaign?.id
-    ) {
-      return;
-    }
-    setSavingEmail(true);
-    try {
-      const cleanName = emailForm.name.trim();
-      const cleanSubject = emailForm.subject.trim();
-      const cleanBody = emailForm.body.trim();
-
-      let created = {
-        id: `email-${Date.now()}`,
-        name: cleanName,
-        subject: cleanSubject,
-        body: cleanBody,
-        is_active: Boolean(emailForm.is_active),
-        campaign_id: currentCampaign.id,
-        project_id: currentCampaign.id,
-        created_at: new Date().toISOString(),
-      };
-
-      if (session?.access_token) {
-        const res = await safeJsonFetch("/api/email-templates", {
-          method: "POST",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            name: cleanName,
-            subject: cleanSubject,
-            body: cleanBody,
-            is_active: Boolean(emailForm.is_active),
-            campaign_id: currentCampaign.id,
-            project_id: currentCampaign.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-        if (res.ok && (res.data?.template || res.data?.email_template || res.data?.data)) {
-          const srvTpl = res.data.template || res.data.email_template || res.data.data;
-          created = { ...created, ...srvTpl };
-        }
-      }
-
-      syncEmailTemplatesState([created, ...(localEmailTemplates || [])]);
-      setEmailForm({
-        name: "",
-        subject: "",
-        body: "",
-        is_active: true,
-      });
-      onNotify?.(`Saved Email template "${cleanName}".`);
-    } finally {
-      setSavingEmail(false);
-    }
-  }
-
-  function startEditEmailTemplate(tpl) {
-    setEditingEmailId(tpl.id);
-    setEditingEmailForm({
-      name: tpl.name || "",
-      subject: tpl.subject || "",
-      body: tpl.body || tpl.html || tpl.content || "",
-      is_active: tpl.is_active !== false,
-    });
-  }
-
-  async function handleSaveEmailEdit(e, tpl) {
-    e.preventDefault();
-    if (
-      !effectiveCanManage ||
-      !tpl?.id ||
-      !editingEmailForm.name.trim() ||
-      !editingEmailForm.subject.trim() ||
-      !editingEmailForm.body.trim()
-    ) {
-      return;
-    }
-    setSavingEmail(true);
-    try {
-      const updatedFields = {
-        name: editingEmailForm.name.trim(),
-        subject: editingEmailForm.subject.trim(),
-        body: editingEmailForm.body.trim(),
-        is_active: Boolean(editingEmailForm.is_active),
-      };
-
-      if (session?.access_token) {
-        await safeJsonFetch("/api/email-templates", {
-          method: "PATCH",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            id: tpl.id,
-            ...updatedFields,
-            campaign_id: currentCampaign?.id,
-            project_id: currentCampaign?.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-      }
-
-      const nextList = (localEmailTemplates || []).map((item) =>
-        item.id === tpl.id ? { ...item, ...updatedFields } : item
-      );
-      syncEmailTemplatesState(nextList);
-      setEditingEmailId(null);
-      onNotify?.(`Updated Email template "${updatedFields.name}".`);
-    } finally {
-      setSavingEmail(false);
-    }
-  }
-
-  async function handleDeleteEmailTemplate(tpl) {
-    if (!effectiveCanManage || !tpl?.id) return;
-    const confirmed =
-      typeof window === "undefined"
-        ? true
-        : window.confirm(`Delete Email template "${tpl.name}"?`);
-    if (!confirmed) return;
-
-    if (session?.access_token) {
-      const params = new URLSearchParams({ id: tpl.id });
-      if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      await safeJsonFetch(`/api/email-templates?${params.toString()}`, {
-        method: "DELETE",
-        headers: buildTemplateAuthHeaders(),
-      });
-    }
-
-    const nextList = (localEmailTemplates || []).filter((item) => item.id !== tpl.id);
-    syncEmailTemplatesState(nextList);
-    if (editingEmailId === tpl.id) setEditingEmailId(null);
-    onNotify?.(`Deleted Email template "${tpl.name}".`);
-  }
-
   const showDispositions = activeSection === "all" || activeSection === "disposition";
   const showFields = activeSection === "all" || activeSection === "fields";
   const showForms = activeSection === "all" || activeSection === "forms";
   const showWhatsApp = activeSection === "all" || activeSection === "whatsapp";
-  const showSms = activeSection === "all" || activeSection === "sms";
-  const showEmail = activeSection === "all" || activeSection === "email";
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
@@ -2506,4 +2094,306 @@ export default function CampaignSettingsTab({
                             <option value="text">Text</option>
                             <option value="number">Number</option>
                             <option value="select">Dropdown</option>
-                            <option value="radio
+                            <option value="radio">Radio</option>
+                            <option value="date">Date</option>
+                          </select>
+                          {["select", "radio"].includes(editAddField.field_type) && (
+                            <input
+                              placeholder="Options (comma separated)"
+                              value={editAddField.optionsText}
+                              onChange={(e) =>
+                                setEditAddField((f) => ({ ...f, optionsText: e.target.value }))
+                              }
+                              style={{
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                border: "1px solid #cbd5e1",
+                              }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleAddFieldIntoEditedForm}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 6,
+                              border: "1px solid #cbd5e1",
+                              background: "#f8fafc",
+                              fontWeight: 600,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            + Add Field
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          type="submit"
+                          style={{
+                            padding: "6px 13px",
+                            borderRadius: 6,
+                            border: "1px solid #15803d",
+                            background: "#16a34a",
+                            color: "#ffffff",
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Save Form
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingFormId(null)}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            background: "#ffffff",
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <strong style={{ fontSize: 13.5, color: "#0f172a" }}>{fm.name}</strong>
+                          {linkedList.length > 0 && (
+                            <span style={{ fontSize: 12, color: "#64748b" }}>
+                              → {linkedList.join(", ")}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12, color: "#475569" }}>
+                          Fields:{" "}
+                          {fieldsList.length > 0
+                            ? fieldsList.map((f) => `${f.label} (${f.field_type})`).join(", ")
+                            : "None"}
+                        </div>
+                      </div>
+
+                      {effectiveCanManage && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => startEditForm(fm)}
+                            style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteForm(fm)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#991b1b",
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Preview / Fill Linked Form */}
+          <div
+            style={{
+              paddingTop: 12,
+              borderTop: "1px solid #e2e8f0",
+              display: "grid",
+              gap: 10,
+            }}
+          >
+            <label style={{ fontSize: 12, fontWeight: 700, color: "#334155" }}>
+              Select Disposition to Fill Linked Form:{" "}
+              <select
+                value={selectedTestDisposition}
+                onChange={(e) => setSelectedTestDisposition(e.target.value)}
+                style={{ padding: "6px 10px", borderRadius: 7, border: "1px solid #cbd5e1" }}
+              >
+                <option value="">-- Choose Disposition --</option>
+                {(dispositions || []).map((d) => (
+                  <option key={d.id} value={d.name}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {visibleFormsForDisposition.map((activeForm) => (
+              <form
+                key={activeForm.id}
+                onSubmit={(e) => handleSubmitLinkedForm(e, activeForm)}
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  border: "1px solid #cbd5e1",
+                  background: "#f8fafc",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <div style={{ gridColumn: "1 / -1", fontWeight: 700, fontSize: 13 }}>
+                  Form: {activeForm.name} (Disposition: {selectedTestDisposition})
+                </div>
+                <input
+                  required
+                  placeholder="Customer Name *"
+                  value={formValues.customer_name}
+                  onChange={(e) =>
+                    setFormValues((f) => ({ ...f, customer_name: e.target.value }))
+                  }
+                  style={{ padding: "6px 9px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                <input
+                  required
+                  placeholder="Phone *"
+                  value={formValues.phone}
+                  onChange={(e) => setFormValues((f) => ({ ...f, phone: e.target.value }))}
+                  style={{ padding: "6px 9px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                />
+                {(activeForm.fields || []).map((ff) => {
+                  const val = formValues.dynamic[ff.key] ?? "";
+                  if (ff.field_type === "select") {
+                    return (
+                      <select
+                        key={ff.key}
+                        value={val}
+                        onChange={(e) =>
+                          setFormValues((f) => ({
+                            ...f,
+                            dynamic: { ...f.dynamic, [ff.key]: e.target.value },
+                          }))
+                        }
+                        style={{ padding: "6px 9px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                      >
+                        <option value="">-- {ff.label} --</option>
+                        {(ff.options || []).map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  if (ff.field_type === "radio") {
+                    return (
+                      <div
+                        key={ff.key}
+                        style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12 }}
+                      >
+                        <strong>{ff.label}:</strong>
+                        {(ff.options || []).map((opt) => (
+                          <label key={opt} style={{ cursor: "pointer" }}>
+                            <input
+                              type="radio"
+                              name={`dyn_${activeForm.id}_${ff.key}`}
+                              checked={val === opt}
+                              onChange={() =>
+                                setFormValues((f) => ({
+                                  ...f,
+                                  dynamic: { ...f.dynamic, [ff.key]: opt },
+                                }))
+                              }
+                            />{" "}
+                            {opt}
+                          </label>
+                        ))}
+                      </div>
+                    );
+                  }
+                  return (
+                    <input
+                      key={ff.key}
+                      type={
+                        ff.field_type === "number"
+                          ? "number"
+                          : ff.field_type === "date"
+                          ? "date"
+                          : "text"
+                      }
+                      placeholder={ff.label}
+                      value={val}
+                      onChange={(e) =>
+                        setFormValues((f) => ({
+                          ...f,
+                          dynamic: { ...f.dynamic, [ff.key]: e.target.value },
+                        }))
+                      }
+                      style={{ padding: "6px 9px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                    />
+                  );
+                })}
+                <button
+                  type="submit"
+                  style={{
+                    padding: "7px 12px",
+                    borderRadius: 6,
+                    border: "1px solid #15803d",
+                    background: "#16a34a",
+                    color: "#ffffff",
+                    fontWeight: 700,
+                    cursor: "pointer",
+                  }}
+                >
+                  Submit {activeForm.name}
+                </button>
+              </form>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* WHATSAPP TEMPLATES SECTION */}
+      {showWhatsApp && currentCampaign?.id && (
+        <div
+          style={{
+            padding: 18,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+          }}
+        >
+          <CampaignWhatsAppTemplatesTab
+            projectId={currentCampaign.id}
+            customFields={resolvedCallFields}
+            authHeaders={buildTemplateAuthHeaders()}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
