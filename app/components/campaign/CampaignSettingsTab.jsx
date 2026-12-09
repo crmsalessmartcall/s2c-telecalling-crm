@@ -4,6 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
+import DispositionsSection from "./settings/DispositionsSection";
+import CampaignFieldsSection from "./settings/CampaignFieldsSection";
+import DispositionFormsSection from "./settings/DispositionFormsSection";
 import SmsTemplatesSection from "./settings/SmsTemplatesSection";
 import EmailTemplatesSection from "./settings/EmailTemplatesSection";
 import {
@@ -51,6 +54,8 @@ export default function CampaignSettingsTab(props) {
   } = props;
 
   const currentCampaign = campaign || project || null;
+  const campaignId = currentCampaign?.id ? String(currentCampaign.id) : "";
+
   const incomingFields =
     Array.isArray(callFields) && callFields.length > 0 ? callFields : customFields;
 
@@ -73,13 +78,17 @@ export default function CampaignSettingsTab(props) {
   );
 
   useEffect(() => {
-    if (typeof whatsappTemplatesCount === "number") {
-      setWhatsappCount(whatsappTemplatesCount);
-    }
-  }, [whatsappTemplatesCount]);
+    setWhatsappCount(typeof whatsappTemplatesCount === "number" ? whatsappTemplatesCount : 0);
+  }, [whatsappTemplatesCount, campaignId]);
 
   const fetchedCallFieldsCampaignRef = useRef("");
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
+
+  useEffect(() => {
+    setFetchedCallFields([]);
+    fetchedCallFieldsCampaignRef.current = "";
+  }, [campaignId]);
+
   const resolvedCallFields = useMemo(() => {
     if (Array.isArray(incomingFields) && incomingFields.length > 0) return incomingFields;
     return fetchedCallFields;
@@ -87,14 +96,13 @@ export default function CampaignSettingsTab(props) {
 
   useEffect(() => {
     let cancelled = false;
-    const cid = currentCampaign?.id ? String(currentCampaign.id) : "";
-    if (!cid || !session?.access_token) return;
+    if (!campaignId || !session?.access_token) return;
     if (Array.isArray(incomingFields) && incomingFields.length > 0) return;
-    if (fetchedCallFieldsCampaignRef.current === cid) return;
+    if (fetchedCallFieldsCampaignRef.current === campaignId) return;
 
-    fetchedCallFieldsCampaignRef.current = cid;
+    fetchedCallFieldsCampaignRef.current = campaignId;
     async function syncMissingCallFields() {
-      const params = new URLSearchParams({ campaign_id: cid, project_id: cid });
+      const params = new URLSearchParams({ campaign_id: campaignId, project_id: campaignId });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
       }
@@ -117,7 +125,7 @@ export default function CampaignSettingsTab(props) {
       cancelled = true;
     };
   }, [
-    currentCampaign?.id,
+    campaignId,
     session?.access_token,
     profile?.role,
     selectedTenantScope,
@@ -133,46 +141,30 @@ export default function CampaignSettingsTab(props) {
   );
 
   useEffect(() => {
-    if (!Array.isArray(smsTemplates)) return;
-    setLocalSmsTemplates((prev) => {
-      if (smsTemplates.length === 0 && prev.length > 0) return prev;
-      const incomingIds = new Set(smsTemplates.map((t) => String(t?.id)));
-      const preservedLocal = prev.filter(
-        (t) => t?.id && !incomingIds.has(String(t.id)) && String(t.id).startsWith("sms-")
-      );
-      return [...preservedLocal, ...smsTemplates];
-    });
-  }, [smsTemplates]);
+    setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
+  }, [campaignId, smsTemplates]);
 
   useEffect(() => {
-    if (!Array.isArray(emailTemplates)) return;
-    setLocalEmailTemplates((prev) => {
-      if (emailTemplates.length === 0 && prev.length > 0) return prev;
-      const incomingIds = new Set(emailTemplates.map((t) => String(t?.id)));
-      const preservedLocal = prev.filter(
-        (t) => t?.id && !incomingIds.has(String(t.id)) && String(t.id).startsWith("email-")
-      );
-      return [...preservedLocal, ...emailTemplates];
-    });
-  }, [emailTemplates]);
+    setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+  }, [campaignId, emailTemplates]);
 
   const campaignSmsTemplates = useMemo(() => {
     const list = Array.isArray(localSmsTemplates) ? localSmsTemplates : [];
-    if (!currentCampaign?.id) return list;
+    if (!campaignId) return list;
     return list.filter((t) => {
       const pid = getTemplateProjectId(t);
-      return !pid || String(pid) === String(currentCampaign.id);
+      return !pid || String(pid) === campaignId;
     });
-  }, [localSmsTemplates, currentCampaign?.id]);
+  }, [localSmsTemplates, campaignId]);
 
   const campaignEmailTemplates = useMemo(() => {
     const list = Array.isArray(localEmailTemplates) ? localEmailTemplates : [];
-    if (!currentCampaign?.id) return list;
+    if (!campaignId) return list;
     return list.filter((t) => {
       const pid = getTemplateProjectId(t);
-      return !pid || String(pid) === String(currentCampaign.id);
+      return !pid || String(pid) === campaignId;
     });
-  }, [localEmailTemplates, currentCampaign?.id]);
+  }, [localEmailTemplates, campaignId]);
 
   const templateVariables = useMemo(
     () => buildTemplateVariables({ callFields: resolvedCallFields, forms }),
@@ -208,7 +200,7 @@ export default function CampaignSettingsTab(props) {
   };
 
   async function handleToggleHidePhone(nextChecked) {
-    if (!currentCampaign?.id || !effectiveCanManage) return;
+    if (!campaignId || !effectiveCanManage) return;
     setSavingHidePhone(true);
     try {
       const checkedVal = Boolean(nextChecked);
@@ -220,9 +212,9 @@ export default function CampaignSettingsTab(props) {
           method: "PATCH",
           headers: buildAuthHeaders(session),
           body: JSON.stringify({
-            id: currentCampaign.id,
-            campaign_id: currentCampaign.id,
-            project_id: currentCampaign.id,
+            id: campaignId,
+            campaign_id: campaignId,
+            project_id: campaignId,
             hide_phone_numbers: checkedVal,
             ...tenantPayloadExtra({ profile, selectedTenantScope, campaign: currentCampaign }),
           }),
@@ -241,7 +233,7 @@ export default function CampaignSettingsTab(props) {
   }
 
   return (
-    <div style={{ display: "grid", gap: 14 }}>
+    <div style={{ display: "grid", gap: 14, width: "100%", boxSizing: "border-box" }}>
       <div
         style={{
           padding: "12px 16px",
@@ -306,17 +298,18 @@ export default function CampaignSettingsTab(props) {
               aria-selected={isActive}
               onClick={() => setActiveSection(sec.id)}
               style={{
-                padding: "8px 14px",
+                padding: "8px 13px",
                 borderRadius: 8,
                 border: isActive ? "1px solid #047857" : "1px solid #cbd5e1",
                 background: isActive ? "#ecfdf5" : "#ffffff",
                 color: isActive ? "#047857" : "#334155",
                 fontWeight: isActive ? 700 : 600,
-                fontSize: 13,
+                fontSize: 12.5,
                 cursor: "pointer",
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 6,
+                whiteSpace: "nowrap",
               }}
             >
               <span>{sec.label}</span>
@@ -339,36 +332,120 @@ export default function CampaignSettingsTab(props) {
         })}
       </div>
 
-      {(activeSection === "all" || activeSection === "whatsapp") && currentCampaign?.id && (
+      {(activeSection === "all" || activeSection === "disposition") && campaignId && (
+        <DispositionsSection
+          key={`disp-${campaignId}`}
+          session={session}
+          profile={profile}
+          selectedTenantScope={selectedTenantScope}
+          campaign={currentCampaign}
+          effectiveCanManage={effectiveCanManage}
+          dispositions={dispositions}
+          onDispositionsChange={(nextList) =>
+            onUpdateCampaignConfig?.((cur) => ({ ...cur, dispositions: nextList }))
+          }
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(activeSection === "all" || activeSection === "fields") && campaignId && (
+        <CampaignFieldsSection
+          key={`fields-${campaignId}`}
+          session={session}
+          profile={profile}
+          selectedTenantScope={selectedTenantScope}
+          campaign={currentCampaign}
+          effectiveCanManage={effectiveCanManage}
+          callFields={resolvedCallFields}
+          onFieldsChange={(nextList) => {
+            setFetchedCallFields(nextList);
+            onUpdateCampaignConfig?.((cur) => ({
+              ...cur,
+              fields: nextList,
+              call_fields: nextList,
+            }));
+          }}
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(activeSection === "all" || activeSection === "forms") && campaignId && (
+        <DispositionFormsSection
+          key={`forms-${campaignId}`}
+          session={session}
+          profile={profile}
+          selectedTenantScope={selectedTenantScope}
+          campaign={currentCampaign}
+          effectiveCanManage={effectiveCanManage}
+          dispositions={dispositions}
+          forms={forms}
+          onFormsChange={(nextList) =>
+            onUpdateCampaignConfig?.((cur) => ({ ...cur, forms: nextList }))
+          }
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(activeSection === "all" || activeSection === "whatsapp") && campaignId && (
         <div
+          key={`wa-${campaignId}`}
           style={{
             padding: 18,
             border: "1px solid #cbd5e1",
             borderRadius: 10,
             background: "#ffffff",
+            width: "100%",
+            boxSizing: "border-box",
           }}
         >
-          <CampaignWhatsAppTemplatesTab
-            projectId={currentCampaign.id}
-            customFields={resolvedCallFields}
-            authHeaders={buildTemplateAuthHeaders({
-              session,
-              profile,
-              selectedTenantScope,
-              campaign: currentCampaign,
-            })}
-            onTemplatesChange={(list) => {
-              if (Array.isArray(list)) setWhatsappCount(list.length);
-            }}
-            onTemplatesCountChange={(cnt) => {
-              if (typeof cnt === "number") setWhatsappCount(cnt);
-            }}
-          />
+          <style>{`
+            .wa-settings-shell textarea {
+              width: 100% !important;
+              max-width: 100% !important;
+              min-height: 92px;
+              display: block;
+              margin-top: 8px;
+              box-sizing: border-box;
+              border-radius: 7px;
+              border: 1px solid #cbd5e1;
+              padding: 8px 10px;
+              font-size: 13px;
+            }
+            .wa-settings-shell input[type="text"],
+            .wa-settings-shell select {
+              border-radius: 7px;
+              border: 1px solid #cbd5e1;
+              padding: 6px 10px;
+              font-size: 13px;
+            }
+          `}</style>
+          <div className="wa-settings-shell">
+            <CampaignWhatsAppTemplatesTab
+              projectId={campaignId}
+              customFields={resolvedCallFields}
+              authHeaders={buildTemplateAuthHeaders({
+                session,
+                profile,
+                selectedTenantScope,
+                campaign: currentCampaign,
+              })}
+              onTemplatesChange={(list) => {
+                if (Array.isArray(list)) setWhatsappCount(list.length);
+              }}
+              onTemplatesCountChange={(cnt) => {
+                if (typeof cnt === "number") setWhatsappCount(cnt);
+              }}
+            />
+          </div>
         </div>
       )}
 
-      {(activeSection === "all" || activeSection === "sms") && currentCampaign?.id && (
+      {(activeSection === "all" || activeSection === "sms") && campaignId && (
         <SmsTemplatesSection
+          key={`sms-${campaignId}`}
           session={session}
           profile={profile}
           selectedTenantScope={selectedTenantScope}
@@ -385,8 +462,9 @@ export default function CampaignSettingsTab(props) {
         />
       )}
 
-      {(activeSection === "all" || activeSection === "email") && currentCampaign?.id && (
+      {(activeSection === "all" || activeSection === "email") && campaignId && (
         <EmailTemplatesSection
+          key={`email-${campaignId}`}
           session={session}
           profile={profile}
           selectedTenantScope={selectedTenantScope}
