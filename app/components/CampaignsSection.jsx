@@ -6,8 +6,6 @@ import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
 import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
 import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCallsTab";
-import CampaignSmsTab from "@/app/components/campaign/CampaignSmsTab";
-import CampaignEmailTab from "@/app/components/campaign/CampaignEmailTab";
 import ProspectBrowseSection from "@/app/components/prospects/ProspectBrowseSection";
 
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
@@ -197,8 +195,10 @@ export default function CampaignsSection({
       );
     } else if (isProvisioning) {
       setActiveCampaignTab("setting");
+    } else if (["sms", "email"].includes(activeCampaignTab)) {
+      setActiveCampaignTab("setting");
     }
-  }, [isAgent, isProvisioning]);
+  }, [isAgent, isProvisioning, activeCampaignTab]);
 
   useEffect(() => {
     if (!initialCallLead?.id || isProvisioning) return;
@@ -1323,8 +1323,6 @@ export default function CampaignsSection({
         { id: "members", label: "Members", count: assignedMemberIds.size },
         { id: "prospects", label: "Prospects", count: prospectTabCount },
         { id: "pending_calls", label: "Pending Calls", count: pendingCallLeads.length, badge: true },
-        { id: "sms", label: "SMS", count: localSmsTemplates.length },
-        { id: "email", label: "Email", count: localEmailTemplates.length },
       ];
 
   return (
@@ -1426,6 +1424,8 @@ export default function CampaignsSection({
           callFields={effectiveCampaignConfig.fields}
           dispositions={effectiveCampaignConfig.dispositions}
           forms={effectiveCampaignConfig.forms}
+          smsTemplates={localSmsTemplates}
+          emailTemplates={localEmailTemplates}
           canManageCampaign={canManageCampaign}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
@@ -1433,6 +1433,8 @@ export default function CampaignsSection({
           onUpdateCampaignConfig={(updater) =>
             updateCampaignConfigState(activeCampaign.id, updater)
           }
+          onSmsTemplatesChange={setLocalSmsTemplates}
+          onEmailTemplatesChange={setLocalEmailTemplates}
         />
       )}
 
@@ -1564,36 +1566,6 @@ export default function CampaignsSection({
           onNotify={onNotify}
           onPatchLeads={patchLeadsLocal}
           onDialLead={handleDialWithAutoAssign}
-        />
-      )}
-
-      {activeCampaignTab === "sms" && !isAgent && !isProvisioning && (
-        <CampaignSmsTab
-          session={session}
-          profile={profile}
-          campaign={activeCampaign}
-          selectedTenantScope={selectedTenantScope}
-          callFields={effectiveCampaignConfig.fields}
-          smsTemplates={localSmsTemplates}
-          canManageCampaign={canManageCampaign}
-          onTemplatesChange={setLocalSmsTemplates}
-          onReloadAll={onReloadAll}
-          onNotify={onNotify}
-        />
-      )}
-
-      {activeCampaignTab === "email" && !isAgent && !isProvisioning && (
-        <CampaignEmailTab
-          session={session}
-          profile={profile}
-          campaign={activeCampaign}
-          selectedTenantScope={selectedTenantScope}
-          callFields={effectiveCampaignConfig.fields}
-          emailTemplates={localEmailTemplates}
-          canManageCampaign={canManageCampaign}
-          onTemplatesChange={setLocalEmailTemplates}
-          onReloadAll={onReloadAll}
-          onNotify={onNotify}
         />
       )}
     </section>
