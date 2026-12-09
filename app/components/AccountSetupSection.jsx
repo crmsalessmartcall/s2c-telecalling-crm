@@ -29,6 +29,24 @@ const ADMIN_ROLES = new Set([
 
 const TIMEOUT_OPTIONS = [15, 20, 30, 45, 60];
 
+function formatLogDetails(details) {
+  if (!details) return "-";
+  let parsed = details;
+  if (typeof details === "string") {
+    try {
+      parsed = JSON.parse(details);
+    } catch {
+      return details;
+    }
+  }
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    return String(parsed);
+  }
+  const entries = Object.entries(parsed).filter(([, v]) => v !== undefined && v !== null);
+  if (entries.length === 0) return "-";
+  return entries.map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ");
+}
+
 export default function AccountSetupSection({
   session,
   profile,
@@ -1142,11 +1160,7 @@ export default function AccountSetupSection({
                           color: "#475569",
                         }}
                       >
-                        {log.details && Object.keys(log.details).length > 0
-                          ? Object.entries(log.details)
-                              .map(([k, v]) => `${k}: ${v}`)
-                              .join(" · ")
-                          : "-"}
+                        {formatLogDetails(log.details)}
                       </td>
                     </tr>
                   ))}
