@@ -5,6 +5,7 @@ import {
   normalizeAndValidatePhone,
   normalizeFieldKey,
 } from "@/lib/ingestHelpers";
+import { recordAdminActivity } from "@/lib/activityTracker";
 
 export const dynamic = "force-dynamic";
 
@@ -99,7 +100,7 @@ export async function POST(req, context) {
       if (authData?.user?.id) {
         const { data: prof } = await supabase
           .from("profiles")
-          .select("id, role, tenant_id, is_active")
+          .select("id, role, tenant_id, full_name, email, is_active")
           .eq("id", authData.user.id)
           .maybeSingle();
         if (prof && prof.is_active !== false) {
@@ -345,10 +346,36 @@ export async function POST(req, context) {
       }
     }
 
+    const ingestedCount = createdCount + updatedCount;
+    if (ingestedCount > 0) {
+      const fileName = String(body?.file_name || body?.filename || "").trim();
+      await recordAdminActivity({
+        supabaseClient: supabase,
+        tenantId,
+        actor: callerProfile || {
+          id: null,
+          full_name: "API Ingest",
+          role: "api",
+        },
+        category: "leads",
+        action: "leads_uploaded",
+        entityType: "campaign",
+        entityId: project.id,
+        entityName: project.name || fileName || project.id,
+        details: {
+          ...(fileName ? { file_name: fileName } : {}),
+          uploaded_count: ingestedCount,
+          created_count: createdCount,
+          updated_count: updatedCount,
+          error_count: errors.length,
+        },
+      });
+    }
+
     return NextResponse.json({
       ok: true,
       project_id: project.id,
-      ingested_count: createdCount + updatedCount,
+      ingested_count: ingestedCount,
       created_count: createdCount,
       updated_count: updatedCount,
       error_count: errors.length,
