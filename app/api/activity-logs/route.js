@@ -155,6 +155,7 @@ export async function GET(req) {
     if (!isGlobal && !targetTenantId) {
       return NextResponse.json({
         ok: true,
+        resolved_tenant_id: null,
         logs: [],
         inactivity_stats: {
           total_forced_logouts: 0,
@@ -173,6 +174,11 @@ export async function GET(req) {
 
     if (targetTenantId) {
       activityQuery = activityQuery.eq("tenant_id", targetTenantId);
+    }
+
+    // Apply SQL category filter when querying a specific non-session category
+    if (category && category !== "all" && category !== "session") {
+      activityQuery = activityQuery.eq("category", category);
     }
 
     let inactivityQuery = supabase
@@ -256,6 +262,7 @@ export async function GET(req) {
 
     return NextResponse.json({
       ok: true,
+      resolved_tenant_id: targetTenantId || null,
       logs: filteredLogs,
       inactivity_stats: {
         total_forced_logouts: inactivityRows.length,
