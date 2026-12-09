@@ -17,6 +17,19 @@ function getBearerToken(request) {
   return authHeader.slice(7).trim();
 }
 
+function extractTrailingId(request) {
+  try {
+    const { pathname } = new URL(request.url);
+    const match = pathname.match(/\/api\/whatsapp-templates\/([^/?#]+)\/?$/i);
+    if (match && match[1] && match[1].toLowerCase() !== "route.js") {
+      return decodeURIComponent(match[1]).trim();
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  return "";
+}
+
 async function resolveCallerProfile(request, supabase) {
   const token = getBearerToken(request);
 
@@ -90,6 +103,68 @@ async function resolveTenantId(supabase, request, profile, bodyOrQuery = {}) {
   return null;
 }
 
+function isMissingColumnError(err, colName) {
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes(String(colName || "").toLowerCase()) &&
+    (msg.includes("column") || msg.includes("schema cache"))
+  );
+}
+
+const OPTIONAL_COLS = ["category", "is_active", "is_default", "variable_defaults", "created_by"];
+
+async function safeInsertTemplate(supabase, payload) {
+  const current = { ...payload };
+  for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
+    const res = await supabase
+      .from("campaign_whatsapp_templates")
+      .insert(current)
+      .select("*")
+      .single();
+    if (!res.error) return res;
+
+    const badCol = OPTIONAL_COLS.find(
+      (col) => col in current && isMissingColumnError(res.error, col)
+    );
+    if (!badCol) return res;
+    delete current[badCol];
+  }
+  return await supabase
+    .from("campaign_whatsapp_templates")
+    .insert(current)
+    .select("*")
+    .single();
+}
+
+async function safeUpdateTemplate(supabase, id, tenantId, updates) {
+  const current = { ...updates };
+  for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
+    let q = supabase
+      .from("campaign_whatsapp_templates")
+      .update(current)
+      .eq("id", id);
+    if (tenantId && isUuid(tenantId)) {
+      q = q.eq("tenant_id", tenantId);
+    }
+    const res = await q.select("*").single();
+    if (!res.error) return res;
+
+    const badCol = OPTIONAL_COLS.find(
+      (col) => col in current && isMissingColumnError(res.error, col)
+    );
+    if (!badCol) return res;
+    delete current[badCol];
+  }
+  let fallbackQ = supabase
+    .from("campaign_whatsapp_templates")
+    .update(current)
+    .eq("id", id);
+  if (tenantId && isUuid(tenantId)) {
+    fallbackQ = fallbackQ.eq("tenant_id", tenantId);
+  }
+  return await fallbackQ.select("*").single();
+}
+
 export async function GET(request) {
   try {
     const supabase = getServiceSupabase();
@@ -119,7 +194,6 @@ export async function GET(request) {
     let query = supabase
       .from("campaign_whatsapp_templates")
       .select("*")
-      .order("is_default", { ascending: false })
       .order("created_at", { ascending: true });
 
     if (tenantId && isUuid(tenantId)) {
@@ -134,7 +208,11 @@ export async function GET(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, templates: data || [] });
+    const sorted = Array.isArray(data)
+      ? [...data].sort((a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default)))
+      : [];
+
+    return NextResponse.json({ ok: true, templates: sorted });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to load templates" },
@@ -161,8 +239,14 @@ export async function POST(request) {
     ).trim();
     const tenantId = await resolveTenantId(supabase, request, profile, body);
     const name = String(body?.name || "").trim();
-    const templateBody = String(body?.body || "").trim();
+    const templateBody = String(body?.body || body?.message || "").trim();
+    const category = String(body?.category || "general").trim() || "general";
     const isDefault = Boolean(body?.is_default);
+    const isActive = body?.is_active !== false;
+    const variableDefaults =
+      body?.variable_defaults && typeof body.variable_defaults === "object"
+        ? body.variable_defaults
+        : {};
 
     if (!tenantId || !projectId || !name || !templateBody) {
       return NextResponse.json(
@@ -190,18 +274,17 @@ export async function POST(request) {
       profile?.id || body?.created_by || ""
     ).trim();
 
-    const { data, error } = await supabase
-      .from("campaign_whatsapp_templates")
-      .insert({
-        tenant_id: tenantId,
-        project_id: projectId,
-        name,
-        body: templateBody,
-        is_default: isDefault,
-        created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
-      })
-      .select("*")
-      .single();
+    const { data, error } = await safeInsertTemplate(supabase, {
+      tenant_id: tenantId,
+      project_id: projectId,
+      name,
+      category,
+      body: templateBody,
+      is_default: isDefault,
+      is_active: isActive,
+      variable_defaults: variableDefaults,
+      created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
+    });
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
@@ -229,10 +312,11 @@ export async function PATCH(request) {
       );
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => ({}));
     const profile = await resolveCallerProfile(request, supabase);
+    const tenantId = await resolveTenantId(supabase, request, profile, body);
 
-    const id = String(body?.id || "").trim();
+    const id = String(body?.id || extractTrailingId(request) || "").trim();
     if (!id) {
       return NextResponse.json(
         { error: "Template id is required" },
@@ -242,7 +326,18 @@ export async function PATCH(request) {
 
     const updates = { updated_at: new Date().toISOString() };
     if (body?.name !== undefined) updates.name = String(body.name).trim();
-    if (body?.body !== undefined) updates.body = String(body.body).trim();
+    if (body?.category !== undefined) {
+      updates.category = String(body.category || "general").trim() || "general";
+    }
+    if (body?.body !== undefined || body?.message !== undefined) {
+      updates.body = String(body?.body ?? body?.message ?? "").trim();
+    }
+    if (body?.is_active !== undefined) {
+      updates.is_active = Boolean(body.is_active);
+    }
+    if (body?.variable_defaults && typeof body.variable_defaults === "object") {
+      updates.variable_defaults = body.variable_defaults;
+    }
     if (body?.is_default !== undefined) {
       updates.is_default = Boolean(body.is_default);
       const targetProjectId = String(
@@ -253,23 +348,19 @@ export async function PATCH(request) {
           .from("campaign_whatsapp_templates")
           .update({ is_default: false })
           .eq("project_id", targetProjectId);
-        if (profile?.tenant_id && isUuid(profile.tenant_id)) {
-          resetQuery = resetQuery.eq("tenant_id", profile.tenant_id);
+        if (tenantId && isUuid(tenantId)) {
+          resetQuery = resetQuery.eq("tenant_id", tenantId);
         }
         await resetQuery;
       }
     }
 
-    let updateQuery = supabase
-      .from("campaign_whatsapp_templates")
-      .update(updates)
-      .eq("id", id);
-
-    if (profile?.tenant_id && isUuid(profile.tenant_id)) {
-      updateQuery = updateQuery.eq("tenant_id", profile.tenant_id);
-    }
-
-    const { data, error } = await updateQuery.select("*").single();
+    const { data, error } = await safeUpdateTemplate(
+      supabase,
+      id,
+      tenantId,
+      updates
+    );
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
@@ -295,7 +386,19 @@ export async function DELETE(request) {
 
     const profile = await resolveCallerProfile(request, supabase);
     const { searchParams } = new URL(request.url);
-    const id = String(searchParams.get("id") || "").trim();
+    const body = await request.json().catch(() => ({}));
+    const tenantId = await resolveTenantId(supabase, request, profile, {
+      tenant_id: searchParams.get("tenant_id") || body?.tenant_id,
+      project_id:
+        searchParams.get("project_id") ||
+        searchParams.get("campaign_id") ||
+        body?.project_id ||
+        body?.campaign_id,
+    });
+
+    const id = String(
+      searchParams.get("id") || body?.id || extractTrailingId(request) || ""
+    ).trim();
 
     if (!id) {
       return NextResponse.json(
@@ -309,8 +412,8 @@ export async function DELETE(request) {
       .delete()
       .eq("id", id);
 
-    if (profile?.tenant_id && isUuid(profile.tenant_id)) {
-      deleteQuery = deleteQuery.eq("tenant_id", profile.tenant_id);
+    if (tenantId && isUuid(tenantId)) {
+      deleteQuery = deleteQuery.eq("tenant_id", tenantId);
     }
 
     const { error } = await deleteQuery;
