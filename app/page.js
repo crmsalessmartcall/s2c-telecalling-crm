@@ -373,6 +373,7 @@ export default function HomePage() {
   const [callFields, setCallFields] = useState([]);
   const [dispositions, setDispositions] = useState([]);
   const [forms, setForms] = useState([]);
+  const [smsTemplates, setSmsTemplates] = useState([]);
   const [leads, setLeads] = useState([]);
   const [callLogs, setCallLogs] = useState([]);
 
@@ -459,6 +460,7 @@ export default function HomePage() {
       setDialLeadRequest(null);
       setReportsWallboardMode(false);
       setIdleWarningSecondsLeft(null);
+      setSmsTemplates([]);
       setSession(null);
       setProfile(null);
       setActiveTab("");
@@ -1139,6 +1141,11 @@ export default function HomePage() {
         setCallFields(dedupeById(cfgRes.data?.call_fields || []));
         setDispositions(dedupeById(cfgRes.data?.dispositions || []));
         setForms(dedupeById(cfgRes.data?.forms || []));
+        setSmsTemplates(
+          dedupeById(
+            cfgRes.data?.sms_templates || cfgRes.data?.smsTemplates || []
+          )
+        );
       }
 
       if (isProv) {
@@ -1506,6 +1513,7 @@ export default function HomePage() {
           profileRef.current = null;
           setDismissedExpiryAlert(false);
           setAccountSetupSubTabRequest("");
+          setSmsTemplates([]);
           setSession(null);
           setProfile(null);
           setActiveTab("");
@@ -1873,6 +1881,7 @@ export default function HomePage() {
           setDismissedExpiryAlert(false);
           setAccountSetupSubTabRequest("");
           setForms([]);
+          setSmsTemplates([]);
           setSession(null);
           setProfile(null);
           setActiveTab("");
@@ -2149,6 +2158,7 @@ export default function HomePage() {
             callFields={callFields}
             dispositions={dispositions}
             forms={forms}
+            smsTemplates={smsTemplates}
             leads={scopedLeads}
             callLogs={scopedCallLogs}
             initialCallLead={followUpSingleLeadRequest}
