@@ -23,18 +23,52 @@ const ALLOWED_LOG_ROLES = new Set([
 function normalizeCategory(raw) {
   const val = String(raw || "all").trim().toLowerCase();
   if (!val || val === "all") return "all";
-  if (val === "dispositions" || val === "disposition") return "disposition";
-  if (val === "campaigns" || val === "campaign") return "campaign";
-  if (val === "leads" || val === "lead") return "leads";
-  if (val === "sessions" || val === "session") return "session";
-  if (val === "settings" || val === "setting") return "settings";
+  if (
+    val === "dispositions" ||
+    val === "disposition" ||
+    val.startsWith("disposition_")
+  ) {
+    return "disposition";
+  }
+  if (
+    val === "campaigns" ||
+    val === "campaign" ||
+    val.startsWith("campaign_")
+  ) {
+    return "campaign";
+  }
+  if (
+    val === "leads" ||
+    val === "lead" ||
+    val.startsWith("lead_") ||
+    val.startsWith("leads_")
+  ) {
+    return "leads";
+  }
+  if (
+    val === "sessions" ||
+    val === "session" ||
+    val.includes("inactivity") ||
+    val.includes("logout")
+  ) {
+    return "session";
+  }
+  if (
+    val === "settings" ||
+    val === "setting" ||
+    val.includes("timeout")
+  ) {
+    return "settings";
+  }
   return val;
 }
 
 function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
   const existingSessionIds = new Set(
     (existingLogs || [])
-      .map((row) => String(row?.details?.session_id || row?.entity_id || "").trim())
+      .map((row) =>
+        String(row?.details?.session_id || row?.entity_id || "").trim()
+      )
       .filter(Boolean)
   );
 
@@ -48,7 +82,8 @@ function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
     const actorName = userInfo.full_name || userInfo.email || uid || "User";
     const actorEmail = userInfo.email || "";
     const actorRole = sess?.role || userInfo.role || "user";
-    const createdAt = sess?.ended_at || sess?.last_seen_at || new Date().toISOString();
+    const createdAt =
+      sess?.ended_at || sess?.last_seen_at || new Date().toISOString();
 
     synthetic.push({
       id: `session-inactivity-${sessId || `${uid}-${createdAt}`}`,
@@ -102,7 +137,9 @@ export async function GET(req) {
 
     const { searchParams } = new URL(req.url);
     const category = normalizeCategory(searchParams.get("category"));
-    const requestedTenantId = String(searchParams.get("tenant_id") || "").trim();
+    const requestedTenantId = String(
+      searchParams.get("tenant_id") || ""
+    ).trim();
     const limit = Math.min(
       250,
       Math.max(20, Number(searchParams.get("limit") || 150))
@@ -204,7 +241,11 @@ export async function GET(req) {
       category === "all"
         ? combinedLogs.slice(0, limit)
         : combinedLogs
-            .filter((row) => normalizeCategory(row?.category) === category)
+            .filter((row) => {
+              const rowCat = normalizeCategory(row?.category);
+              const rowAct = normalizeCategory(row?.action);
+              return rowCat === category || rowAct === category;
+            })
             .slice(0, limit);
 
     const distinctUsers = new Set(
