@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
@@ -13,6 +13,10 @@ function toKey(raw) {
     .replace(/^_+|_+$/g, "");
   if (cleaned === "to_field") return "to";
   return cleaned;
+}
+
+function getTemplateProjectId(tpl) {
+  return tpl?.project_id || tpl?.campaign_id || tpl?.projectId || "";
 }
 
 function normalizeSecondaryList(disp) {
@@ -92,6 +96,7 @@ export default function CampaignSettingsTab({
   forms = [],
   smsTemplates = [],
   emailTemplates = [],
+  whatsappTemplatesCount,
   canManageCampaign,
   onReloadAll,
   onNotify,
@@ -118,7 +123,17 @@ export default function CampaignSettingsTab({
 
   const [activeSection, setActiveSection] = useState("all");
   const [savingHidePhone, setSavingHidePhone] = useState(false);
+  const [whatsappCount, setWhatsappCount] = useState(
+    typeof whatsappTemplatesCount === "number" ? whatsappTemplatesCount : 0
+  );
 
+  useEffect(() => {
+    if (typeof whatsappTemplatesCount === "number") {
+      setWhatsappCount(whatsappTemplatesCount);
+    }
+  }, [whatsappTemplatesCount]);
+
+  const fetchedCallFieldsCampaignRef = useRef("");
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
   const resolvedCallFields = useMemo(() => {
     if (Array.isArray(incomingFields) && incomingFields.length > 0) return incomingFields;
@@ -127,13 +142,17 @@ export default function CampaignSettingsTab({
 
   useEffect(() => {
     let cancelled = false;
-    async function syncMissingCallFields() {
-      if (!currentCampaign?.id || !session?.access_token) return;
-      if (Array.isArray(incomingFields) && incomingFields.length > 0) return;
+    const cid = currentCampaign?.id ? String(currentCampaign.id) : "";
+    if (!cid || !session?.access_token) return;
+    if (Array.isArray(incomingFields) && incomingFields.length > 0) return;
+    if (fetchedCallFieldsCampaignRef.current === cid) return;
 
+    fetchedCallFieldsCampaignRef.current = cid;
+
+    async function syncMissingCallFields() {
       const params = new URLSearchParams({
-        campaign_id: currentCampaign.id,
-        project_id: currentCampaign.id,
+        campaign_id: cid,
+        project_id: cid,
       });
       if (profile?.role === "super_admin" && selectedTenantScope) {
         params.set("tenant_id", selectedTenantScope);
@@ -269,15 +288,27 @@ export default function CampaignSettingsTab({
   const [savingEmail, setSavingEmail] = useState(false);
 
   useEffect(() => {
-    if (Array.isArray(smsTemplates)) {
-      setLocalSmsTemplates(smsTemplates);
-    }
+    if (!Array.isArray(smsTemplates)) return;
+    setLocalSmsTemplates((prev) => {
+      if (smsTemplates.length === 0 && prev.length > 0) return prev;
+      const incomingIds = new Set(smsTemplates.map((t) => String(t?.id)));
+      const preservedLocal = prev.filter(
+        (t) => t?.id && !incomingIds.has(String(t.id)) && String(t.id).startsWith("sms-")
+      );
+      return [...preservedLocal, ...smsTemplates];
+    });
   }, [smsTemplates]);
 
   useEffect(() => {
-    if (Array.isArray(emailTemplates)) {
-      setLocalEmailTemplates(emailTemplates);
-    }
+    if (!Array.isArray(emailTemplates)) return;
+    setLocalEmailTemplates((prev) => {
+      if (emailTemplates.length === 0 && prev.length > 0) return prev;
+      const incomingIds = new Set(emailTemplates.map((t) => String(t?.id)));
+      const preservedLocal = prev.filter(
+        (t) => t?.id && !incomingIds.has(String(t.id)) && String(t.id).startsWith("email-")
+      );
+      return [...preservedLocal, ...emailTemplates];
+    });
   }, [emailTemplates]);
 
   useEffect(() => {
@@ -302,21 +333,19 @@ export default function CampaignSettingsTab({
   const campaignSmsTemplates = useMemo(() => {
     const list = Array.isArray(localSmsTemplates) ? localSmsTemplates : [];
     if (!currentCampaign?.id) return list;
-    const filtered = list.filter((t) => {
-      const pid = t?.project_id || t?.campaign_id || "";
+    return list.filter((t) => {
+      const pid = getTemplateProjectId(t);
       return !pid || String(pid) === String(currentCampaign.id);
     });
-    return filtered.length > 0 ? filtered : list.filter((t) => !t?.project_id && !t?.campaign_id);
   }, [localSmsTemplates, currentCampaign?.id]);
 
   const campaignEmailTemplates = useMemo(() => {
     const list = Array.isArray(localEmailTemplates) ? localEmailTemplates : [];
     if (!currentCampaign?.id) return list;
-    const filtered = list.filter((t) => {
-      const pid = t?.project_id || t?.campaign_id || "";
+    return list.filter((t) => {
+      const pid = getTemplateProjectId(t);
       return !pid || String(pid) === String(currentCampaign.id);
     });
-    return filtered.length > 0 ? filtered : list.filter((t) => !t?.project_id && !t?.campaign_id);
   }, [localEmailTemplates, currentCampaign?.id]);
 
   const mergeSampleMap = useMemo(() => {
@@ -342,6 +371,7 @@ export default function CampaignSettingsTab({
     disposition: dispositions.length,
     fields: resolvedCallFields.length,
     forms: forms.length,
+    whatsapp: whatsappCount,
     sms: campaignSmsTemplates.length,
     email: campaignEmailTemplates.length,
   };
@@ -1167,7 +1197,6 @@ export default function CampaignSettingsTab({
         is_active: true,
       });
       onNotify?.(`Saved SMS template "${cleanName}".`);
-      await onReloadAll?.();
     } finally {
       setSavingSms(false);
     }
@@ -1225,7 +1254,6 @@ export default function CampaignSettingsTab({
       syncSmsTemplatesState(nextList);
       setEditingSmsId(null);
       onNotify?.(`Updated SMS template "${updatedFields.name}".`);
-      await onReloadAll?.();
     } finally {
       setSavingSms(false);
     }
@@ -1258,7 +1286,6 @@ export default function CampaignSettingsTab({
     syncSmsTemplatesState(nextList);
     if (editingSmsId === tpl.id) setEditingSmsId(null);
     onNotify?.(`Deleted SMS template "${tpl.name}".`);
-    await onReloadAll?.();
   }
 
   // --- Email Templates CRUD (in Settings tab) ---
@@ -1322,7 +1349,6 @@ export default function CampaignSettingsTab({
         is_active: true,
       });
       onNotify?.(`Saved Email template "${cleanName}".`);
-      await onReloadAll?.();
     } finally {
       setSavingEmail(false);
     }
@@ -1385,7 +1411,6 @@ export default function CampaignSettingsTab({
       syncEmailTemplatesState(nextList);
       setEditingEmailId(null);
       onNotify?.(`Updated Email template "${updatedFields.name}".`);
-      await onReloadAll?.();
     } finally {
       setSavingEmail(false);
     }
@@ -1418,7 +1443,6 @@ export default function CampaignSettingsTab({
     syncEmailTemplatesState(nextList);
     if (editingEmailId === tpl.id) setEditingEmailId(null);
     onNotify?.(`Deleted Email template "${tpl.name}".`);
-    await onReloadAll?.();
   }
 
   const showDispositions = activeSection === "all" || activeSection === "disposition";
@@ -2827,6 +2851,12 @@ export default function CampaignSettingsTab({
             projectId={currentCampaign.id}
             customFields={resolvedCallFields}
             authHeaders={buildTemplateAuthHeaders()}
+            onTemplatesChange={(list) => {
+              if (Array.isArray(list)) setWhatsappCount(list.length);
+            }}
+            onTemplatesCountChange={(cnt) => {
+              if (typeof cnt === "number") setWhatsappCount(cnt);
+            }}
           />
         </div>
       )}
