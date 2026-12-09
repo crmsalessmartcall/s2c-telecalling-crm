@@ -6,6 +6,8 @@ import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
 import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
 import CampaignPendingCallsTab from "@/app/components/campaign/CampaignPendingCallsTab";
+import CampaignSmsTab from "@/app/components/campaign/CampaignSmsTab";
+import CampaignEmailTab from "@/app/components/campaign/CampaignEmailTab";
 import ProspectBrowseSection from "@/app/components/prospects/ProspectBrowseSection";
 
 const ARCHIVED_STATUSES = ["inactive", "archived", "closed", "completed", "disabled"];
@@ -104,6 +106,8 @@ export default function CampaignsSection({
   callFields = [],
   dispositions = [],
   forms = [],
+  smsTemplates = [],
+  emailTemplates = [],
   leads = [],
   callLogs = [],
   initialCallLead = null,
@@ -162,8 +166,22 @@ export default function CampaignsSection({
   const [localClonedCampaigns, setLocalClonedCampaigns] = useState([]);
   const [localMemberMap, setLocalMemberMap] = useState({});
   const [campaignConfigsById, setCampaignConfigsById] = useState({});
+  const [localSmsTemplates, setLocalSmsTemplates] = useState(
+    Array.isArray(smsTemplates) ? smsTemplates : []
+  );
+  const [localEmailTemplates, setLocalEmailTemplates] = useState(
+    Array.isArray(emailTemplates) ? emailTemplates : []
+  );
   const [localLeadPatches, setLocalLeadPatches] = useState({});
   const [localDeletedLeadIds, setLocalDeletedLeadIds] = useState([]);
+
+  useEffect(() => {
+    setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
+  }, [smsTemplates]);
+
+  useEffect(() => {
+    setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+  }, [emailTemplates]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -1305,6 +1323,8 @@ export default function CampaignsSection({
         { id: "members", label: "Members", count: assignedMemberIds.size },
         { id: "prospects", label: "Prospects", count: prospectTabCount },
         { id: "pending_calls", label: "Pending Calls", count: pendingCallLeads.length, badge: true },
+        { id: "sms", label: "SMS", count: localSmsTemplates.length },
+        { id: "email", label: "Email", count: localEmailTemplates.length },
       ];
 
   return (
@@ -1544,6 +1564,36 @@ export default function CampaignsSection({
           onNotify={onNotify}
           onPatchLeads={patchLeadsLocal}
           onDialLead={handleDialWithAutoAssign}
+        />
+      )}
+
+      {activeCampaignTab === "sms" && !isAgent && !isProvisioning && (
+        <CampaignSmsTab
+          session={session}
+          profile={profile}
+          campaign={activeCampaign}
+          selectedTenantScope={selectedTenantScope}
+          callFields={effectiveCampaignConfig.fields}
+          smsTemplates={localSmsTemplates}
+          canManageCampaign={canManageCampaign}
+          onTemplatesChange={setLocalSmsTemplates}
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
+        />
+      )}
+
+      {activeCampaignTab === "email" && !isAgent && !isProvisioning && (
+        <CampaignEmailTab
+          session={session}
+          profile={profile}
+          campaign={activeCampaign}
+          selectedTenantScope={selectedTenantScope}
+          callFields={effectiveCampaignConfig.fields}
+          emailTemplates={localEmailTemplates}
+          canManageCampaign={canManageCampaign}
+          onTemplatesChange={setLocalEmailTemplates}
+          onReloadAll={onReloadAll}
+          onNotify={onNotify}
         />
       )}
     </section>
