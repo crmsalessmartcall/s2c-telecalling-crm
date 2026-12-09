@@ -52,6 +52,8 @@ const FALLBACK_GLOBAL_DEFAULTS = {
       body: "Hello {{name}}, following up regarding your inquiry with {{campaign_name}}. Please let us know a convenient time to connect.",
     },
   ],
+  sms_templates: [],
+  email_templates: [],
   call_fields: [
     {
       field_key: "city",
@@ -131,6 +133,8 @@ export async function readGlobalCampaignDefaults(supabase) {
     dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
     forms: [...FALLBACK_GLOBAL_DEFAULTS.forms],
     whatsapp_templates: [...FALLBACK_GLOBAL_DEFAULTS.whatsapp_templates],
+    sms_templates: [...FALLBACK_GLOBAL_DEFAULTS.sms_templates],
+    email_templates: [...FALLBACK_GLOBAL_DEFAULTS.email_templates],
     call_fields: [...FALLBACK_GLOBAL_DEFAULTS.call_fields],
   };
 
@@ -157,6 +161,12 @@ export async function readGlobalCampaignDefaults(supabase) {
         if (Array.isArray(parsed.whatsapp_templates)) {
           defaults.whatsapp_templates = parsed.whatsapp_templates;
         }
+        if (Array.isArray(parsed.sms_templates)) {
+          defaults.sms_templates = parsed.sms_templates;
+        }
+        if (Array.isArray(parsed.email_templates)) {
+          defaults.email_templates = parsed.email_templates;
+        }
         if (Array.isArray(parsed.call_fields)) {
           defaults.call_fields = parsed.call_fields;
         }
@@ -180,6 +190,12 @@ async function writeGlobalCampaignDefaults(supabase, payload) {
     whatsapp_templates: Array.isArray(payload?.whatsapp_templates)
       ? payload.whatsapp_templates
       : FALLBACK_GLOBAL_DEFAULTS.whatsapp_templates,
+    sms_templates: Array.isArray(payload?.sms_templates)
+      ? payload.sms_templates
+      : FALLBACK_GLOBAL_DEFAULTS.sms_templates,
+    email_templates: Array.isArray(payload?.email_templates)
+      ? payload.email_templates
+      : FALLBACK_GLOBAL_DEFAULTS.email_templates,
     call_fields: Array.isArray(payload?.call_fields)
       ? payload.call_fields
       : FALLBACK_GLOBAL_DEFAULTS.call_fields,
@@ -262,6 +278,9 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
     body?.field?.tenant_id,
     body?.call_field?.tenant_id,
     body?.form?.tenant_id,
+    body?.sms_template?.tenant_id,
+    body?.template?.tenant_id,
+    body?.email_template?.tenant_id,
   ];
 
   for (const cand of candidates) {
@@ -331,12 +350,28 @@ function resolveKind(rawKind) {
   ) {
     return "field";
   }
+  if (
+    k === "sms" ||
+    k === "sms_template" ||
+    k === "sms_templates"
+  ) {
+    return "sms_template";
+  }
+  if (
+    k === "email" ||
+    k === "email_template" ||
+    k === "email_templates"
+  ) {
+    return "email_template";
+  }
   return "disposition";
 }
 
 function tableForKind(kind) {
   if (kind === "form") return "campaign_forms";
   if (kind === "field") return "call_fields";
+  if (kind === "sms_template") return "sms_templates";
+  if (kind === "email_template") return "email_templates";
   return "dispositions";
 }
 
@@ -362,6 +397,17 @@ const OPTIONAL_SCHEMA_COLS = [
   "key",
   "linked_dispositions",
   "fields",
+  "sender_id",
+  "dlt_template_id",
+  "template_id",
+  "status",
+  "body",
+  "content",
+  "message",
+  "subject",
+  "fallback_values",
+  "fallbacks",
+  "variables",
 ];
 
 async function safeInsertSingle(supabase, table, initialPayload) {
@@ -448,15 +494,19 @@ export async function GET(req) {
       searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
 
-    const [dispRes, fieldRes, formRes] = await Promise.all([
+    const [dispRes, fieldRes, formRes, smsRes, emailRes] = await Promise.all([
       queryByProjectOrCampaign(supabase, "dispositions", projectId),
       queryByProjectOrCampaign(supabase, "call_fields", projectId),
       queryByProjectOrCampaign(supabase, "campaign_forms", projectId),
+      queryByProjectOrCampaign(supabase, "sms_templates", projectId),
+      queryByProjectOrCampaign(supabase, "email_templates", projectId),
     ]);
 
     const dispositions = dispRes.error ? [] : dispRes.data || [];
     const call_fields = fieldRes.error ? [] : fieldRes.data || [];
     const forms = formRes.error ? [] : formRes.data || [];
+    const sms_templates = smsRes.error ? [] : smsRes.data || [];
+    const email_templates = emailRes.error ? [] : emailRes.data || [];
 
     return NextResponse.json({
       ok: true,
@@ -464,6 +514,8 @@ export async function GET(req) {
       call_fields,
       fields: call_fields,
       forms,
+      sms_templates,
+      email_templates,
     });
   } catch (err) {
     return NextResponse.json(
@@ -550,6 +602,54 @@ export async function POST(req) {
         fields: Array.isArray(fm?.fields) ? fm.fields : [],
       };
       if (isUuid(fm?.id)) payload.id = fm.id;
+    } else if (kind === "sms_template") {
+      const tpl = body?.sms_template || body?.template || body;
+      const templateBody = String(
+        tpl?.body ?? tpl?.content ?? tpl?.message ?? ""
+      ).trim();
+      const fallbacks =
+        tpl?.fallback_values && typeof tpl.fallback_values === "object"
+          ? tpl.fallback_values
+          : tpl?.fallbacks && typeof tpl.fallbacks === "object"
+          ? tpl.fallbacks
+          : {};
+      payload = {
+        name: String(tpl?.name || tpl?.template_name || "").trim(),
+        sender_id: String(tpl?.sender_id || tpl?.senderId || "").trim(),
+        dlt_template_id: String(
+          tpl?.dlt_template_id || tpl?.template_id || tpl?.dltTemplateId || ""
+        ).trim(),
+        template_id: String(
+          tpl?.dlt_template_id || tpl?.template_id || tpl?.dltTemplateId || ""
+        ).trim(),
+        status: String(tpl?.status || "Active").trim(),
+        body: templateBody,
+        content: templateBody,
+        fallback_values: fallbacks,
+        fallbacks,
+      };
+      if (isUuid(tpl?.id)) payload.id = tpl.id;
+    } else if (kind === "email_template") {
+      const tpl = body?.email_template || body?.template || body;
+      const templateBody = String(
+        tpl?.body ?? tpl?.content ?? tpl?.message ?? ""
+      ).trim();
+      const fallbacks =
+        tpl?.fallback_values && typeof tpl.fallback_values === "object"
+          ? tpl.fallback_values
+          : tpl?.fallbacks && typeof tpl.fallbacks === "object"
+          ? tpl.fallbacks
+          : {};
+      payload = {
+        name: String(tpl?.name || tpl?.template_name || "").trim(),
+        subject: String(tpl?.subject || "").trim(),
+        status: String(tpl?.status || "Active").trim(),
+        body: templateBody,
+        content: templateBody,
+        fallback_values: fallbacks,
+        fallbacks,
+      };
+      if (isUuid(tpl?.id)) payload.id = tpl.id;
     }
 
     if (projectId && isUuid(projectId)) {
@@ -582,7 +682,11 @@ export async function POST(req) {
           ? "disposition_added"
           : kind === "field"
           ? "campaign_field_added"
-          : "campaign_form_added",
+          : kind === "form"
+          ? "campaign_form_added"
+          : kind === "sms_template"
+          ? "sms_template_added"
+          : "email_template_added",
       entityType: kind,
       entityId: data?.id || null,
       entityName:
@@ -620,9 +724,15 @@ export async function PATCH(req) {
         body?.form_id ||
         body?.field_id ||
         body?.disposition_id ||
+        body?.template_id ||
+        body?.sms_template_id ||
+        body?.email_template_id ||
         body?.disposition?.id ||
         body?.field?.id ||
         body?.form?.id ||
+        body?.sms_template?.id ||
+        body?.email_template?.id ||
+        body?.template?.id ||
         ""
     ).trim();
 
@@ -675,6 +785,67 @@ export async function PATCH(req) {
           : {}),
         ...(fm?.fields !== undefined ? { fields: fm.fields } : {}),
       };
+    } else if (kind === "sms_template") {
+      const tpl = body?.sms_template || body?.template || body;
+      const nextName = tpl?.name ?? tpl?.template_name;
+      const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
+      const nextDlt = tpl?.dlt_template_id ?? tpl?.template_id ?? tpl?.dltTemplateId;
+      const nextFallbacks = tpl?.fallback_values ?? tpl?.fallbacks;
+      updates = {
+        ...(nextName !== undefined ? { name: String(nextName).trim() } : {}),
+        ...(tpl?.sender_id !== undefined || tpl?.senderId !== undefined
+          ? {
+              sender_id: String(tpl.sender_id ?? tpl.senderId ?? "").trim(),
+            }
+          : {}),
+        ...(nextDlt !== undefined
+          ? {
+              dlt_template_id: String(nextDlt || "").trim(),
+              template_id: String(nextDlt || "").trim(),
+            }
+          : {}),
+        ...(tpl?.status !== undefined
+          ? { status: String(tpl.status).trim() }
+          : {}),
+        ...(nextBody !== undefined
+          ? {
+              body: String(nextBody).trim(),
+              content: String(nextBody).trim(),
+            }
+          : {}),
+        ...(nextFallbacks !== undefined && typeof nextFallbacks === "object"
+          ? {
+              fallback_values: nextFallbacks,
+              fallbacks: nextFallbacks,
+            }
+          : {}),
+      };
+    } else if (kind === "email_template") {
+      const tpl = body?.email_template || body?.template || body;
+      const nextName = tpl?.name ?? tpl?.template_name;
+      const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
+      const nextFallbacks = tpl?.fallback_values ?? tpl?.fallbacks;
+      updates = {
+        ...(nextName !== undefined ? { name: String(nextName).trim() } : {}),
+        ...(tpl?.subject !== undefined
+          ? { subject: String(tpl.subject).trim() }
+          : {}),
+        ...(tpl?.status !== undefined
+          ? { status: String(tpl.status).trim() }
+          : {}),
+        ...(nextBody !== undefined
+          ? {
+              body: String(nextBody).trim(),
+              content: String(nextBody).trim(),
+            }
+          : {}),
+        ...(nextFallbacks !== undefined && typeof nextFallbacks === "object"
+          ? {
+              fallback_values: nextFallbacks,
+              fallbacks: nextFallbacks,
+            }
+          : {}),
+      };
     }
 
     const { data, error } = await safeUpdateSingle(supabase, table, id, updates);
@@ -706,7 +877,11 @@ export async function PATCH(req) {
           ? "disposition_updated"
           : kind === "field"
           ? "campaign_field_updated"
-          : "campaign_form_updated",
+          : kind === "form"
+          ? "campaign_form_updated"
+          : kind === "sms_template"
+          ? "sms_template_updated"
+          : "email_template_updated",
       entityType: kind,
       entityId: data?.id || id,
       entityName: data?.label || data?.name || id,
@@ -753,8 +928,12 @@ export async function DELETE(req) {
     const id = String(
       body?.id ||
         body?.form_id ||
+        body?.template_id ||
+        body?.sms_template_id ||
+        body?.email_template_id ||
         searchParams.get("id") ||
         searchParams.get("form_id") ||
+        searchParams.get("template_id") ||
         ""
     ).trim();
 
@@ -810,7 +989,11 @@ export async function DELETE(req) {
           ? "disposition_deleted"
           : kind === "field"
           ? "campaign_field_deleted"
-          : "campaign_form_deleted",
+          : kind === "form"
+          ? "campaign_form_deleted"
+          : kind === "sms_template"
+          ? "sms_template_deleted"
+          : "email_template_deleted",
       entityType: kind,
       entityId: id,
       entityName: existingRow?.label || existingRow?.name || id,
