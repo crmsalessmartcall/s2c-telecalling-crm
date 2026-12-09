@@ -2,7 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { WhatsAppActionButton } from "@/lib/whatsappHelper";
+import {
+  CallingChannelBar,
+  executeTelephonyCall,
+  MobilePhoneCallModal,
+} from "@/lib/commChannelHelper";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -219,9 +223,9 @@ export default function ProspectCallWorkspace({
   const [secondaryNumbers, setSecondaryNumbers] = useState([]);
   const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
-  const [actionChannel, setActionChannel] = useState("call");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
   const [callTargetPhone, setCallTargetPhone] = useState("");
+  const [mobileCallModalInfo, setMobileCallModalInfo] = useState(null);
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
@@ -391,7 +395,6 @@ export default function ProspectCallWorkspace({
     setSecondaryNumbers(secList);
     setAddingSecondaryPhone(false);
     setNewSecondaryPhoneInput("");
-    setActionChannel("call");
     setCallPlacedForLead(false);
     setCallTargetPhone(lead.phone || "");
     setCustomFieldEdits(nextFieldEdits);
@@ -463,7 +466,7 @@ export default function ProspectCallWorkspace({
     });
   }, [effectiveForms, selectedDisposition]);
 
-  const enrichedLeadForWhatsApp = useMemo(() => {
+  const enrichedLead = useMemo(() => {
     const existingCustom = getCustomFields(lead);
     const cleanedFormData = Object.fromEntries(
       Object.entries(dynamicFormValues || {}).filter(
@@ -505,14 +508,6 @@ export default function ProspectCallWorkspace({
     setCallTargetPhone(trimmed);
     setNewSecondaryPhoneInput("");
     setAddingSecondaryPhone(false);
-  }
-
-  function handlePlaceCall(phoneToDial) {
-    if (!lead || !phoneToDial) return;
-    setActionChannel("call");
-    setCallTargetPhone(phoneToDial);
-    setCallPlacedForLead(true);
-    onDialLead?.({ ...lead, phone: phoneToDial });
   }
 
   function applyQuickFollowUpOffset(hoursToAdd) {
@@ -685,6 +680,13 @@ export default function ProspectCallWorkspace({
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
+      <MobilePhoneCallModal
+        callInfo={mobileCallModalInfo}
+        hidePhoneNumbers={hidePhoneNumbers}
+        onClose={() => setMobileCallModalInfo(null)}
+        onNotify={onNotify}
+      />
+
       <div
         style={{
           padding: "12px 16px",
@@ -1217,26 +1219,9 @@ export default function ProspectCallWorkspace({
               gap: 8,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 13, color: "#0f172a" }}>Call / WhatsApp</strong>
-              <select
-                aria-label="Contact channel"
-                value={actionChannel}
-                onChange={(e) => setActionChannel(e.target.value)}
-                style={{
-                  padding: "3px 8px",
-                  borderRadius: 6,
-                  border: "1px solid #cbd5e1",
-                  background: "#ffffff",
-                  color: "#0f172a",
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
-              >
-                <option value="call">Option: Call</option>
-                <option value="whatsapp">Option: WhatsApp</option>
-              </select>
-            </div>
+            <strong style={{ fontSize: 13, color: "#0f172a" }}>
+              Call / SMS / WhatsApp / Email
+            </strong>
             <button
               type="button"
               onClick={() => setAddingSecondaryPhone((prev) => !prev)}
@@ -1304,52 +1289,35 @@ export default function ProspectCallWorkspace({
                       : primaryPhoneVal
                     : "No primary number"}
                 </span>
-                {primaryPhoneVal && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => handlePlaceCall(primaryPhoneVal)}
-                      style={{
-                        padding: "6px 14px",
-                        borderRadius: 6,
-                        border:
-                          actionChannel === "call"
-                            ? "1px solid #15803d"
-                            : "1px solid #86efac",
-                        background: actionChannel === "call" ? "#16a34a" : "#f0fdf4",
-                        color: actionChannel === "call" ? "#ffffff" : "#166534",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {callPlacedForLead && callTargetPhone === primaryPhoneVal
-                        ? `Dialing ${
-                            hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal
-                          } (Ready)`
-                        : `Call ${
-                            hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal
-                          }`}
-                    </button>
 
-                    <WhatsAppActionButton
-                      phone={primaryPhoneVal}
-                      lead={enrichedLeadForWhatsApp}
-                      campaign={campaign}
-                      agentName={agentDisplayName}
-                      disposition={selectedDisposition}
-                      secondaryDisposition={selectedSecondaryDisposition}
-                      followUpAt={followUpDateTime}
-                      remark={remark}
-                      templates={campaign?.whatsapp_templates || []}
-                      callFields={effectiveCallFields}
-                      forms={effectiveForms}
-                      variableDefaults={campaign?.whatsapp_variable_defaults || {}}
-                      hidePhoneNumbers={hidePhoneNumbers}
-                      onNotify={onNotify}
-                    />
-                  </>
+                <CallingChannelBar
+                  phone={primaryPhoneVal}
+                  email={enrichedLead?.email}
+                  lead={enrichedLead}
+                  campaign={campaign}
+                  profile={profile}
+                  agentName={agentDisplayName}
+                  disposition={selectedDisposition}
+                  secondaryDisposition={selectedSecondaryDisposition}
+                  followUpAt={followUpDateTime}
+                  remark={remark}
+                  callFields={effectiveCallFields}
+                  forms={effectiveForms}
+                  hidePhoneNumbers={hidePhoneNumbers}
+                  onDialLead={(dialPayload) => {
+                    setCallTargetPhone(dialPayload?.phone || primaryPhoneVal);
+                    setCallPlacedForLead(true);
+                    onDialLead?.(dialPayload);
+                  }}
+                  onNotify={onNotify}
+                />
+
+                {callPlacedForLead && callTargetPhone === primaryPhoneVal && (
+                  <span style={{ fontSize: 11.5, fontWeight: 700, color: "#047857" }}>
+                    Dialed {hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal} (Ready)
+                  </span>
                 )}
+
                 {canEditPrimaryPhone && (
                   <button
                     type="button"
@@ -1387,43 +1355,27 @@ export default function ProspectCallWorkspace({
                 {hidePhoneNumbers ? maskPhone(secNum) : secNum}{" "}
                 <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
               </span>
-              <button
-                type="button"
-                onClick={() => handlePlaceCall(secNum)}
-                style={{
-                  padding: "5px 12px",
-                  borderRadius: 6,
-                  border:
-                    actionChannel === "call"
-                      ? "1px solid #15803d"
-                      : "1px solid #86efac",
-                  background: actionChannel === "call" ? "#16a34a" : "#f0fdf4",
-                  color: actionChannel === "call" ? "#ffffff" : "#166534",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                {callPlacedForLead && callTargetPhone === secNum
-                  ? `Dialing ${hidePhoneNumbers ? maskPhone(secNum) : secNum} (Ready)`
-                  : `Call ${hidePhoneNumbers ? maskPhone(secNum) : secNum}`}
-              </button>
-              <WhatsAppActionButton
+              <CallingChannelBar
                 phone={secNum}
-                lead={enrichedLeadForWhatsApp}
+                email={enrichedLead?.email}
+                lead={enrichedLead}
                 campaign={campaign}
+                profile={profile}
                 agentName={agentDisplayName}
                 disposition={selectedDisposition}
                 secondaryDisposition={selectedSecondaryDisposition}
                 followUpAt={followUpDateTime}
                 remark={remark}
-                templates={campaign?.whatsapp_templates || []}
                 callFields={effectiveCallFields}
                 forms={effectiveForms}
-                variableDefaults={campaign?.whatsapp_variable_defaults || {}}
                 hidePhoneNumbers={hidePhoneNumbers}
-                onNotify={onNotify}
                 compact
+                onDialLead={(dialPayload) => {
+                  setCallTargetPhone(dialPayload?.phone || secNum);
+                  setCallPlacedForLead(true);
+                  onDialLead?.(dialPayload);
+                }}
+                onNotify={onNotify}
               />
             </div>
           ))}
