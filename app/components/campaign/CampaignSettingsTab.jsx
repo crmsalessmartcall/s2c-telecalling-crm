@@ -365,7 +365,7 @@ export default function CampaignSettingsTab({
     const effectiveTenantId =
       profile?.role === "super_admin" && selectedTenantScope
         ? selectedTenantScope
-        : profile?.tenant_id || "";
+        : profile?.tenant_id || currentCampaign?.tenant_id || "";
     return {
       ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
       ...(effectiveTenantId ? { "x-tenant-id": effectiveTenantId } : {}),
@@ -374,9 +374,11 @@ export default function CampaignSettingsTab({
   }
 
   function tenantPayloadExtra() {
-    return profile?.role === "super_admin" && selectedTenantScope
-      ? { tenant_id: selectedTenantScope }
-      : {};
+    const effectiveTenantId =
+      profile?.role === "super_admin" && selectedTenantScope
+        ? selectedTenantScope
+        : profile?.tenant_id || currentCampaign?.tenant_id || "";
+    return effectiveTenantId ? { tenant_id: effectiveTenantId } : {};
   }
 
   function syncSmsTemplatesState(nextList) {
@@ -1119,8 +1121,32 @@ export default function CampaignSettingsTab({
       const cleanDltId = smsForm.dlt_template_id.trim();
       const cleanBody = smsForm.body.trim();
 
-      let created = {
-        id: `sms-${Date.now()}`,
+      const res = await safeJsonFetch("/api/sms-templates", {
+        method: "POST",
+        headers: {
+          ...buildAuthHeaders(),
+          ...buildTemplateAuthHeaders(),
+        },
+        body: JSON.stringify({
+          name: cleanName,
+          sender_id: cleanSenderId || null,
+          dlt_template_id: cleanDltId || null,
+          body: cleanBody,
+          is_active: Boolean(smsForm.is_active),
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
+          ...tenantPayloadExtra(),
+        }),
+      });
+
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save SMS template to database.");
+        return;
+      }
+
+      const srvTpl = res.data?.template || res.data?.sms_template || res.data?.data;
+      const created = {
+        id: srvTpl?.id || `sms-${Date.now()}`,
         name: cleanName,
         sender_id: cleanSenderId,
         dlt_template_id: cleanDltId,
@@ -1129,31 +1155,8 @@ export default function CampaignSettingsTab({
         campaign_id: currentCampaign.id,
         project_id: currentCampaign.id,
         created_at: new Date().toISOString(),
+        ...(srvTpl || {}),
       };
-
-      if (session?.access_token) {
-        const res = await safeJsonFetch("/api/sms-templates", {
-          method: "POST",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            name: cleanName,
-            sender_id: cleanSenderId || null,
-            dlt_template_id: cleanDltId || null,
-            body: cleanBody,
-            is_active: Boolean(smsForm.is_active),
-            campaign_id: currentCampaign.id,
-            project_id: currentCampaign.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-        if (res.ok && (res.data?.template || res.data?.sms_template || res.data?.data)) {
-          const srvTpl = res.data.template || res.data.sms_template || res.data.data;
-          created = { ...created, ...srvTpl };
-        }
-      }
 
       syncSmsTemplatesState([created, ...(localSmsTemplates || [])]);
       setSmsForm({
@@ -1164,6 +1167,7 @@ export default function CampaignSettingsTab({
         is_active: true,
       });
       onNotify?.(`Saved SMS template "${cleanName}".`);
+      await onReloadAll?.();
     } finally {
       setSavingSms(false);
     }
@@ -1194,29 +1198,34 @@ export default function CampaignSettingsTab({
         is_active: Boolean(editingSmsForm.is_active),
       };
 
-      if (session?.access_token) {
-        await safeJsonFetch("/api/sms-templates", {
-          method: "PATCH",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            id: tpl.id,
-            ...updatedFields,
-            campaign_id: currentCampaign?.id,
-            project_id: currentCampaign?.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
+      const res = await safeJsonFetch("/api/sms-templates", {
+        method: "PATCH",
+        headers: {
+          ...buildAuthHeaders(),
+          ...buildTemplateAuthHeaders(),
+        },
+        body: JSON.stringify({
+          id: tpl.id,
+          ...updatedFields,
+          campaign_id: currentCampaign?.id,
+          project_id: currentCampaign?.id,
+          ...tenantPayloadExtra(),
+        }),
+      });
+
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to update SMS template in database.");
+        return;
       }
 
+      const srvTpl = res.data?.template || res.data?.sms_template || res.data?.data || {};
       const nextList = (localSmsTemplates || []).map((item) =>
-        item.id === tpl.id ? { ...item, ...updatedFields } : item
+        item.id === tpl.id ? { ...item, ...updatedFields, ...srvTpl } : item
       );
       syncSmsTemplatesState(nextList);
       setEditingSmsId(null);
       onNotify?.(`Updated SMS template "${updatedFields.name}".`);
+      await onReloadAll?.();
     } finally {
       setSavingSms(false);
     }
@@ -1230,22 +1239,26 @@ export default function CampaignSettingsTab({
         : window.confirm(`Delete SMS template "${tpl.name}"?`);
     if (!confirmed) return;
 
-    if (session?.access_token) {
-      const params = new URLSearchParams({ id: tpl.id });
-      if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      await safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
-        method: "DELETE",
-        headers: buildTemplateAuthHeaders(),
-      });
+    const params = new URLSearchParams({ id: tpl.id });
+    if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
+    if (profile?.role === "super_admin" && selectedTenantScope) {
+      params.set("tenant_id", selectedTenantScope);
+    }
+    const res = await safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
+      method: "DELETE",
+      headers: buildTemplateAuthHeaders(),
+    });
+
+    if (!res.ok) {
+      onNotify?.(res.data?.error || "Failed to delete SMS template from database.");
+      return;
     }
 
     const nextList = (localSmsTemplates || []).filter((item) => item.id !== tpl.id);
     syncSmsTemplatesState(nextList);
     if (editingSmsId === tpl.id) setEditingSmsId(null);
     onNotify?.(`Deleted SMS template "${tpl.name}".`);
+    await onReloadAll?.();
   }
 
   // --- Email Templates CRUD (in Settings tab) ---
@@ -1266,8 +1279,31 @@ export default function CampaignSettingsTab({
       const cleanSubject = emailForm.subject.trim();
       const cleanBody = emailForm.body.trim();
 
-      let created = {
-        id: `email-${Date.now()}`,
+      const res = await safeJsonFetch("/api/email-templates", {
+        method: "POST",
+        headers: {
+          ...buildAuthHeaders(),
+          ...buildTemplateAuthHeaders(),
+        },
+        body: JSON.stringify({
+          name: cleanName,
+          subject: cleanSubject,
+          body: cleanBody,
+          is_active: Boolean(emailForm.is_active),
+          campaign_id: currentCampaign.id,
+          project_id: currentCampaign.id,
+          ...tenantPayloadExtra(),
+        }),
+      });
+
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to save Email template to database.");
+        return;
+      }
+
+      const srvTpl = res.data?.template || res.data?.email_template || res.data?.data;
+      const created = {
+        id: srvTpl?.id || `email-${Date.now()}`,
         name: cleanName,
         subject: cleanSubject,
         body: cleanBody,
@@ -1275,30 +1311,8 @@ export default function CampaignSettingsTab({
         campaign_id: currentCampaign.id,
         project_id: currentCampaign.id,
         created_at: new Date().toISOString(),
+        ...(srvTpl || {}),
       };
-
-      if (session?.access_token) {
-        const res = await safeJsonFetch("/api/email-templates", {
-          method: "POST",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            name: cleanName,
-            subject: cleanSubject,
-            body: cleanBody,
-            is_active: Boolean(emailForm.is_active),
-            campaign_id: currentCampaign.id,
-            project_id: currentCampaign.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
-        if (res.ok && (res.data?.template || res.data?.email_template || res.data?.data)) {
-          const srvTpl = res.data.template || res.data.email_template || res.data.data;
-          created = { ...created, ...srvTpl };
-        }
-      }
 
       syncEmailTemplatesState([created, ...(localEmailTemplates || [])]);
       setEmailForm({
@@ -1308,6 +1322,7 @@ export default function CampaignSettingsTab({
         is_active: true,
       });
       onNotify?.(`Saved Email template "${cleanName}".`);
+      await onReloadAll?.();
     } finally {
       setSavingEmail(false);
     }
@@ -1343,29 +1358,34 @@ export default function CampaignSettingsTab({
         is_active: Boolean(editingEmailForm.is_active),
       };
 
-      if (session?.access_token) {
-        await safeJsonFetch("/api/email-templates", {
-          method: "PATCH",
-          headers: {
-            ...buildAuthHeaders(),
-            ...buildTemplateAuthHeaders(),
-          },
-          body: JSON.stringify({
-            id: tpl.id,
-            ...updatedFields,
-            campaign_id: currentCampaign?.id,
-            project_id: currentCampaign?.id,
-            ...tenantPayloadExtra(),
-          }),
-        });
+      const res = await safeJsonFetch("/api/email-templates", {
+        method: "PATCH",
+        headers: {
+          ...buildAuthHeaders(),
+          ...buildTemplateAuthHeaders(),
+        },
+        body: JSON.stringify({
+          id: tpl.id,
+          ...updatedFields,
+          campaign_id: currentCampaign?.id,
+          project_id: currentCampaign?.id,
+          ...tenantPayloadExtra(),
+        }),
+      });
+
+      if (!res.ok) {
+        onNotify?.(res.data?.error || "Failed to update Email template in database.");
+        return;
       }
 
+      const srvTpl = res.data?.template || res.data?.email_template || res.data?.data || {};
       const nextList = (localEmailTemplates || []).map((item) =>
-        item.id === tpl.id ? { ...item, ...updatedFields } : item
+        item.id === tpl.id ? { ...item, ...updatedFields, ...srvTpl } : item
       );
       syncEmailTemplatesState(nextList);
       setEditingEmailId(null);
       onNotify?.(`Updated Email template "${updatedFields.name}".`);
+      await onReloadAll?.();
     } finally {
       setSavingEmail(false);
     }
@@ -1379,22 +1399,26 @@ export default function CampaignSettingsTab({
         : window.confirm(`Delete Email template "${tpl.name}"?`);
     if (!confirmed) return;
 
-    if (session?.access_token) {
-      const params = new URLSearchParams({ id: tpl.id });
-      if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      await safeJsonFetch(`/api/email-templates?${params.toString()}`, {
-        method: "DELETE",
-        headers: buildTemplateAuthHeaders(),
-      });
+    const params = new URLSearchParams({ id: tpl.id });
+    if (currentCampaign?.id) params.set("project_id", currentCampaign.id);
+    if (profile?.role === "super_admin" && selectedTenantScope) {
+      params.set("tenant_id", selectedTenantScope);
+    }
+    const res = await safeJsonFetch(`/api/email-templates?${params.toString()}`, {
+      method: "DELETE",
+      headers: buildTemplateAuthHeaders(),
+    });
+
+    if (!res.ok) {
+      onNotify?.(res.data?.error || "Failed to delete Email template from database.");
+      return;
     }
 
     const nextList = (localEmailTemplates || []).filter((item) => item.id !== tpl.id);
     syncEmailTemplatesState(nextList);
     if (editingEmailId === tpl.id) setEditingEmailId(null);
     onNotify?.(`Deleted Email template "${tpl.name}".`);
+    await onReloadAll?.();
   }
 
   const showDispositions = activeSection === "all" || activeSection === "disposition";
@@ -2804,6 +2828,554 @@ export default function CampaignSettingsTab({
             customFields={resolvedCallFields}
             authHeaders={buildTemplateAuthHeaders()}
           />
+        </div>
+      )}
+
+      {/* SMS TEMPLATES SECTION */}
+      {showSms && currentCampaign?.id && (
+        <div
+          style={{
+            padding: 18,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+            display: "grid",
+            gap: 14,
+          }}
+        >
+          <div>
+            <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
+              SMS Templates ({campaignSmsTemplates.length})
+            </h4>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Use placeholders like {"{{customer_name}}"}, {"{{phone}}"}, or {"{{campaign_name}}"}.
+            </div>
+          </div>
+
+          {effectiveCanManage && (
+            <form onSubmit={handleAddSmsTemplate} style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  required
+                  placeholder="Template name *"
+                  value={smsForm.name}
+                  onChange={(e) => setSmsForm((f) => ({ ...f, name: e.target.value }))}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 180,
+                    fontSize: 13,
+                  }}
+                />
+                <input
+                  placeholder="Sender ID (optional)"
+                  value={smsForm.sender_id}
+                  onChange={(e) => setSmsForm((f) => ({ ...f, sender_id: e.target.value }))}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 150,
+                    fontSize: 13,
+                  }}
+                />
+                <input
+                  placeholder="DLT Template ID (optional)"
+                  value={smsForm.dlt_template_id}
+                  onChange={(e) =>
+                    setSmsForm((f) => ({ ...f, dlt_template_id: e.target.value }))
+                  }
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 180,
+                    fontSize: 13,
+                  }}
+                />
+                <label style={{ fontSize: 12.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={smsForm.is_active}
+                    onChange={(e) => setSmsForm((f) => ({ ...f, is_active: e.target.checked }))}
+                  />{" "}
+                  Active
+                </label>
+              </div>
+
+              <textarea
+                required
+                rows={3}
+                placeholder="SMS message body (e.g. Hi {{customer_name}}, thanks for speaking with us regarding {{campaign_name}}.) *"
+                value={smsForm.body}
+                onChange={(e) => setSmsForm((f) => ({ ...f, body: e.target.value }))}
+                style={{
+                  width: "100%",
+                  padding: "8px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 13,
+                  boxSizing: "border-box",
+                }}
+              />
+
+              {smsForm.body.trim() && (
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: 7,
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    fontSize: 12,
+                    color: "#334155",
+                  }}
+                >
+                  <strong>Sample Preview:</strong>{" "}
+                  {renderTemplatePreview(smsForm.body, mergeSampleMap)}
+                </div>
+              )}
+
+              <div>
+                <button
+                  type="submit"
+                  disabled={savingSms}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: 7,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 600,
+                    fontSize: 12.5,
+                    cursor: savingSms ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {savingSms ? "Saving..." : "+ Save SMS Template"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div style={{ display: "grid", gap: 10 }}>
+            {campaignSmsTemplates.map((tpl) => {
+              const isEditingThis = editingSmsId === tpl.id;
+              const bodyText = tpl.body || tpl.message || tpl.content || "";
+              return (
+                <div
+                  key={tpl.id}
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    background: "#f8fafc",
+                  }}
+                >
+                  {isEditingThis ? (
+                    <form onSubmit={(e) => handleSaveSmsEdit(e, tpl)} style={{ display: "grid", gap: 8 }}>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <input
+                          required
+                          value={editingSmsForm.name}
+                          onChange={(e) =>
+                            setEditingSmsForm((f) => ({ ...f, name: e.target.value }))
+                          }
+                          placeholder="Template name *"
+                          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
+                        <input
+                          value={editingSmsForm.sender_id}
+                          onChange={(e) =>
+                            setEditingSmsForm((f) => ({ ...f, sender_id: e.target.value }))
+                          }
+                          placeholder="Sender ID"
+                          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
+                        <input
+                          value={editingSmsForm.dlt_template_id}
+                          onChange={(e) =>
+                            setEditingSmsForm((f) => ({ ...f, dlt_template_id: e.target.value }))
+                          }
+                          placeholder="DLT Template ID"
+                          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
+                        <label style={{ fontSize: 12, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={editingSmsForm.is_active}
+                            onChange={(e) =>
+                              setEditingSmsForm((f) => ({ ...f, is_active: e.target.checked }))
+                            }
+                          />{" "}
+                          Active
+                        </label>
+                      </div>
+                      <textarea
+                        required
+                        rows={3}
+                        value={editingSmsForm.body}
+                        onChange={(e) =>
+                          setEditingSmsForm((f) => ({ ...f, body: e.target.value }))
+                        }
+                        style={{
+                          width: "100%",
+                          padding: "6px 9px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          boxSizing: "border-box",
+                        }}
+                      />
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="submit"
+                          disabled={savingSms}
+                          style={{ padding: "4px 10px", borderRadius: 6, cursor: "pointer" }}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingSmsId(null)}
+                          style={{ padding: "4px 10px", borderRadius: 6, cursor: "pointer" }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13.5, color: "#0f172a" }}>{tpl.name}</strong>
+                          <span style={{ fontSize: 11.5, color: "#475569" }}>
+                            {tpl.is_active === false ? "Inactive" : "Active"}
+                          </span>
+                          {(tpl.sender_id || tpl.dlt_template_id) && (
+                            <span style={{ fontSize: 11.5, color: "#64748b" }}>
+                              {tpl.sender_id ? `Sender: ${tpl.sender_id}` : ""}
+                              {tpl.sender_id && tpl.dlt_template_id ? " • " : ""}
+                              {tpl.dlt_template_id ? `DLT: ${tpl.dlt_template_id}` : ""}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "#334155", whiteSpace: "pre-wrap" }}>
+                          {bodyText}
+                        </div>
+                      </div>
+                      {effectiveCanManage && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => startEditSmsTemplate(tpl)}
+                            style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSmsTemplate(tpl)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#991b1b",
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {campaignSmsTemplates.length === 0 && (
+              <div style={{ fontSize: 12.5, color: "#64748b" }}>
+                No SMS templates configured for this campaign yet.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* EMAIL TEMPLATES SECTION */}
+      {showEmail && currentCampaign?.id && (
+        <div
+          style={{
+            padding: 18,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#ffffff",
+            display: "grid",
+            gap: 14,
+          }}
+        >
+          <div>
+            <h4 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" }}>
+              Email Templates ({campaignEmailTemplates.length})
+            </h4>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              Use placeholders like {"{{customer_name}}"}, {"{{email}}"}, or {"{{campaign_name}}"}.
+            </div>
+          </div>
+
+          {effectiveCanManage && (
+            <form onSubmit={handleAddEmailTemplate} style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  required
+                  placeholder="Template name *"
+                  value={emailForm.name}
+                  onChange={(e) => setEmailForm((f) => ({ ...f, name: e.target.value }))}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 180,
+                    fontSize: 13,
+                  }}
+                />
+                <input
+                  required
+                  placeholder="Email subject *"
+                  value={emailForm.subject}
+                  onChange={(e) => setEmailForm((f) => ({ ...f, subject: e.target.value }))}
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    border: "1px solid #cbd5e1",
+                    minWidth: 260,
+                    fontSize: 13,
+                  }}
+                />
+                <label style={{ fontSize: 12.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={emailForm.is_active}
+                    onChange={(e) => setEmailForm((f) => ({ ...f, is_active: e.target.checked }))}
+                  />{" "}
+                  Active
+                </label>
+              </div>
+
+              <textarea
+                required
+                rows={4}
+                placeholder="Email body *"
+                value={emailForm.body}
+                onChange={(e) => setEmailForm((f) => ({ ...f, body: e.target.value }))}
+                style={{
+                  width: "100%",
+                  padding: "8px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  fontSize: 13,
+                  boxSizing: "border-box",
+                }}
+              />
+
+              {(emailForm.subject.trim() || emailForm.body.trim()) && (
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: 7,
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    fontSize: 12,
+                    color: "#334155",
+                    display: "grid",
+                    gap: 4,
+                  }}
+                >
+                  <div>
+                    <strong>Subject Preview:</strong>{" "}
+                    {renderTemplatePreview(emailForm.subject, mergeSampleMap)}
+                  </div>
+                  <div>
+                    <strong>Body Preview:</strong>{" "}
+                    {renderTemplatePreview(emailForm.body, mergeSampleMap)}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <button
+                  type="submit"
+                  disabled={savingEmail}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: 7,
+                    border: "1px solid #1d4ed8",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    fontWeight: 600,
+                    fontSize: 12.5,
+                    cursor: savingEmail ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {savingEmail ? "Saving..." : "+ Save Email Template"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div style={{ display: "grid", gap: 10 }}>
+            {campaignEmailTemplates.map((tpl) => {
+              const isEditingThis = editingEmailId === tpl.id;
+              const bodyText = tpl.body || tpl.html || tpl.content || "";
+              return (
+                <div
+                  key={tpl.id}
+                  style={{
+                    padding: 12,
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    background: "#f8fafc",
+                  }}
+                >
+                  {isEditingThis ? (
+                    <form
+                      onSubmit={(e) => handleSaveEmailEdit(e, tpl)}
+                      style={{ display: "grid", gap: 8 }}
+                    >
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <input
+                          required
+                          value={editingEmailForm.name}
+                          onChange={(e) =>
+                            setEditingEmailForm((f) => ({ ...f, name: e.target.value }))
+                          }
+                          placeholder="Template name *"
+                          style={{ padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                        />
+                        <input
+                          required
+                          value={editingEmailForm.subject}
+                          onChange={(e) =>
+                            setEditingEmailForm((f) => ({ ...f, subject: e.target.value }))
+                          }
+                          placeholder="Subject *"
+                          style={{
+                            padding: "5px 8px",
+                            borderRadius: 6,
+                            border: "1px solid #cbd5e1",
+                            minWidth: 240,
+                          }}
+                        />
+                        <label style={{ fontSize: 12, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={editingEmailForm.is_active}
+                            onChange={(e) =>
+                              setEditingEmailForm((f) => ({ ...f, is_active: e.target.checked }))
+                            }
+                          />{" "}
+                          Active
+                        </label>
+                      </div>
+                      <textarea
+                        required
+                        rows={4}
+                        value={editingEmailForm.body}
+                        onChange={(e) =>
+                          setEditingEmailForm((f) => ({ ...f, body: e.target.value }))
+                        }
+                        style={{
+                          width: "100%",
+                          padding: "6px 9px",
+                          borderRadius: 6,
+                          border: "1px solid #cbd5e1",
+                          boxSizing: "border-box",
+                        }}
+                      />
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="submit"
+                          disabled={savingEmail}
+                          style={{ padding: "4px 10px", borderRadius: 6, cursor: "pointer" }}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingEmailId(null)}
+                          style={{ padding: "4px 10px", borderRadius: 6, cursor: "pointer" }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13.5, color: "#0f172a" }}>{tpl.name}</strong>
+                          <span style={{ fontSize: 11.5, color: "#475569" }}>
+                            {tpl.is_active === false ? "Inactive" : "Active"}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: "#1e293b" }}>
+                          Subject: {tpl.subject}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "#334155", whiteSpace: "pre-wrap" }}>
+                          {bodyText}
+                        </div>
+                      </div>
+                      {effectiveCanManage && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => startEditEmailTemplate(tpl)}
+                            style={{ padding: "4px 9px", borderRadius: 6, cursor: "pointer" }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEmailTemplate(tpl)}
+                            style={{
+                              padding: "4px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fecaca",
+                              background: "#fef2f2",
+                              color: "#991b1b",
+                              cursor: "pointer",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {campaignEmailTemplates.length === 0 && (
+              <div style={{ fontSize: 12.5, color: "#64748b" }}>
+                No Email templates configured for this campaign yet.
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
