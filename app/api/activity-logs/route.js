@@ -31,6 +31,48 @@ function normalizeCategory(raw) {
   return val;
 }
 
+function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
+  const existingSessionIds = new Set(
+    (existingLogs || [])
+      .map((row) => String(row?.details?.session_id || row?.entity_id || "").trim())
+      .filter(Boolean)
+  );
+
+  const synthetic = [];
+  for (const sess of inactivityRows || []) {
+    const sessId = String(sess?.id || "").trim();
+    if (sessId && existingSessionIds.has(sessId)) continue;
+
+    const uid = String(sess?.user_id || "").trim();
+    const userInfo = profileMap.get(uid) || {};
+    const actorName = userInfo.full_name || userInfo.email || uid || "User";
+    const actorEmail = userInfo.email || "";
+    const actorRole = sess?.role || userInfo.role || "user";
+    const createdAt = sess?.ended_at || sess?.last_seen_at || new Date().toISOString();
+
+    synthetic.push({
+      id: `session-inactivity-${sessId || `${uid}-${createdAt}`}`,
+      tenant_id: sess?.tenant_id || null,
+      category: "session",
+      action: "forced_inactivity_logout",
+      actor_id: uid || null,
+      actor_name: actorName,
+      actor_email: actorEmail,
+      actor_role: actorRole,
+      entity_id: sessId || uid || null,
+      entity_name: actorName,
+      details: {
+        session_id: sessId || undefined,
+        logout_reason: sess?.logout_reason || "inactivity",
+        status: sess?.status || "inactivity_logout",
+        device: sess?.device_info || undefined,
+      },
+      created_at: createdAt,
+    });
+  }
+  return synthetic;
+}
+
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
@@ -98,7 +140,9 @@ export async function GET(req) {
 
     let inactivityQuery = supabase
       .from("user_session_logs")
-      .select("id, user_id, tenant_id, status, logout_reason, ended_at")
+      .select(
+        "id, user_id, tenant_id, role, device_info, status, logout_reason, last_seen_at, ended_at"
+      )
       .or("logout_reason.eq.inactivity,status.eq.inactivity_logout")
       .order("ended_at", { ascending: false })
       .limit(200);
@@ -119,17 +163,54 @@ export async function GET(req) {
       );
     }
 
-    const allLogs = Array.isArray(actRes.data) ? actRes.data : [];
+    const baseLogs = Array.isArray(actRes.data) ? actRes.data : [];
+    const inactivityRows = Array.isArray(sessRes.data) ? sessRes.data : [];
+
+    const userIds = Array.from(
+      new Set(
+        inactivityRows
+          .map((r) => String(r?.user_id || "").trim())
+          .filter(Boolean)
+      )
+    );
+
+    const profileMap = new Map();
+    if (userIds.length > 0) {
+      const { data: profilesData } = await supabase
+        .from("profiles")
+        .select("id, full_name, email, role")
+        .in("id", userIds);
+
+      for (const p of profilesData || []) {
+        if (p?.id) {
+          profileMap.set(String(p.id), p);
+        }
+      }
+    }
+
+    const syntheticSessionLogs = buildInactivityLogEntries(
+      inactivityRows,
+      baseLogs,
+      profileMap
+    );
+
+    const combinedLogs = [...baseLogs, ...syntheticSessionLogs].sort(
+      (a, b) =>
+        new Date(b?.created_at || 0).getTime() -
+        new Date(a?.created_at || 0).getTime()
+    );
+
     const filteredLogs =
       category === "all"
-        ? allLogs
-        : allLogs.filter(
-            (row) => normalizeCategory(row?.category) === category
-          );
+        ? combinedLogs.slice(0, limit)
+        : combinedLogs
+            .filter((row) => normalizeCategory(row?.category) === category)
+            .slice(0, limit);
 
-    const inactivityRows = Array.isArray(sessRes.data) ? sessRes.data : [];
     const distinctUsers = new Set(
-      inactivityRows.map((r) => String(r?.user_id || "").trim()).filter(Boolean)
+      inactivityRows
+        .map((r) => String(r?.user_id || "").trim())
+        .filter(Boolean)
     );
 
     return NextResponse.json({
