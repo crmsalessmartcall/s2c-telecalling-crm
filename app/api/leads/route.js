@@ -42,6 +42,17 @@ const STD_KEYS = new Set([
   "custom_fields",
 ]);
 
+const ID_CHUNK_SIZE = 100;
+
+function chunkArray(items, size = ID_CHUNK_SIZE) {
+  const list = Array.isArray(items) ? items : [];
+  const chunks = [];
+  for (let i = 0; i < list.length; i += size) {
+    chunks.push(list.slice(i, i + size));
+  }
+  return chunks;
+}
+
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
@@ -546,21 +557,26 @@ export async function PATCH(req) {
       );
     }
 
-    let query = supabase.from("leads").update(patch).in("id", targetIds);
-    if (tenantId) {
-      query = query.eq("tenant_id", tenantId);
-    }
-
-    const { data, error } = await query.select("*");
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    const updatedRows = [];
+    for (const idChunk of chunkArray(targetIds)) {
+      let query = supabase.from("leads").update(patch).in("id", idChunk);
+      if (tenantId) {
+        query = query.eq("tenant_id", tenantId);
+      }
+      const { data, error } = await query.select("*");
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+      if (Array.isArray(data)) {
+        updatedRows.push(...data);
+      }
     }
 
     return NextResponse.json({
       ok: true,
-      updated_count: Array.isArray(data) ? data.length : 0,
-      leads: data || [],
-      lead: Array.isArray(data) && data.length === 1 ? data[0] : undefined,
+      updated_count: updatedRows.length,
+      leads: updatedRows,
+      lead: updatedRows.length === 1 ? updatedRows[0] : undefined,
     });
   } catch (err) {
     return NextResponse.json(
@@ -625,34 +641,42 @@ export async function DELETE(req) {
       );
     }
 
-    let previewQuery = supabase
-      .from("leads")
-      .select("id, name, phone, project_id, tenant_id")
-      .in("id", targetIds);
-    if (tenantId) {
-      previewQuery = previewQuery.eq("tenant_id", tenantId);
+    const toDeleteRows = [];
+    for (const idChunk of chunkArray(targetIds)) {
+      let previewQuery = supabase
+        .from("leads")
+        .select("id, name, phone, project_id, tenant_id")
+        .in("id", idChunk);
+      if (tenantId) {
+        previewQuery = previewQuery.eq("tenant_id", tenantId);
+      }
+      const { data: chunkRows = [], error: previewErr } = await previewQuery;
+      if (previewErr) {
+        return NextResponse.json({ error: previewErr.message }, { status: 400 });
+      }
+      if (Array.isArray(chunkRows)) {
+        toDeleteRows.push(...chunkRows);
+      }
     }
-    const { data: toDeleteRows = [] } = await previewQuery;
 
-    if (!tenantId && Array.isArray(toDeleteRows) && toDeleteRows[0]?.tenant_id) {
+    if (!tenantId && toDeleteRows[0]?.tenant_id) {
       tenantId = toDeleteRows[0].tenant_id;
     }
 
-    let query = supabase.from("leads").delete().in("id", targetIds);
-    if (tenantId) {
-      query = query.eq("tenant_id", tenantId);
-    }
-
-    const { error } = await query;
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    for (const idChunk of chunkArray(targetIds)) {
+      let query = supabase.from("leads").delete().in("id", idChunk);
+      if (tenantId) {
+        query = query.eq("tenant_id", tenantId);
+      }
+      const { error } = await query;
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
     }
 
     const deletedCount =
-      Array.isArray(toDeleteRows) && toDeleteRows.length > 0
-        ? toDeleteRows.length
-        : targetIds.length;
-    const sampleNames = (toDeleteRows || [])
+      toDeleteRows.length > 0 ? toDeleteRows.length : targetIds.length;
+    const sampleNames = toDeleteRows
       .slice(0, 3)
       .map((r) => r?.name || r?.phone || r?.id)
       .filter(Boolean);
@@ -675,7 +699,7 @@ export async function DELETE(req) {
       },
     });
 
-    return NextResponse.json({ ok: true, deleted_count: targetIds.length });
+    return NextResponse.json({ ok: true, deleted_count: deletedCount });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to delete leads." },
