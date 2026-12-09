@@ -447,7 +447,7 @@ export async function PATCH(req) {
     const isTenantAdminUser = role === "tenant_admin";
 
     const body = await req.json().catch(() => ({}));
-    const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
+    let tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
 
     const targetIds =
       Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
@@ -570,6 +570,35 @@ export async function PATCH(req) {
       if (Array.isArray(data)) {
         updatedRows.push(...data);
       }
+    }
+
+    if (updatedRows.length > 0) {
+      const effectiveTenantId =
+        tenantId || updatedRows[0]?.tenant_id || profile?.tenant_id || null;
+      const updatedCount = updatedRows.length;
+      const sampleNames = updatedRows
+        .slice(0, 3)
+        .map((r) => r?.name || r?.phone || r?.id)
+        .filter(Boolean);
+
+      await recordAdminActivity({
+        supabaseClient: supabase,
+        tenantId: effectiveTenantId,
+        actor: profile,
+        category: "leads",
+        action: "lead_updated",
+        entityType: updatedCount === 1 ? "lead" : "leads",
+        entityId: updatedCount === 1 ? String(updatedRows[0].id) : null,
+        entityName:
+          sampleNames.length > 0
+            ? `${updatedCount} lead(s): ${sampleNames.join(", ")}`
+            : `${updatedCount} lead(s)`,
+        details: {
+          updated_count: updatedCount,
+          updated_fields: Object.keys(patch),
+          lead_ids: updatedRows.slice(0, 20).map((r) => r.id),
+        },
+      });
     }
 
     return NextResponse.json({
