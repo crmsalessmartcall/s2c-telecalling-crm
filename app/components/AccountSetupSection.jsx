@@ -43,8 +43,9 @@ export default function AccountSetupSection({
   onReload,
   onNotify,
 }) {
-  const isAdmin = ADMIN_ROLES.has(profile?.role);
-  const isSuperAdmin = profile?.role === "super_admin";
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const isAdmin = ADMIN_ROLES.has(normalizedRole);
+  const isSuperAdmin = normalizedRole === "super_admin";
   const isGlobalStaff = isGlobalStaffProfile(profile);
   const isAuditViewer = isSuperAdmin || isGlobalStaff;
   const isCustomerView = !isAuditViewer;
@@ -57,7 +58,7 @@ export default function AccountSetupSection({
   const canManageInactivity =
     isSuperAdmin ||
     isGlobalStaff ||
-    ["tenant_admin", "admin"].includes(String(profile?.role || "").toLowerCase());
+    ["tenant_admin", "admin"].includes(normalizedRole);
 
   const visibleSubTabs = useMemo(() => {
     if (isSuperAdmin) {
@@ -81,7 +82,7 @@ export default function AccountSetupSection({
       if (canViewLicenses) {
         tabs.push({ id: "license_history", label: "License History" });
       }
-      if (canApprovePayments || profile?.role === "billing") {
+      if (canApprovePayments || normalizedRole === "billing") {
         tabs.push({ id: "payment", label: "Payment (All Tenants)" });
       }
       tabs.push({ id: "activity_tracker", label: "Activity Tracker" });
@@ -102,7 +103,7 @@ export default function AccountSetupSection({
     canViewTenants,
     canViewLicenses,
     canApprovePayments,
-    profile?.role,
+    normalizedRole,
   ]);
 
   const [activeSubTab, setActiveSubTab] = useState(
@@ -117,11 +118,21 @@ export default function AccountSetupSection({
   const [kycSubmissions, setKycSubmissions] = useState([]);
   const [kycLoading, setKycLoading] = useState(false);
 
-  // Configurable Inactivity Timeout state
+  const effectiveTenantId = useMemo(() => {
+    if (isAuditViewer) {
+      return selectedTenantScope || profile?.tenant_id || "";
+    }
+    return profile?.tenant_id || selectedTenantScope || "";
+  }, [isAuditViewer, selectedTenantScope, profile?.tenant_id]);
+
   const activeTenantObj = useMemo(() => {
-    const tid = selectedTenantScope || profile?.tenant_id || "";
-    return (tenants || []).find((t) => String(t.id) === String(tid)) || null;
-  }, [tenants, selectedTenantScope, profile?.tenant_id]);
+    if (!effectiveTenantId) return null;
+    return (
+      (tenants || []).find(
+        (t) => String(t.id) === String(effectiveTenantId)
+      ) || null
+    );
+  }, [tenants, effectiveTenantId]);
 
   const [tenantTimeoutMins, setTenantTimeoutMins] = useState(15);
   const [selectedUserIdForTimeout, setSelectedUserIdForTimeout] = useState("");
@@ -132,6 +143,7 @@ export default function AccountSetupSection({
   const [activityLogs, setActivityLogs] = useState([]);
   const [activityCategory, setActivityCategory] = useState("all");
   const [activityLoading, setActivityLoading] = useState(false);
+  const [activityError, setActivityError] = useState("");
   const [inactivityStats, setInactivityStats] = useState({
     total_forced_logouts: 0,
     unique_users_logged_out: 0,
@@ -146,7 +158,10 @@ export default function AccountSetupSection({
     if (TIMEOUT_OPTIONS.includes(initialMins)) {
       setTenantTimeoutMins(initialMins);
     }
-  }, [activeTenantObj?.inactivity_timeout_minutes, profile?.inactivity_timeout_minutes]);
+  }, [
+    activeTenantObj?.inactivity_timeout_minutes,
+    profile?.inactivity_timeout_minutes,
+  ]);
 
   const tenantScopedUsers = useMemo(
     () =>
@@ -166,7 +181,7 @@ export default function AccountSetupSection({
   }, [selectedUserIdForTimeout, tenantScopedUsers]);
 
   const kycTenantId = !isGlobalStaff
-    ? selectedTenantScope || profile?.tenant_id || ""
+    ? profile?.tenant_id || selectedTenantScope || ""
     : "";
 
   useEffect(() => {
@@ -232,46 +247,73 @@ export default function AccountSetupSection({
   const loadActivityLogs = useCallback(async () => {
     if (!session?.access_token || !isAdmin) return;
     setActivityLoading(true);
+    setActivityError("");
     try {
       const params = new URLSearchParams();
-      params.set("category", activityCategory);
+      params.set("category", activityCategory || "all");
       params.set("limit", "150");
-      const effectiveTenant = selectedTenantScope || profile?.tenant_id || "";
-      if (effectiveTenant) {
-        params.set("tenant_id", effectiveTenant);
+      if (effectiveTenantId) {
+        params.set("tenant_id", String(effectiveTenantId));
       }
+      params.set("t", String(Date.now()));
+
       const res = await safeJsonFetch(`/api/activity-logs?${params.toString()}`, {
         cache: "no-store",
         headers: { Authorization: `Bearer ${session.access_token}` },
       });
-      if (res.ok) {
-        setActivityLogs(Array.isArray(res.data?.logs) ? res.data.logs : []);
-        if (res.data?.inactivity_stats) {
-          setInactivityStats(res.data.inactivity_stats);
-        }
+
+      if (!res.ok) {
+        setActivityError(
+          res.data?.error || `Failed to load activity logs (${res.status}).`
+        );
+        return;
       }
+
+      const rawLogs = Array.isArray(res.data?.logs) ? res.data.logs : [];
+      const filteredLogs =
+        activityCategory && activityCategory !== "all"
+          ? rawLogs.filter(
+              (item) =>
+                String(item?.category || "")
+                  .trim()
+                  .toLowerCase() === String(activityCategory).toLowerCase()
+            )
+          : rawLogs;
+
+      setActivityLogs(filteredLogs);
+      if (res.data?.inactivity_stats) {
+        setInactivityStats(res.data.inactivity_stats);
+      }
+    } catch (err) {
+      setActivityError(err?.message || "Failed to load activity logs.");
     } finally {
       setActivityLoading(false);
     }
-  }, [
-    session?.access_token,
-    isAdmin,
-    activityCategory,
-    selectedTenantScope,
-    profile?.tenant_id,
-  ]);
+  }, [session?.access_token, isAdmin, activityCategory, effectiveTenantId]);
 
   useEffect(() => {
+    if (!session?.access_token || !isAdmin) return;
     if (activeSubTab === "kyc" || isAuditViewer) {
       loadKyc();
     }
     if (isAuditViewer) {
       loadBillingAlerts();
     }
-    if (activeSubTab === "activity_tracker" || activeSubTab === "user_config") {
+    if (
+      activeSubTab === "activity_tracker" ||
+      activeSubTab === "user_config"
+    ) {
       loadActivityLogs();
     }
-  }, [activeSubTab, isAuditViewer, loadKyc, loadBillingAlerts, loadActivityLogs]);
+  }, [
+    session?.access_token,
+    isAdmin,
+    activeSubTab,
+    isAuditViewer,
+    loadKyc,
+    loadBillingAlerts,
+    loadActivityLogs,
+  ]);
 
   async function handleSaveTenantTimeout() {
     if (!session?.access_token || savingTimeout) return;
@@ -285,12 +327,14 @@ export default function AccountSetupSection({
         },
         body: JSON.stringify({
           scope: "tenant",
-          tenant_id: selectedTenantScope || profile?.tenant_id || "",
+          tenant_id: effectiveTenantId,
           inactivity_timeout_minutes: Number(tenantTimeoutMins),
         }),
       });
       if (!res.ok) {
-        onNotify?.(res.data?.error || "Failed to save default inactivity timeout.");
+        onNotify?.(
+          res.data?.error || "Failed to save default inactivity timeout."
+        );
         return;
       }
       onNotify?.(
@@ -303,7 +347,8 @@ export default function AccountSetupSection({
   }
 
   async function handleSaveUserTimeout() {
-    if (!session?.access_token || !selectedUserIdForTimeout || savingTimeout) return;
+    if (!session?.access_token || !selectedUserIdForTimeout || savingTimeout)
+      return;
     setSavingTimeout(true);
     try {
       const res = await safeJsonFetch("/api/settings/inactivity", {
@@ -322,7 +367,9 @@ export default function AccountSetupSection({
         }),
       });
       if (!res.ok) {
-        onNotify?.(res.data?.error || "Failed to save user inactivity timeout.");
+        onNotify?.(
+          res.data?.error || "Failed to save user inactivity timeout."
+        );
         return;
       }
       onNotify?.(
@@ -477,9 +524,9 @@ export default function AccountSetupSection({
                 ? "Super Admin — Tenants & Licenses, Global Settings (New Campaigns), Global Staff & Access Control, Tenant User Configuration, Activity Tracker, License History, Payment, and KYC."
                 : isGlobalStaff
                 ? `Global ${
-                    profile?.role === "noc"
+                    normalizedRole === "noc"
                       ? "NOC (Support Team)"
-                      : profile?.role?.toUpperCase()
+                      : normalizedRole.toUpperCase()
                   } — All-tenant global scope with configured page & capability access.`
                 : "Tenant Admin — User Configuration, Activity Tracker, License History, Payment, and KYC."}
             </p>
@@ -613,8 +660,16 @@ export default function AccountSetupSection({
                   <h3 style={{ margin: 0, fontSize: 15, color: "#0f172a" }}>
                     ⏳ Inactivity Auto-Logout Settings (All Roles)
                   </h3>
-                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
-                    Logs out inactive users (Agent, TL, Supervisor, Admin) after the configured idle time. Reports Large Screen Keep-Alive pauses timeout for Supervisor, TL &amp; Admin.
+                  <p
+                    style={{
+                      margin: "2px 0 0",
+                      fontSize: 12,
+                      color: "#64748b",
+                    }}
+                  >
+                    Logs out inactive users (Agent, TL, Supervisor, Admin) after
+                    the configured idle time. Reports Large Screen Keep-Alive
+                    pauses timeout for Supervisor, TL &amp; Admin.
                   </p>
                 </div>
                 <span
@@ -628,7 +683,8 @@ export default function AccountSetupSection({
                     fontWeight: 700,
                   }}
                 >
-                  Forced Inactivity Logouts: {inactivityStats.total_forced_logouts} (
+                  Forced Inactivity Logouts:{" "}
+                  {inactivityStats.total_forced_logouts} (
                   {inactivityStats.unique_users_logged_out} users)
                 </span>
               </div>
@@ -656,7 +712,9 @@ export default function AccountSetupSection({
                   <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                     <select
                       value={tenantTimeoutMins}
-                      onChange={(e) => setTenantTimeoutMins(Number(e.target.value))}
+                      onChange={(e) =>
+                        setTenantTimeoutMins(Number(e.target.value))
+                      }
                       style={{
                         padding: "7px 10px",
                         borderRadius: 7,
@@ -705,7 +763,14 @@ export default function AccountSetupSection({
                   <strong style={{ fontSize: 13 }}>
                     2. Individual User Override (Optional)
                   </strong>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                    }}
+                  >
                     <select
                       value={selectedUserIdForTimeout}
                       onChange={(e) => {
@@ -818,12 +883,23 @@ export default function AccountSetupSection({
               <h3 style={{ margin: 0, fontSize: 16, color: "#0f172a" }}>
                 📋 Admin Activity Tracker
               </h3>
-              <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
-                Tracks campaign creation/archive/deletion, lead uploads/deletes, disposition changes, timeout settings, and forced inactivity logouts.
+              <p
+                style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}
+              >
+                Tracks campaign creation/archive/deletion, lead uploads/deletes,
+                disposition changes, timeout settings, and forced inactivity
+                logouts.
               </p>
             </div>
 
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div
+              style={{
+                display: "flex",
+                gap: 8,
+                flexWrap: "wrap",
+                alignItems: "center",
+              }}
+            >
               <select
                 value={activityCategory}
                 onChange={(e) => setActivityCategory(e.target.value)}
@@ -918,8 +994,24 @@ export default function AccountSetupSection({
             </div>
           </div>
 
-          {activityLoading ? (
-            <div style={{ fontSize: 13, color: "#64748b" }}>Loading activity logs...</div>
+          {activityError ? (
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 8,
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                fontSize: 13,
+                color: "#991b1b",
+                fontWeight: 600,
+              }}
+            >
+              {activityError}
+            </div>
+          ) : activityLoading ? (
+            <div style={{ fontSize: 13, color: "#64748b" }}>
+              Loading activity logs...
+            </div>
           ) : activityLogs.length === 0 ? (
             <div
               style={{
@@ -944,22 +1036,52 @@ export default function AccountSetupSection({
               >
                 <thead>
                   <tr style={{ background: "#f8fafc", textAlign: "left" }}>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Time
                     </th>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Who (Actor)
                     </th>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Role
                     </th>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Action
                     </th>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Item / Target
                     </th>
-                    <th style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
+                    <th
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid #e2e8f0",
+                      }}
+                    >
                       Details
                     </th>
                   </tr>
@@ -967,24 +1089,59 @@ export default function AccountSetupSection({
                 <tbody>
                   {activityLogs.map((log) => (
                     <tr key={log.id}>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", whiteSpace: "nowrap" }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
                         {log.created_at
                           ? new Date(log.created_at).toLocaleString()
                           : "-"}
                       </td>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", fontWeight: 600 }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                          fontWeight: 600,
+                        }}
+                      >
                         {log.actor_name || log.actor_email || "-"}
                       </td>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9" }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                        }}
+                      >
                         {log.actor_role || "-"}
                       </td>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", fontWeight: 700, color: "#1e3a8a" }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                          fontWeight: 700,
+                          color: "#1e3a8a",
+                        }}
+                      >
                         {String(log.action || "").replace(/_/g, " ")}
                       </td>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9" }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                        }}
+                      >
                         {log.entity_name || log.entity_id || "-"}
                       </td>
-                      <td style={{ padding: "8px 10px", borderBottom: "1px solid #f1f5f9", color: "#475569" }}>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          borderBottom: "1px solid #f1f5f9",
+                          color: "#475569",
+                        }}
+                      >
                         {log.details && Object.keys(log.details).length > 0
                           ? Object.entries(log.details)
                               .map(([k, v]) => `${k}: ${v}`)
