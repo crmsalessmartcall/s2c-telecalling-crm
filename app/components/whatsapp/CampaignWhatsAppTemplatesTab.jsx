@@ -43,10 +43,30 @@ export default function CampaignWhatsAppTemplatesTab({
   }));
 
   const bodyTextareaRef = useRef(null);
+  const authHeadersRef = useRef(authHeaders);
+  const onTemplatesChangeRef = useRef(onTemplatesChange);
+  const onSaveCampaignDefaultsRef = useRef(onSaveCampaignDefaults);
+  const hydratedDefaultsProjectRef = useRef("");
+
+  useEffect(() => {
+    authHeadersRef.current = authHeaders || {};
+  }, [authHeaders]);
+
+  useEffect(() => {
+    onTemplatesChangeRef.current = onTemplatesChange;
+  }, [onTemplatesChange]);
+
+  useEffect(() => {
+    onSaveCampaignDefaultsRef.current = onSaveCampaignDefaults;
+  }, [onSaveCampaignDefaults]);
 
   const notify = useCallback((type, message) => {
     setNotice({ type, message });
   }, []);
+
+  const campaignId = campaign?.id || "";
+  const campaignName = campaign?.name || "";
+  const campaignDefaults = campaign?.whatsapp_variable_defaults;
 
   const effectiveCampaign = useMemo(() => {
     if (campaign && typeof campaign === "object") {
@@ -59,16 +79,17 @@ export default function CampaignWhatsAppTemplatesTab({
   }, [campaign, projectId]);
 
   useEffect(() => {
-    if (
-      campaign?.whatsapp_variable_defaults &&
-      typeof campaign.whatsapp_variable_defaults === "object"
-    ) {
+    const key = String(projectId || campaignId || "");
+    if (!key) return;
+    if (hydratedDefaultsProjectRef.current === key) return;
+    if (campaignDefaults && typeof campaignDefaults === "object") {
+      hydratedDefaultsProjectRef.current = key;
       setVariableDefaults((prev) => ({
-        ...campaign.whatsapp_variable_defaults,
+        ...campaignDefaults,
         ...prev,
       }));
     }
-  }, [campaign?.id, campaign?.whatsapp_variable_defaults]);
+  }, [projectId, campaignId, campaignDefaults]);
 
   useEffect(() => {
     if (!projectId) {
@@ -77,17 +98,22 @@ export default function CampaignWhatsAppTemplatesTab({
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const headers = { ...(authHeadersRef.current || {}) };
+
     (async () => {
       try {
-        const query = new URLSearchParams({ project_id: String(projectId) }).toString();
+        const query = new URLSearchParams({
+          project_id: String(projectId),
+        }).toString();
         const res = await fetch(`/api/call-config?${query}`, {
           method: "GET",
-          headers: { ...authHeaders },
+          headers,
           cache: "no-store",
+          signal: controller.signal,
         });
         const data = await res.json().catch(() => ({}));
-        if (!cancelled && res.ok) {
+        if (!controller.signal.aborted && res.ok) {
           const cfList = Array.isArray(data?.callFields)
             ? data.callFields
             : Array.isArray(data?.call_fields)
@@ -99,40 +125,46 @@ export default function CampaignWhatsAppTemplatesTab({
           setFetchedCallFields(cfList);
           setFetchedForms(fmList);
         }
-      } catch {
-        // Ignore if call-config fetch fails; props still apply
+      } catch (err) {
+        if (err?.name !== "AbortError") {
+          // Ignore if call-config fetch fails; props still apply
+        }
       }
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [projectId, authHeaders]);
+  }, [projectId]);
 
   const mergedCampaignCallFields = useMemo(() => {
-    const targetId = String(projectId || campaign?.id || "");
+    const targetId = String(projectId || campaignId || "");
     const combined = [...(callFields || []), ...(fetchedCallFields || [])];
     const map = new Map();
     for (const cf of combined) {
       if (!cf?.field_key) continue;
-      if (targetId && cf.project_id && String(cf.project_id) !== targetId) continue;
+      if (targetId && cf.project_id && String(cf.project_id) !== targetId) {
+        continue;
+      }
       map.set(String(cf.field_key).trim(), cf);
     }
     return Array.from(map.values());
-  }, [callFields, fetchedCallFields, projectId, campaign?.id]);
+  }, [callFields, fetchedCallFields, projectId, campaignId]);
 
   const mergedCampaignForms = useMemo(() => {
-    const targetId = String(projectId || campaign?.id || "");
+    const targetId = String(projectId || campaignId || "");
     const combined = [...(forms || []), ...(fetchedForms || [])];
     const map = new Map();
     for (const fm of combined) {
       if (!fm) continue;
-      if (targetId && fm.project_id && String(fm.project_id) !== targetId) continue;
+      if (targetId && fm.project_id && String(fm.project_id) !== targetId) {
+        continue;
+      }
       const key = fm.id || fm.name;
       if (key) map.set(String(key), fm);
     }
     return Array.from(map.values());
-  }, [forms, fetchedForms, projectId, campaign?.id]);
+  }, [forms, fetchedForms, projectId, campaignId]);
 
   const allowedVariables = useMemo(
     () =>
@@ -142,7 +174,12 @@ export default function CampaignWhatsAppTemplatesTab({
         campaign: effectiveCampaign,
         customDefaults: variableDefaults,
       }),
-    [mergedCampaignCallFields, mergedCampaignForms, effectiveCampaign, variableDefaults]
+    [
+      mergedCampaignCallFields,
+      mergedCampaignForms,
+      effectiveCampaign,
+      variableDefaults,
+    ]
   );
 
   const mergedDefaultsMap = useMemo(() => {
@@ -161,89 +198,125 @@ export default function CampaignWhatsAppTemplatesTab({
     return renderTemplateText(
       form.body,
       {
-        campaign_name: campaign?.name || "",
-        campaign: campaign?.name || "",
-        campaign_id: String(projectId || campaign?.id || ""),
+        campaign_name: campaignName || "",
+        campaign: campaignName || "",
+        campaign_id: String(projectId || campaignId || ""),
       },
       {
         allowedKeys: allowedVariables.map((v) => v.key),
         defaultValues: mergedDefaultsMap,
       }
     );
-  }, [form.body, campaign?.name, campaign?.id, projectId, allowedVariables, mergedDefaultsMap]);
+  }, [
+    form.body,
+    campaignName,
+    campaignId,
+    projectId,
+    allowedVariables,
+    mergedDefaultsMap,
+  ]);
 
-  const loadTemplates = useCallback(async () => {
+  const loadTemplates = useCallback(
+    async ({ signal = null, clearNotice = true } = {}) => {
+      if (!projectId) {
+        setTemplates([]);
+        return;
+      }
+
+      setLoading(true);
+      if (clearNotice) {
+        setNotice(null);
+      }
+
+      try {
+        const query = new URLSearchParams({
+          project_id: String(projectId),
+        }).toString();
+        const res = await fetch(`/api/whatsapp-templates?${query}`, {
+          method: "GET",
+          headers: {
+            ...(authHeadersRef.current || {}),
+          },
+          cache: "no-store",
+          signal: signal || undefined,
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (signal?.aborted) return;
+
+        if (!res.ok) {
+          throw new Error(
+            data?.error ||
+              data?.message ||
+              `Failed to load templates (${res.status})`
+          );
+        }
+
+        const list = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.templates)
+          ? data.templates
+          : Array.isArray(data?.data)
+          ? data.data
+          : [];
+
+        const aggregatedDefaults = {};
+        for (const item of list) {
+          const savedDefs =
+            item?.variable_defaults && typeof item.variable_defaults === "object"
+              ? item.variable_defaults
+              : item?.default_values && typeof item.default_values === "object"
+              ? item.default_values
+              : null;
+          if (savedDefs) {
+            Object.assign(aggregatedDefaults, savedDefs);
+          }
+        }
+        if (Object.keys(aggregatedDefaults).length > 0) {
+          setVariableDefaults((prev) => ({
+            ...aggregatedDefaults,
+            ...prev,
+          }));
+        }
+
+        setTemplates(list);
+        if (typeof onTemplatesChangeRef.current === "function") {
+          onTemplatesChangeRef.current(list);
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) return;
+        setTemplates([]);
+        notify("error", err?.message || "Unable to load WhatsApp templates.");
+      } finally {
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [projectId, notify]
+  );
+
+  useEffect(() => {
     if (!projectId) {
       setTemplates([]);
       return;
     }
-
-    setLoading(true);
-    setNotice(null);
-
-    try {
-      const query = new URLSearchParams({ project_id: String(projectId) }).toString();
-      const res = await fetch(`/api/whatsapp-templates?${query}`, {
-        method: "GET",
-        headers: {
-          ...authHeaders,
-        },
-        cache: "no-store",
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || data?.message || `Failed to load templates (${res.status})`);
-      }
-
-      const list = Array.isArray(data)
-        ? data
-        : Array.isArray(data?.templates)
-        ? data.templates
-        : Array.isArray(data?.data)
-        ? data.data
-        : [];
-
-      const aggregatedDefaults = {};
-      for (const item of list) {
-        const savedDefs =
-          item?.variable_defaults && typeof item.variable_defaults === "object"
-            ? item.variable_defaults
-            : item?.default_values && typeof item.default_values === "object"
-            ? item.default_values
-            : null;
-        if (savedDefs) {
-          Object.assign(aggregatedDefaults, savedDefs);
-        }
-      }
-      if (Object.keys(aggregatedDefaults).length > 0) {
-        setVariableDefaults((prev) => ({
-          ...aggregatedDefaults,
-          ...prev,
-        }));
-      }
-
-      setTemplates(list);
-      if (typeof onTemplatesChange === "function") {
-        onTemplatesChange(list);
-      }
-    } catch (err) {
-      setTemplates([]);
-      notify("error", err?.message || "Unable to load WhatsApp templates.");
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId, authHeaders, onTemplatesChange, notify]);
-
-  useEffect(() => {
-    loadTemplates();
-  }, [loadTemplates]);
+    const controller = new AbortController();
+    loadTemplates({ signal: controller.signal, clearNotice: true });
+    return () => {
+      controller.abort();
+    };
+  }, [projectId, loadTemplates]);
 
   const handleInsertVariable = useCallback((token) => {
     if (!token) return;
     const el = bodyTextareaRef.current;
 
-    if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+    if (
+      el &&
+      typeof el.selectionStart === "number" &&
+      typeof el.selectionEnd === "number"
+    ) {
       const start = el.selectionStart;
       const end = el.selectionEnd;
       setForm((prev) => {
@@ -261,7 +334,9 @@ export default function CampaignWhatsAppTemplatesTab({
 
     setForm((prev) => ({
       ...prev,
-      body: prev.body ? `${prev.body}${prev.body.endsWith(" ") ? "" : " "}${token}` : token,
+      body: prev.body
+        ? `${prev.body}${prev.body.endsWith(" ") ? "" : " "}${token}`
+        : token,
     }));
   }, []);
 
@@ -316,7 +391,7 @@ export default function CampaignWhatsAppTemplatesTab({
     try {
       const isUpdate = Boolean(isEditing && form.id);
       const endpoint = isUpdate
-        ? `/api/whatsapp-templates/${encodeURIComponent(form.id)}`
+        ? `/api/whatsapp-templates?id=${encodeURIComponent(form.id)}`
         : "/api/whatsapp-templates";
       const method = isUpdate ? "PATCH" : "POST";
 
@@ -324,7 +399,7 @@ export default function CampaignWhatsAppTemplatesTab({
         method,
         headers: {
           "Content-Type": "application/json",
-          ...authHeaders,
+          ...(authHeadersRef.current || {}),
         },
         body: JSON.stringify({
           ...(isUpdate ? { id: form.id } : {}),
@@ -340,15 +415,19 @@ export default function CampaignWhatsAppTemplatesTab({
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error || data?.message || `Failed to save template (${res.status})`);
+        throw new Error(
+          data?.error ||
+            data?.message ||
+            `Failed to save template (${res.status})`
+        );
       }
 
-      if (typeof onSaveCampaignDefaults === "function") {
-        await onSaveCampaignDefaults(mergedDefaultsMap);
+      if (typeof onSaveCampaignDefaultsRef.current === "function") {
+        await onSaveCampaignDefaultsRef.current(mergedDefaultsMap);
       }
 
       resetForm();
-      await loadTemplates();
+      await loadTemplates({ clearNotice: false });
       notify("success", isUpdate ? "Template updated." : "Template created.");
     } catch (err) {
       notify("error", err?.message || "Unable to save WhatsApp template.");
@@ -364,22 +443,29 @@ export default function CampaignWhatsAppTemplatesTab({
     setNotice(null);
 
     try {
-      const res = await fetch(`/api/whatsapp-templates/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        headers: {
-          ...authHeaders,
-        },
-      });
+      const res = await fetch(
+        `/api/whatsapp-templates?id=${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+          headers: {
+            ...(authHeadersRef.current || {}),
+          },
+        }
+      );
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error || data?.message || `Failed to delete template (${res.status})`);
+        throw new Error(
+          data?.error ||
+            data?.message ||
+            `Failed to delete template (${res.status})`
+        );
       }
 
       if (String(form.id) === String(id)) {
         resetForm();
       }
-      await loadTemplates();
+      await loadTemplates({ clearNotice: false });
       notify("success", "Template deleted.");
     } catch (err) {
       notify("error", err?.message || "Unable to delete WhatsApp template.");
@@ -403,15 +489,19 @@ export default function CampaignWhatsAppTemplatesTab({
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border border-slate-200 bg-white p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="space-y-4 rounded-lg border border-slate-200 bg-white p-4"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-slate-800">
               {isEditing ? "Edit WhatsApp Template" : "Create WhatsApp Template"}
             </h3>
-            {campaign?.name && (
+            {campaignName && (
               <p className="text-xs text-slate-500">
-                Campaign: <strong className="text-slate-700">{campaign.name}</strong> (
+                Campaign:{" "}
+                <strong className="text-slate-700">{campaignName}</strong> (
                 {allowedVariables.length} applicable variables)
               </p>
             )}
@@ -429,21 +519,29 @@ export default function CampaignWhatsAppTemplatesTab({
 
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">Template Name</label>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              Template Name
+            </label>
             <input
               type="text"
               value={form.name}
-              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, name: e.target.value }))
+              }
               placeholder="e.g., Welcome Follow-up"
               className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">Category</label>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              Category
+            </label>
             <select
               value={form.category}
-              onChange={(e) => setForm((prev) => ({ ...prev, category: e.target.value }))}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, category: e.target.value }))
+              }
               className="w-full rounded border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
             >
               <option value="general">General</option>
@@ -458,14 +556,17 @@ export default function CampaignWhatsAppTemplatesTab({
           <label className="mb-1 block text-xs font-medium text-slate-700">
             Message Body{" "}
             <span className="font-normal text-slate-500">
-              (use the variables table below to insert campaign-specific tokens &amp; set default fallback values)
+              (use the variables table below to insert campaign-specific tokens
+              &amp; set default fallback values)
             </span>
           </label>
           <textarea
             ref={bodyTextareaRef}
             rows={4}
             value={form.body}
-            onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
+            onChange={(e) =>
+              setForm((prev) => ({ ...prev, body: e.target.value }))
+            }
             placeholder="Hi {{customer_name}}, following up regarding {{campaign_name}}..."
             className="w-full rounded border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
           />
@@ -476,7 +577,9 @@ export default function CampaignWhatsAppTemplatesTab({
             <div className="mb-1 font-semibold text-emerald-900">
               Fallback Preview (when lead fields are blank):
             </div>
-            <p className="whitespace-pre-wrap text-slate-800">{liveFallbackPreview}</p>
+            <p className="whitespace-pre-wrap text-slate-800">
+              {liveFallbackPreview}
+            </p>
           </div>
         )}
 
@@ -485,7 +588,9 @@ export default function CampaignWhatsAppTemplatesTab({
           forms={mergedCampaignForms}
           campaign={effectiveCampaign}
           variableDefaults={mergedDefaultsMap}
-          onChangeVariableDefaults={(nextDefaults) => setVariableDefaults(nextDefaults)}
+          onChangeVariableDefaults={(nextDefaults) =>
+            setVariableDefaults(nextDefaults)
+          }
           onInsertVariable={handleInsertVariable}
         />
 
@@ -494,7 +599,9 @@ export default function CampaignWhatsAppTemplatesTab({
             <input
               type="checkbox"
               checked={Boolean(form.is_active)}
-              onChange={(e) => setForm((prev) => ({ ...prev, is_active: e.target.checked }))}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, is_active: e.target.checked }))
+              }
               className="rounded border-slate-300"
             />
             Active template
@@ -505,7 +612,11 @@ export default function CampaignWhatsAppTemplatesTab({
             disabled={saving || !projectId}
             className="rounded bg-slate-900 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {saving ? "Saving..." : isEditing ? "Update Template" : "Save Template"}
+            {saving
+              ? "Saving..."
+              : isEditing
+              ? "Update Template"
+              : "Save Template"}
           </button>
         </div>
       </form>
@@ -545,7 +656,9 @@ export default function CampaignWhatsAppTemplatesTab({
                         </span>
                       )}
                     </div>
-                    <p className="whitespace-pre-wrap text-xs text-slate-600">{bodyText}</p>
+                    <p className="whitespace-pre-wrap text-xs text-slate-600">
+                      {bodyText}
+                    </p>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
