@@ -2,105 +2,254 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import {
-  canRoleBeAllocatedLeads,
-  canRoleMakeCalls,
-  canRoleTransferLeads,
-  isTenantAdminRole,
-} from "@/lib/hierarchy";
-import {
-  downloadFilteredCsv,
-  extractSecondaryOptions,
-  formatFollowUpLabel,
-  getLeadFieldValue,
-  getSecondaryDisposition,
-  getStatusBadgeStyle,
-  maskPhone,
-  toEndOfDayMs,
-  toLocalDateTimeInputValue,
-  toStartOfDayMs,
-} from "@/lib/prospectHelpers";
-import ProspectCallWorkspace from "@/app/components/prospects/ProspectCallWorkspace";
-import ProspectEditForm from "@/app/components/prospects/ProspectEditForm";
-import ProspectFilterDrawer from "@/app/components/prospects/ProspectFilterDrawer";
+import { CallingChannelBar } from "@/lib/commChannelHelper";
+import ProspectFilterDrawer from "./ProspectFilterDrawer";
+import ProspectCallWorkspace from "./ProspectCallWorkspace";
+import ProspectEditForm from "./ProspectEditForm";
+
+const emptyFilters = {
+  search: "",
+  contact: "",
+  source: "",
+  project_id: "",
+  assignee: "all",
+  status: "all",
+  disposition: "all",
+  secondaryDisposition: "all",
+  dueDate: "",
+  createdFrom: "",
+  createdTo: "",
+  lastCalledFrom: "",
+  lastCalledTo: "",
+  onlyFreshCalls: false,
+  onlyFollowUps: false,
+  otherKey: "",
+  otherValue: "",
+};
 
 const stickyThStyle = {
   position: "sticky",
   top: 0,
   zIndex: 2,
-  background: "#f8fafc",
+  background: "#f1f5f9",
   color: "#0f172a",
   fontWeight: 700,
-  fontSize: 12,
-  letterSpacing: "0.01em",
+  fontSize: 12.5,
+  borderBottom: "2px solid #cbd5e1",
+  whiteSpace: "nowrap",
 };
+
+function getCustomFields(lead) {
+  return lead?.custom_fields && typeof lead.custom_fields === "object"
+    ? lead.custom_fields
+    : {};
+}
+
+function getLeadFieldValue(lead, key) {
+  if (!lead || !key) return "";
+  if (key in lead && lead[key] !== undefined && lead[key] !== null) {
+    return lead[key];
+  }
+  const cf = getCustomFields(lead);
+  if (key in cf && cf[key] !== undefined && cf[key] !== null) {
+    return cf[key];
+  }
+  return "";
+}
+
+function getSecondaryDisposition(lead) {
+  const cf = getCustomFields(lead);
+  return (
+    lead?.secondary_disposition ||
+    lead?.sub_disposition ||
+    cf?.secondary_disposition ||
+    cf?.sub_disposition ||
+    ""
+  );
+}
+
+function extractSecondaryOptions(dispObj) {
+  const raw = Array.isArray(dispObj?.secondary_options)
+    ? dispObj.secondary_options
+    : Array.isArray(dispObj?.sub_dispositions)
+    ? dispObj.sub_dispositions
+    : typeof dispObj?.secondary_options === "string"
+    ? dispObj.secondary_options.split(",")
+    : typeof dispObj?.sub_dispositions === "string"
+    ? dispObj.sub_dispositions.split(",")
+    : [];
+  return raw.map((s) => String(s || "").trim()).filter(Boolean);
+}
+
+function toLocalDateTimeInputValue(dateLike) {
+  if (!dateLike) return "";
+  const d = new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
+function maskPhone(phone) {
+  const raw = String(phone || "");
+  if (!raw) return "—";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function formatFollowUpLabel(lead) {
+  if (!lead?.follow_up_at) return "";
+  const d = new Date(lead.follow_up_at);
+  if (Number.isNaN(d.getTime())) return String(lead.follow_up_at);
+  return d.toLocaleString();
+}
+
+function isTenantAdminRole(role) {
+  return String(role || "").toLowerCase() === "tenant_admin";
+}
+
+function canRoleBeAllocatedLeads(role) {
+  const r = String(role || "").toLowerCase();
+  return ["agent", "telecaller", "executive", "supervisor", "team_lead"].includes(r);
+}
+
+function getStatusBadgeStyle(status) {
+  const s = String(status || "new").toLowerCase();
+  if (s === "closed") {
+    return { background: "#dcfce7", color: "#166534", border: "1px solid #86efac" };
+  }
+  if (s === "follow_up") {
+    return { background: "#fef3c7", color: "#92400e", border: "1px solid #fcd34d" };
+  }
+  if (s === "contacted") {
+    return { background: "#e0f2fe", color: "#075985", border: "1px solid #7dd3fc" };
+  }
+  return { background: "#f1f5f9", color: "#334155", border: "1px solid #cbd5e1" };
+}
+
+function toStartOfDayMs(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(`${dateStr}T00:00:00`);
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+}
+
+function toEndOfDayMs(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(`${dateStr}T23:59:59.999`);
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+}
+
+function csvEscape(v) {
+  const s = v === null || v === undefined ? "" : String(v);
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function downloadFilteredCsv(rows, extraFields = []) {
+  const baseHeaders = [
+    "Name",
+    "Phone",
+    "Email",
+    "Source",
+    "Status",
+    "Disposition",
+    "Secondary Disposition",
+    "Follow Up At",
+    "Last Called At",
+    "Amount",
+    "Remark",
+    "Serial Number",
+  ];
+  const extraKeys = (extraFields || [])
+    .map((f) => f?.field_key)
+    .filter(
+      (k) =>
+        k &&
+        ![
+          "name",
+          "phone",
+          "email",
+          "source",
+          "status",
+          "disposition",
+          "secondary_disposition",
+          "sub_disposition",
+          "follow_up_at",
+          "last_called_at",
+          "amount",
+          "remark",
+          "serial_number",
+        ].includes(k)
+    );
+  const headers = [...baseHeaders, ...extraKeys];
+  const lines = [headers.map(csvEscape).join(",")];
+
+  for (const lead of rows || []) {
+    const rowVals = [
+      lead.name || "",
+      lead.phone || "",
+      lead.email || "",
+      lead.source || "",
+      lead.status || "new",
+      lead.disposition || "",
+      getSecondaryDisposition(lead),
+      lead.follow_up_at || "",
+      lead.last_called_at || "",
+      getLeadFieldValue(lead, "amount"),
+      getLeadFieldValue(lead, "remark") || lead.notes || "",
+      getLeadFieldValue(lead, "serial_number"),
+      ...extraKeys.map((k) => getLeadFieldValue(lead, k)),
+    ];
+    lines.push(rowVals.map(csvEscape).join(","));
+  }
+
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `prospects-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 export default function ProspectBrowseSection({
   session,
   profile,
   selectedTenantScope,
+  leads = [],
   activeProjects = [],
   teamUsers = [],
-  eligibleAssignees = null,
-  leads = [],
+  eligibleAssignees,
   dispositions = [],
   forms = [],
   callFields = [],
-  initialCallLead = null,
-  onClearInitialCallLead,
-  onReload,
-  onNotify,
-  onDialLead,
   onStartProspectCall,
+  onDialLead,
   onPatchLeads,
   onDeleteLeads,
   onBulkAssign,
   onBulkUpdateDisposition,
   onBulkDelete,
   onDownloadCsv,
+  onReload,
+  onNotify,
 }) {
   const isAgent = profile?.role === "agent";
-  const isTenantAdmin = isTenantAdminRole(profile?.role);
-  const canCall = useMemo(() => canRoleMakeCalls(profile?.role), [profile?.role]);
-  const canTransfer = useMemo(
-    () => isTenantAdmin || canRoleTransferLeads(profile?.role),
-    [isTenantAdmin, profile?.role]
-  );
-
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
-
-  const emptyFilters = useMemo(
-    () => ({
-      search: "",
-      contact: "",
-      source: "",
-      project_id: "",
-      assignee: "all",
-      status: "all",
-      disposition: "all",
-      secondaryDisposition: "all",
-      dueDate: "",
-      createdFrom: "",
-      createdTo: "",
-      lastCalledFrom: "",
-      lastCalledTo: "",
-      onlyFreshCalls: false,
-      onlyFollowUps: false,
-      otherKey: "",
-      otherValue: "",
-    }),
-    []
-  );
+  const canCall = !isTenantAdminRole(profile?.role);
+  const canTransfer = !isAgent && !isTenantAdminRole(profile?.role);
 
   const [draftFilters, setDraftFilters] = useState(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
 
   const [pageSize, setPageSize] = useState(10);
-  const [showAllRows, setShowAllRows] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
-  const [selectedIds, setSelectedIds] = useState([]);
+  const [showAllRows, setShowAllRows] = useState(false);
 
+  const [selectedIds, setSelectedIds] = useState([]);
   const [bulkAction, setBulkAction] = useState(
     canTransfer ? "assign" : "disposition"
   );
@@ -108,11 +257,23 @@ export default function ProspectBrowseSection({
   const [bulkDisposition, setBulkDisposition] = useState("");
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
 
-  const [editingLead, setEditingLead] = useState(null);
   const [callingLeadId, setCallingLeadId] = useState(null);
+  const [editingLead, setEditingLead] = useState(null);
+
   const [leadCampaignDispositions, setLeadCampaignDispositions] = useState([]);
   const [leadCampaignForms, setLeadCampaignForms] = useState([]);
   const [leadCampaignCallFields, setLeadCampaignCallFields] = useState([]);
+
+  const [minAllowedFollowUpInput, setMinAllowedFollowUpInput] = useState(() =>
+    toLocalDateTimeInputValue(Date.now())
+  );
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setMinAllowedFollowUpInput(toLocalDateTimeInputValue(Date.now()));
+    }, 10000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!canTransfer && bulkAction === "assign") {
@@ -120,48 +281,16 @@ export default function ProspectBrowseSection({
     }
   }, [canTransfer, bulkAction]);
 
-  useEffect(() => {
-    if (!canCall && callingLeadId) {
-      setCallingLeadId(null);
-    }
-  }, [canCall, callingLeadId]);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNowTick(Date.now());
-    }, 5000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    if (!initialCallLead?.id) return;
-    onClearInitialCallLead?.();
-    if (!canCall) return;
-    setEditingLead(null);
-    setCallingLeadId(initialCallLead.id);
-    if (typeof onStartProspectCall === "function") {
-      onStartProspectCall(initialCallLead);
-    }
-  }, [initialCallLead, onClearInitialCallLead, onStartProspectCall, canCall]);
-
-  const minAllowedFollowUpInput = useMemo(
-    () => toLocalDateTimeInputValue(nowTick),
-    [nowTick]
-  );
-
   const activeCallingLead = useMemo(() => {
-    if (!callingLeadId || !canCall) return null;
-    const found = (leads || []).find((l) => l.id === callingLeadId) || null;
-    if (found) return found;
-    if (initialCallLead?.id === callingLeadId) return initialCallLead;
-    return null;
-  }, [leads, callingLeadId, initialCallLead, canCall]);
+    if (!callingLeadId) return null;
+    return (leads || []).find((l) => l.id === callingLeadId) || null;
+  }, [callingLeadId, leads]);
 
-  const activeLeadProjectId =
+  const activeCallProjectId =
     activeCallingLead?.project_id || activeCallingLead?.campaign_id || "";
 
   useEffect(() => {
-    if (!activeLeadProjectId) {
+    if (!activeCallProjectId) {
       setLeadCampaignDispositions([]);
       setLeadCampaignForms([]);
       setLeadCampaignCallFields([]);
@@ -175,7 +304,7 @@ export default function ProspectBrowseSection({
           ? { Authorization: `Bearer ${session.access_token}` }
           : {};
         const query = new URLSearchParams({
-          project_id: String(activeLeadProjectId),
+          project_id: String(activeCallProjectId),
         }).toString();
         const res = await fetch(`/api/call-config?${query}`, {
           method: "GET",
@@ -217,15 +346,18 @@ export default function ProspectBrowseSection({
     return () => {
       cancelled = true;
     };
-  }, [activeLeadProjectId, session?.access_token]);
+  }, [activeCallProjectId, session?.access_token]);
 
   const effectiveDispositions = useMemo(() => {
-    const merged = [
-      ...(Array.isArray(dispositions) ? dispositions : []),
-      ...(Array.isArray(leadCampaignDispositions) ? leadCampaignDispositions : []),
-    ];
-    return merged;
-  }, [dispositions, leadCampaignDispositions]);
+    if (
+      activeCallProjectId &&
+      Array.isArray(leadCampaignDispositions) &&
+      leadCampaignDispositions.length > 0
+    ) {
+      return leadCampaignDispositions;
+    }
+    return dispositions || [];
+  }, [activeCallProjectId, leadCampaignDispositions, dispositions]);
 
   const effectiveForms = useMemo(() => {
     if (Array.isArray(forms) && forms.length > 0) return forms;
@@ -250,7 +382,7 @@ export default function ProspectBrowseSection({
       if (name && !seen.has(dedupeKey)) {
         seen.add(dedupeKey);
         list.push({
-          ...((typeof d === "object" && d !== null) ? d : {}),
+          ...(typeof d === "object" && d !== null ? d : {}),
           name,
           requires_followup: Boolean(d?.requires_followup),
           secondary_options: extractSecondaryOptions(d),
@@ -290,7 +422,6 @@ export default function ProspectBrowseSection({
     return map;
   }, [teamUsers]);
 
-  // Never allocate leads to tenant_admin
   const allocationUsers = useMemo(() => {
     const sourceList = Array.isArray(eligibleAssignees)
       ? eligibleAssignees
@@ -344,16 +475,13 @@ export default function ProspectBrowseSection({
       if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
         return false;
       }
-
       if (lead.is_deleted) return false;
-
       if (
         appliedFilters.project_id &&
         lead.project_id !== appliedFilters.project_id
       ) {
         return false;
       }
-
       if (appliedFilters.search.trim()) {
         const q = appliedFilters.search.trim().toLowerCase();
         const nameMatch = String(lead.name || "").toLowerCase().includes(q);
@@ -364,7 +492,6 @@ export default function ProspectBrowseSection({
           .includes(q);
         if (!nameMatch && !phoneMatch && !emailMatch && !serialMatch) return false;
       }
-
       if (appliedFilters.contact.trim()) {
         const c = appliedFilters.contact.trim().toLowerCase();
         const hit =
@@ -372,12 +499,10 @@ export default function ProspectBrowseSection({
           String(lead.email || "").toLowerCase().includes(c);
         if (!hit) return false;
       }
-
       if (appliedFilters.source.trim()) {
         const s = appliedFilters.source.trim().toLowerCase();
         if (!String(lead.source || "").toLowerCase().includes(s)) return false;
       }
-
       if (appliedFilters.assignee !== "all") {
         if (appliedFilters.assignee === "__unassigned__" && lead.assigned_to) {
           return false;
@@ -389,7 +514,6 @@ export default function ProspectBrowseSection({
           return false;
         }
       }
-
       const st = String(lead.status || "new").toLowerCase();
       if (
         appliedFilters.status !== "all" &&
@@ -397,7 +521,6 @@ export default function ProspectBrowseSection({
       ) {
         return false;
       }
-
       if (appliedFilters.disposition !== "all") {
         if (appliedFilters.disposition === "__none__" && lead.disposition) {
           return false;
@@ -409,7 +532,6 @@ export default function ProspectBrowseSection({
           return false;
         }
       }
-
       const secDispVal = String(getSecondaryDisposition(lead) || "");
       if (appliedFilters.secondaryDisposition !== "all") {
         if (appliedFilters.secondaryDisposition === "__none__" && secDispVal) {
@@ -422,13 +544,11 @@ export default function ProspectBrowseSection({
           return false;
         }
       }
-
       if (appliedFilters.dueDate) {
         if (!lead.follow_up_at) return false;
         const fuDate = new Date(lead.follow_up_at).toISOString().slice(0, 10);
         if (fuDate !== appliedFilters.dueDate) return false;
       }
-
       const createdStart = toStartOfDayMs(appliedFilters.createdFrom);
       const createdEnd = toEndOfDayMs(appliedFilters.createdTo);
       if (createdStart !== null || createdEnd !== null) {
@@ -437,7 +557,6 @@ export default function ProspectBrowseSection({
         if (createdStart !== null && cMs < createdStart) return false;
         if (createdEnd !== null && cMs > createdEnd) return false;
       }
-
       const calledStart = toStartOfDayMs(appliedFilters.lastCalledFrom);
       const calledEnd = toEndOfDayMs(appliedFilters.lastCalledTo);
       if (calledStart !== null || calledEnd !== null) {
@@ -448,20 +567,17 @@ export default function ProspectBrowseSection({
         if (calledStart !== null && lcMs < calledStart) return false;
         if (calledEnd !== null && lcMs > calledEnd) return false;
       }
-
       const hasFollowUp = Boolean(lead.follow_up_at);
       const wasCalled = Boolean(lead.last_called_at) || st !== "new";
       if (appliedFilters.onlyFreshCalls && (hasFollowUp || wasCalled)) return false;
       if (appliedFilters.onlyFollowUps && !hasFollowUp && st !== "follow_up") {
         return false;
       }
-
       if (appliedFilters.otherKey && appliedFilters.otherValue.trim()) {
         const needle = appliedFilters.otherValue.trim().toLowerCase();
         const val = getLeadFieldValue(lead, appliedFilters.otherKey);
         if (!String(val).toLowerCase().includes(needle)) return false;
       }
-
       return true;
     });
   }, [leads, appliedFilters, isAgent, profile?.id]);
@@ -494,7 +610,7 @@ export default function ProspectBrowseSection({
   const hasSelection = selectedIds.length > 0;
   const isDeleteBulk = bulkAction === "delete";
 
-  function handleCallRowClick(lead) {
+  function handleOpenCallWorkspace(lead) {
     if (!lead || !canCall) return;
     setEditingLead(null);
     setCallingLeadId(lead.id);
@@ -736,6 +852,9 @@ export default function ProspectBrowseSection({
     );
   }
 
+  const agentDisplayName =
+    profile?.full_name || profile?.name || session?.user?.email || "";
+
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <div
@@ -973,9 +1092,9 @@ export default function ProspectBrowseSection({
           </thead>
           <tbody>
             {visibleLeads.map((lead) => {
-              const hidePhone = Boolean(
-                projectById[lead.project_id]?.hide_phone_numbers
-              );
+              const rowCampaign =
+                projectById[lead.project_id || lead.campaign_id] || null;
+              const hidePhone = Boolean(rowCampaign?.hide_phone_numbers);
               const assignee = userById[lead.assigned_to];
               const amountVal = getLeadFieldValue(lead, "amount");
               const remarkVal =
@@ -1081,6 +1200,7 @@ export default function ProspectBrowseSection({
                         display: "inline-flex",
                         gap: 6,
                         alignItems: "center",
+                        flexWrap: "wrap",
                       }}
                     >
                       <button
@@ -1104,22 +1224,43 @@ export default function ProspectBrowseSection({
                       </button>
 
                       {canCall && (
-                        <button
-                          type="button"
-                          onClick={() => handleCallRowClick(lead)}
-                          style={{
-                            padding: "5px 11px",
-                            borderRadius: 6,
-                            border: "1px solid #15803d",
-                            background: "#16a34a",
-                            color: "#ffffff",
-                            fontWeight: 700,
-                            fontSize: 12,
-                            cursor: "pointer",
-                          }}
-                        >
-                          Call
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenCallWorkspace(lead)}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 6,
+                              border: "1px solid #047857",
+                              background: "#ecfdf5",
+                              color: "#047857",
+                              fontWeight: 700,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Log Call
+                          </button>
+
+                          <CallingChannelBar
+                            phone={lead.phone}
+                            email={lead.email}
+                            lead={lead}
+                            campaign={rowCampaign}
+                            profile={profile}
+                            agentName={agentDisplayName}
+                            disposition={lead.disposition}
+                            secondaryDisposition={secDispVal}
+                            followUpAt={lead.follow_up_at}
+                            remark={remarkVal}
+                            callFields={effectiveCallFields}
+                            forms={effectiveForms}
+                            hidePhoneNumbers={hidePhone}
+                            compact
+                            onDialLead={onDialLead}
+                            onNotify={onNotify}
+                          />
+                        </>
                       )}
                     </div>
                   </td>
