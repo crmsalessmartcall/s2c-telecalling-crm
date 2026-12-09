@@ -260,13 +260,14 @@ export async function POST(req) {
     const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
 
     const body = await req.json().catch(() => ({}));
-    const tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
+    let tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
     const projectId = body?.project_id || body?.campaign_id || null;
+    let campaignName = null;
 
     if (projectId) {
       const { data: proj, error: projErr } = await supabase
         .from("projects")
-        .select("id, tenant_id")
+        .select("id, name, tenant_id")
         .eq("id", projectId)
         .maybeSingle();
 
@@ -284,6 +285,10 @@ export async function POST(req) {
         proj.tenant_id !== profile.tenant_id
       ) {
         return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+      }
+      campaignName = proj?.name || null;
+      if (!tenantId && proj?.tenant_id) {
+        tenantId = proj.tenant_id;
       }
     }
 
@@ -381,6 +386,22 @@ export async function POST(req) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+
+    await recordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: lead?.tenant_id || tenantId || null,
+      actor: profile,
+      category: "leads",
+      action: "leads_uploaded",
+      entityType: "lead",
+      entityId: lead?.id || null,
+      entityName: lead?.name || cleanName,
+      details: {
+        uploaded_count: 1,
+        source: insertPayload.source,
+        ...(campaignName ? { campaign: campaignName } : {}),
+      },
+    });
 
     return NextResponse.json({ ok: true, lead }, { status: 201 });
   } catch (err) {
@@ -579,7 +600,7 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const tenantId = resolveTenantScope(
+    let tenantId = resolveTenantScope(
       profile,
       body?.tenant_id || searchParams.get("tenant_id") || "",
       isGlobalStaff
@@ -606,12 +627,16 @@ export async function DELETE(req) {
 
     let previewQuery = supabase
       .from("leads")
-      .select("id, name, phone, project_id")
+      .select("id, name, phone, project_id, tenant_id")
       .in("id", targetIds);
     if (tenantId) {
       previewQuery = previewQuery.eq("tenant_id", tenantId);
     }
     const { data: toDeleteRows = [] } = await previewQuery;
+
+    if (!tenantId && Array.isArray(toDeleteRows) && toDeleteRows[0]?.tenant_id) {
+      tenantId = toDeleteRows[0].tenant_id;
+    }
 
     let query = supabase.from("leads").delete().in("id", targetIds);
     if (tenantId) {
