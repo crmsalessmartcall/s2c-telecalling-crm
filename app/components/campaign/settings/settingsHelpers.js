@@ -6,7 +6,7 @@ export function toKey(raw) {
     .replace(/^_+|_+$/g, "");
   if (cleaned === "to_field") return "to";
   return cleaned;
-}
+} 
 
 export function getTemplateProjectId(tpl) {
   return tpl?.project_id || tpl?.campaign_id || tpl?.projectId || "";
