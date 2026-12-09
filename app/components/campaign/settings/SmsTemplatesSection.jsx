@@ -1,5 +1,5 @@
 "use client";
-
+ 
 import { useEffect, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import TemplateVariablesPicker from "./TemplateVariablesPicker";
