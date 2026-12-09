@@ -119,7 +119,9 @@ export async function POST(req, context) {
       ? body.leads
       : Array.isArray(body?.rows)
       ? body.rows
-      : body && typeof body === "object" && (body.phone || body.customer_number || body.mobile)
+      : body &&
+        typeof body === "object" &&
+        (body.phone || body.customer_number || body.mobile)
       ? [body]
       : [];
 
@@ -214,7 +216,9 @@ export async function POST(req, context) {
     // Load existing leads in this project to dedupe by normalized phone
     const { data: existingLeads = [] } = await supabase
       .from("leads")
-      .select("id, name, phone, email, notes, assigned_to, custom_fields, project_id")
+      .select(
+        "id, name, phone, email, notes, assigned_to, custom_fields, project_id"
+      )
       .eq("project_id", project.id);
 
     const byNormalizedPhone = new Map();
