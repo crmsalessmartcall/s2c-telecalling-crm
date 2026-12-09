@@ -274,7 +274,9 @@ export default function CampaignProspectsTab({
         body: JSON.stringify({
           ...payload,
           tenant_id:
-            profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+            profile?.role === "super_admin"
+              ? selectedTenantScope || undefined
+              : campaign?.tenant_id || profile?.tenant_id || undefined,
         }),
       }
     );
@@ -535,6 +537,9 @@ export default function CampaignProspectsTab({
         }
       }
 
+      const fileName =
+        activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
+
       if (validRowsToSend.length > 0) {
         const res = await safeJsonFetch("/api/leads/upload", {
           method: "POST",
@@ -545,7 +550,10 @@ export default function CampaignProspectsTab({
           body: JSON.stringify({
             project_id: campaign.id,
             tenant_id:
-              profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+              profile?.role === "super_admin"
+                ? selectedTenantScope || undefined
+                : campaign?.tenant_id || profile?.tenant_id || undefined,
+            file_name: fileName,
             unique_field: uniqueFieldKey,
             new_fields: newFields,
             rows: validRowsToSend.map(({ _raw, ...rest }) => rest),
@@ -557,8 +565,6 @@ export default function CampaignProspectsTab({
         }
       }
 
-      const fileName =
-        activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
       const summaryObj = {
         total: mappedRows.length,
         created: createdCount,
@@ -705,7 +711,9 @@ export default function CampaignProspectsTab({
         source: "manual",
         project_id: campaign.id,
         tenant_id:
-          profile?.role === "super_admin" ? selectedTenantScope || undefined : undefined,
+          profile?.role === "super_admin"
+            ? selectedTenantScope || undefined
+            : campaign?.tenant_id || profile?.tenant_id || undefined,
       }),
     });
     if (!res.ok) {
