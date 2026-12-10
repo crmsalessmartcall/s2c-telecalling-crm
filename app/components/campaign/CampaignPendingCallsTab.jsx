@@ -231,13 +231,21 @@ function isPendingCallLead(lead, nowMs = Date.now()) {
   return true;
 }
 
-function sortContinuousQueue(list, currentUserId, nowMs) {
+/**
+ * Sorts so leads assigned to the current user come first, followed by unassigned leads,
+ * ordered by overdue follow-up, follow-up timestamp, and creation time.
+ */
+function sortAssignedFirstThenUnassigned(list, currentUserId, nowMs) {
   return [...list].sort((a, b) => {
     const aAssignedToMe =
       currentUserId && String(a?.assigned_to || "") === String(currentUserId) ? 0 : 1;
     const bAssignedToMe =
       currentUserId && String(b?.assigned_to || "") === String(currentUserId) ? 0 : 1;
     if (aAssignedToMe !== bAssignedToMe) return aAssignedToMe - bAssignedToMe;
+
+    const aUnassigned = !a?.assigned_to ? 0 : 1;
+    const bUnassigned = !b?.assigned_to ? 0 : 1;
+    if (aUnassigned !== bUnassigned) return aUnassigned - bUnassigned;
 
     const aOverdue =
       a?.follow_up_at && new Date(a.follow_up_at).getTime() <= nowMs ? 0 : 1;
@@ -283,7 +291,6 @@ function applyTemplateMergeTokens(text, tokenMap = {}) {
     }
   }
 
-  // Matches {{ var }}, { var }, [[ var ]], or %var%
   out = out.replace(
     /\{\{\s*([^{}]+?)\s*\}\}|\{\s*([^{}]+?)\s*\}|\[\[\s*([^\[\]]+?)\s*\]\]|%([a-zA-Z0-9_.-]+)%/g,
     (match, k1, k2, k3, k4) => {
@@ -702,7 +709,6 @@ export default function CampaignPendingCallsTab({
   hidePhoneNumbers = false,
   onReloadAll,
   onNotify,
-  onDialLead,
   onPatchLeads,
 }) {
   const canCall = useMemo(() => canRoleMakePendingCalls(profile?.role), [profile?.role]);
@@ -872,30 +878,36 @@ export default function CampaignPendingCallsTab({
     return (callFields || []).filter((cf) => cf?.is_displayed !== false);
   }, [callFields]);
 
+  // Visible pool for any calling user (Agent, SV, TL):
+  // Leads assigned to the current user + unassigned leads (`!lead.assigned_to`).
   const allPendingLeads = useMemo(() => {
     const sourceList = Array.isArray(pendingCallLeads)
       ? pendingCallLeads
       : campaignLeads;
+    const currentUserId = profile?.id ? String(profile.id) : "";
     return (sourceList || []).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
-      if (
-        isAgentLike &&
-        profile?.id &&
-        lead.assigned_to &&
-        String(lead.assigned_to) !== String(profile.id)
-      ) {
-        return false;
+      if (currentUserId && lead.assigned_to) {
+        if (String(lead.assigned_to) !== currentUserId) return false;
       }
       return isPendingCallLead(lead, nowTick);
     });
-  }, [pendingCallLeads, campaignLeads, isAgentLike, profile?.id, nowTick]);
+  }, [pendingCallLeads, campaignLeads, profile?.id, nowTick]);
 
   const counts = useMemo(() => {
     let followUps = 0;
     let overdue = 0;
     let fresh = 0;
+    let assignedToMe = 0;
+    let unassigned = 0;
 
     for (const l of allPendingLeads) {
+      if (profile?.id && String(l.assigned_to || "") === String(profile.id)) {
+        assignedToMe += 1;
+      } else if (!l.assigned_to) {
+        unassigned += 1;
+      }
+
       if (isFollowUpLead(l)) {
         followUps += 1;
         if (l.follow_up_at && new Date(l.follow_up_at).getTime() <= nowTick) {
@@ -911,8 +923,10 @@ export default function CampaignPendingCallsTab({
       followUps,
       overdue,
       fresh,
+      assignedToMe,
+      unassigned,
     };
-  }, [allPendingLeads, nowTick]);
+  }, [allPendingLeads, nowTick, profile?.id]);
 
   const filteredPendingLeads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1000,9 +1014,9 @@ export default function CampaignPendingCallsTab({
       return true;
     });
 
-    const sorted = sortContinuousQueue(
+    const sorted = sortAssignedFirstThenUnassigned(
       list,
-      isAgentLike ? profile?.id : null,
+      profile?.id || null,
       nowTick
     );
 
@@ -1035,7 +1049,6 @@ export default function CampaignPendingCallsTab({
     searchQuery,
     hidePhoneNumbers,
     userById,
-    isAgentLike,
     profile?.id,
     skippedLeadIds,
   ]);
@@ -1123,17 +1136,25 @@ export default function CampaignPendingCallsTab({
     [displayedCustomFields, campaignDispositions]
   );
 
-  const ensureAgentAllocationIfNeeded = useCallback(
+  // Claim/allocate an unassigned lead to the active user (Agent, SV, TL)
+  // so it immediately reflects in prospect rows and queue ownership.
+  const ensureUserAllocationIfNeeded = useCallback(
     async (lead) => {
-      if (!lead || !isAgentLike || !profile?.id) return lead;
+      if (!lead || !profile?.id) return lead;
       if (lead.assigned_to && String(lead.assigned_to) === String(profile.id)) {
         return lead;
       }
+      if (lead.assigned_to) {
+        return lead;
+      }
+
       if (onAllocateLeadToUser) {
         return onAllocateLeadToUser(lead, { silentReload: true });
       }
+
       const patched = { ...lead, assigned_to: profile.id };
       onPatchLeads?.([lead.id], { assigned_to: profile.id });
+
       if (session?.access_token) {
         const res = await safeJsonFetch("/api/leads", {
           method: "PATCH",
@@ -1151,13 +1172,12 @@ export default function CampaignPendingCallsTab({
           }),
         });
         if (!res.ok) {
-          onNotify?.(res.data?.error || "Failed to allocate lead to agent.");
+          onNotify?.(res.data?.error || "Failed to allocate unassigned lead.");
         }
       }
       return patched;
     },
     [
-      isAgentLike,
       profile?.id,
       profile?.role,
       selectedTenantScope,
@@ -1184,12 +1204,12 @@ export default function CampaignPendingCallsTab({
     }
     if (!activeCallLead) {
       const first = filteredPendingLeads[0];
-      ensureAgentAllocationIfNeeded(first);
+      ensureUserAllocationIfNeeded(first);
       hydrateLeadWorkspace(first);
       return;
     }
     if (hydratedLeadId !== activeCallLead.id) {
-      ensureAgentAllocationIfNeeded(activeCallLead);
+      ensureUserAllocationIfNeeded(activeCallLead);
       hydrateLeadWorkspace(activeCallLead);
     }
   }, [
@@ -1198,7 +1218,7 @@ export default function CampaignPendingCallsTab({
     activeCallLead,
     hydratedLeadId,
     hydrateLeadWorkspace,
-    ensureAgentAllocationIfNeeded,
+    ensureUserAllocationIfNeeded,
   ]);
 
   const selectedDispositionObj = useMemo(() => {
@@ -1452,7 +1472,7 @@ export default function CampaignPendingCallsTab({
   async function handleStartCallingQueue(startLead = null) {
     if (!canCall) return;
     if (startLead) {
-      const allocatedLead = await ensureAgentAllocationIfNeeded(startLead);
+      const allocatedLead = await ensureUserAllocationIfNeeded(startLead);
       setCallingActive(true);
       hydrateLeadWorkspace(allocatedLead || startLead);
       return;
@@ -1461,7 +1481,7 @@ export default function CampaignPendingCallsTab({
       onNotify?.("No pending calls in the selected queue filter.");
       return;
     }
-    const firstLead = await ensureAgentAllocationIfNeeded(filteredPendingLeads[0]);
+    const firstLead = await ensureUserAllocationIfNeeded(filteredPendingLeads[0]);
     setCallingActive(true);
     hydrateLeadWorkspace(firstLead || filteredPendingLeads[0]);
   }
@@ -1478,18 +1498,18 @@ export default function CampaignPendingCallsTab({
     setAddingSecondaryPhone(false);
   }
 
+  // Stays in the current calling window and launches local telephone dialer (`tel:`).
   async function handlePlaceCall(phoneToDial) {
     if (!activeCallLead || !phoneToDial || !canCall) return;
-    const allocatedLead = await ensureAgentAllocationIfNeeded(activeCallLead);
+    await ensureUserAllocationIfNeeded(activeCallLead);
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
     triggerTelephoneDialer(phoneToDial);
-    onDialLead?.({
-      ...(allocatedLead || activeCallLead),
-      phone: phoneToDial,
-      assigned_to:
-        isAgentLike && profile?.id ? profile.id : activeCallLead.assigned_to,
-    });
+    onNotify?.(
+      `Dialer ready for ${
+        hidePhoneNumbers ? maskPhone(phoneToDial) : phoneToDial
+      }.`
+    );
   }
 
   function applyQuickFollowUpOffset(hoursToAdd) {
@@ -1553,8 +1573,10 @@ export default function CampaignPendingCallsTab({
           ? "contacted"
           : "contacted";
 
-      const nextAssignedTo =
-        isAgentLike && profile?.id ? profile.id : lead.assigned_to || null;
+      // Assign unassigned or owned lead to the active user (Agent, SV, TL)
+      const nextAssignedTo = profile?.id
+        ? lead.assigned_to || profile.id
+        : lead.assigned_to || null;
 
       const existingCustom = getCustomFields(lead);
       const existingHistory = getInteractionHistory(lead);
@@ -1696,7 +1718,7 @@ export default function CampaignPendingCallsTab({
         } else if (remaining.length > 0) {
           const nextCandidate =
             remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
-          const nextLead = await ensureAgentAllocationIfNeeded(nextCandidate);
+          const nextLead = await ensureUserAllocationIfNeeded(nextCandidate);
           hydrateLeadWorkspace(nextLead || nextCandidate);
         } else {
           onNotify?.("All matching pending leads in this queue are completed.");
@@ -1711,7 +1733,7 @@ export default function CampaignPendingCallsTab({
         if (remaining.length > 0) {
           const nextCandidate =
             remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
-          const nextLead = await ensureAgentAllocationIfNeeded(nextCandidate);
+          const nextLead = await ensureUserAllocationIfNeeded(nextCandidate);
           hydrateLeadWorkspace(nextLead || nextCandidate);
         } else {
           onNotify?.("Only 1 lead in the filtered queue.");
@@ -1759,7 +1781,8 @@ export default function CampaignPendingCallsTab({
         >
           <div>
             Continuous Preview Calling · <strong>{positionLabel}</strong> (
-            {filteredPendingLeads.length} matching in filtered queue)
+            {filteredPendingLeads.length} pending: {counts.assignedToMe} assigned +{" "}
+            {counts.unassigned} unassigned)
           </div>
           <button
             type="button"
@@ -3043,7 +3066,8 @@ export default function CampaignPendingCallsTab({
             Pending Calls Queue — {campaign?.name || "Campaign"}
           </h3>
           <div style={{ fontSize: 12, color: "#64748b" }}>
-            {counts.total} pending ({counts.followUps} follow-ups,{" "}
+            {counts.total} pending ({counts.assignedToMe} assigned to you +{" "}
+            {counts.unassigned} unassigned · {counts.followUps} follow-ups,{" "}
             {counts.overdue} overdue, {counts.fresh} fresh).
           </div>
         </div>
