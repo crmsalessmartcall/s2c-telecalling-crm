@@ -428,8 +428,11 @@ export async function POST(request) {
       created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
     });
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    if (error || !data?.id) {
+      return NextResponse.json(
+        { error: error?.message || "Database insert returned no record id." },
+        { status: 400 }
+      );
     }
 
     const normalized = normalizeTemplateRow(data);
@@ -594,7 +597,7 @@ export async function DELETE(request) {
       if (tenantId && isUuid(tenantId)) {
         deleteQuery = deleteQuery.eq("tenant_id", tenantId);
       }
-      const res = await deleteQuery;
+      const res = await deleteQuery.select("id");
       if (!res.error) {
         lastRes = res;
         break;
@@ -610,7 +613,12 @@ export async function DELETE(request) {
       );
     }
 
-    return NextResponse.json({ ok: true, deleted: true, deleted_id: id });
+    return NextResponse.json({
+      ok: true,
+      deleted: true,
+      deleted_id: id,
+      deleted_count: Array.isArray(lastRes?.data) ? lastRes.data.length : 0,
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to delete Email template" },
