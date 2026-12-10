@@ -353,14 +353,16 @@ function resolveKind(rawKind) {
   if (
     k === "sms" ||
     k === "sms_template" ||
-    k === "sms_templates"
+    k === "sms_templates" ||
+    k === "campaign_sms_templates"
   ) {
     return "sms_template";
   }
   if (
     k === "email" ||
     k === "email_template" ||
-    k === "email_templates"
+    k === "email_templates" ||
+    k === "campaign_email_templates"
   ) {
     return "email_template";
   }
@@ -370,8 +372,8 @@ function resolveKind(rawKind) {
 function tableForKind(kind) {
   if (kind === "form") return "campaign_forms";
   if (kind === "field") return "call_fields";
-  if (kind === "sms_template") return "sms_templates";
-  if (kind === "email_template") return "email_templates";
+  if (kind === "sms_template") return "campaign_sms_templates";
+  if (kind === "email_template") return "campaign_email_templates";
   return "dispositions";
 }
 
@@ -401,10 +403,16 @@ const OPTIONAL_SCHEMA_COLS = [
   "dlt_template_id",
   "template_id",
   "status",
+  "is_active",
+  "is_default",
+  "from_name",
+  "reply_to_email",
   "body",
   "content",
   "message",
   "subject",
+  "variable_defaults",
+  "default_placeholders",
   "fallback_values",
   "fallbacks",
   "variables",
@@ -498,8 +506,8 @@ export async function GET(req) {
       queryByProjectOrCampaign(supabase, "dispositions", projectId),
       queryByProjectOrCampaign(supabase, "call_fields", projectId),
       queryByProjectOrCampaign(supabase, "campaign_forms", projectId),
-      queryByProjectOrCampaign(supabase, "sms_templates", projectId),
-      queryByProjectOrCampaign(supabase, "email_templates", projectId),
+      queryByProjectOrCampaign(supabase, "campaign_sms_templates", projectId),
+      queryByProjectOrCampaign(supabase, "campaign_email_templates", projectId),
     ]);
 
     const dispositions = dispRes.error ? [] : dispRes.data || [];
@@ -608,7 +616,9 @@ export async function POST(req) {
         tpl?.body ?? tpl?.content ?? tpl?.message ?? ""
       ).trim();
       const fallbacks =
-        tpl?.fallback_values && typeof tpl.fallback_values === "object"
+        tpl?.variable_defaults && typeof tpl.variable_defaults === "object"
+          ? tpl.variable_defaults
+          : tpl?.fallback_values && typeof tpl.fallback_values === "object"
           ? tpl.fallback_values
           : tpl?.fallbacks && typeof tpl.fallbacks === "object"
           ? tpl.fallbacks
@@ -622,9 +632,11 @@ export async function POST(req) {
         template_id: String(
           tpl?.dlt_template_id || tpl?.template_id || tpl?.dltTemplateId || ""
         ).trim(),
+        is_active: tpl?.is_active !== false,
         status: String(tpl?.status || "Active").trim(),
         body: templateBody,
         content: templateBody,
+        variable_defaults: fallbacks,
         fallback_values: fallbacks,
         fallbacks,
       };
@@ -635,17 +647,23 @@ export async function POST(req) {
         tpl?.body ?? tpl?.content ?? tpl?.message ?? ""
       ).trim();
       const fallbacks =
-        tpl?.fallback_values && typeof tpl.fallback_values === "object"
+        tpl?.variable_defaults && typeof tpl.variable_defaults === "object"
+          ? tpl.variable_defaults
+          : tpl?.fallback_values && typeof tpl.fallback_values === "object"
           ? tpl.fallback_values
           : tpl?.fallbacks && typeof tpl.fallbacks === "object"
           ? tpl.fallbacks
           : {};
       payload = {
         name: String(tpl?.name || tpl?.template_name || "").trim(),
+        from_name: String(tpl?.from_name || "").trim(),
+        reply_to_email: String(tpl?.reply_to_email || "").trim(),
         subject: String(tpl?.subject || "").trim(),
+        is_active: tpl?.is_active !== false,
         status: String(tpl?.status || "Active").trim(),
         body: templateBody,
         content: templateBody,
+        variable_defaults: fallbacks,
         fallback_values: fallbacks,
         fallbacks,
       };
@@ -790,7 +808,8 @@ export async function PATCH(req) {
       const nextName = tpl?.name ?? tpl?.template_name;
       const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
       const nextDlt = tpl?.dlt_template_id ?? tpl?.template_id ?? tpl?.dltTemplateId;
-      const nextFallbacks = tpl?.fallback_values ?? tpl?.fallbacks;
+      const nextFallbacks =
+        tpl?.variable_defaults ?? tpl?.fallback_values ?? tpl?.fallbacks;
       updates = {
         ...(nextName !== undefined ? { name: String(nextName).trim() } : {}),
         ...(tpl?.sender_id !== undefined || tpl?.senderId !== undefined
@@ -804,6 +823,9 @@ export async function PATCH(req) {
               template_id: String(nextDlt || "").trim(),
             }
           : {}),
+        ...(tpl?.is_active !== undefined
+          ? { is_active: Boolean(tpl.is_active) }
+          : {}),
         ...(tpl?.status !== undefined
           ? { status: String(tpl.status).trim() }
           : {}),
@@ -815,6 +837,7 @@ export async function PATCH(req) {
           : {}),
         ...(nextFallbacks !== undefined && typeof nextFallbacks === "object"
           ? {
+              variable_defaults: nextFallbacks,
               fallback_values: nextFallbacks,
               fallbacks: nextFallbacks,
             }
@@ -824,11 +847,21 @@ export async function PATCH(req) {
       const tpl = body?.email_template || body?.template || body;
       const nextName = tpl?.name ?? tpl?.template_name;
       const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
-      const nextFallbacks = tpl?.fallback_values ?? tpl?.fallbacks;
+      const nextFallbacks =
+        tpl?.variable_defaults ?? tpl?.fallback_values ?? tpl?.fallbacks;
       updates = {
         ...(nextName !== undefined ? { name: String(nextName).trim() } : {}),
+        ...(tpl?.from_name !== undefined
+          ? { from_name: String(tpl.from_name || "").trim() }
+          : {}),
+        ...(tpl?.reply_to_email !== undefined
+          ? { reply_to_email: String(tpl.reply_to_email || "").trim() }
+          : {}),
         ...(tpl?.subject !== undefined
           ? { subject: String(tpl.subject).trim() }
+          : {}),
+        ...(tpl?.is_active !== undefined
+          ? { is_active: Boolean(tpl.is_active) }
           : {}),
         ...(tpl?.status !== undefined
           ? { status: String(tpl.status).trim() }
@@ -841,6 +874,7 @@ export async function PATCH(req) {
           : {}),
         ...(nextFallbacks !== undefined && typeof nextFallbacks === "object"
           ? {
+              variable_defaults: nextFallbacks,
               fallback_values: nextFallbacks,
               fallbacks: nextFallbacks,
             }
