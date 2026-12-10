@@ -28,6 +28,17 @@ const SETTINGS_SECTIONS = [
   { id: "email", label: "Email Templates" },
 ];
 
+function resolveCampaignDescription(campaignObj) {
+  if (!campaignObj || typeof campaignObj !== "object") return "";
+  const raw =
+    campaignObj.description ??
+    campaignObj.notes ??
+    campaignObj.note ??
+    campaignObj.campaign_description ??
+    "";
+  return typeof raw === "string" ? raw : "";
+}
+
 function mergeTemplateLists(existing = [], incoming = []) {
   const map = new Map();
   for (const item of Array.isArray(incoming) ? incoming : []) {
@@ -98,6 +109,22 @@ export default function CampaignSettingsTab(props) {
 
   const [activeSection, setActiveSection] = useState("all");
   const [savingHidePhone, setSavingHidePhone] = useState(false);
+
+  const persistedDescription = useMemo(
+    () => resolveCampaignDescription(currentCampaign),
+    [currentCampaign]
+  );
+  const [descriptionDraft, setDescriptionDraft] = useState(() =>
+    resolveCampaignDescription(campaign || project || null)
+  );
+  const [editingDescription, setEditingDescription] = useState(false);
+  const [savingDescription, setSavingDescription] = useState(false);
+
+  useEffect(() => {
+    setDescriptionDraft(persistedDescription);
+    setEditingDescription(false);
+  }, [campaignId, persistedDescription]);
+
   const [whatsappCount, setWhatsappCount] = useState(
     typeof whatsappTemplatesCount === "number" ? whatsappTemplatesCount : 0
   );
@@ -362,10 +389,221 @@ export default function CampaignSettingsTab(props) {
     }
   }
 
+  async function handleSaveDescription(e) {
+    e?.preventDefault?.();
+    if (!campaignId || !effectiveCanManage || savingDescription) return;
+    setSavingDescription(true);
+    const trimmed = String(descriptionDraft || "").trim();
+    const previousDesc = persistedDescription;
+    const patchObj = { description: trimmed, notes: trimmed };
+
+    try {
+      onPatchCampaign?.(patchObj);
+
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/projects", {
+          method: "PATCH",
+          headers: buildAuthHeaders(session),
+          body: JSON.stringify({
+            id: campaignId,
+            campaign_id: campaignId,
+            project_id: campaignId,
+            description: trimmed,
+            notes: trimmed,
+            ...tenantPayloadExtra({
+              profile,
+              selectedTenantScope,
+              campaign: currentCampaign,
+            }),
+          }),
+        });
+        if (!res.ok) {
+          onPatchCampaign?.({
+            description: previousDesc,
+            notes: previousDesc,
+          });
+          onNotify?.(
+            res.data?.error || "Failed to save campaign description."
+          );
+          return;
+        }
+        const srvProj =
+          res.data?.project || res.data?.campaign || res.data?.data;
+        if (srvProj && typeof srvProj === "object") {
+          const confirmedDesc = resolveCampaignDescription(srvProj);
+          onPatchCampaign?.({
+            ...srvProj,
+            description: confirmedDesc,
+            notes: confirmedDesc,
+          });
+          setDescriptionDraft(confirmedDesc);
+        } else {
+          setDescriptionDraft(trimmed);
+        }
+      } else {
+        setDescriptionDraft(trimmed);
+      }
+
+      setEditingDescription(false);
+      onNotify?.(
+        trimmed
+          ? "Campaign description saved."
+          : "Campaign description cleared."
+      );
+      await onReloadAll?.();
+    } finally {
+      setSavingDescription(false);
+    }
+  }
+
+  function handleCancelDescriptionEdit() {
+    setDescriptionDraft(persistedDescription);
+    setEditingDescription(false);
+  }
+
+  const hasDescription = Boolean(persistedDescription.trim());
+
   return (
     <div
       style={{ display: "grid", gap: 14, width: "100%", boxSizing: "border-box" }}
     >
+      <div
+        style={{
+          padding: "14px 16px",
+          border: "1px solid #cbd5e1",
+          borderRadius: 10,
+          background: "#ffffff",
+          display: "grid",
+          gap: 10,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "grid", gap: 2 }}>
+            <span
+              style={{ fontSize: 13.5, fontWeight: 700, color: "#0f172a" }}
+            >
+              Campaign Description
+            </span>
+            <span style={{ fontSize: 11.5, color: "#64748b" }}>
+              {hasDescription
+                ? "Current campaign description / note"
+                : "No description set yet — showing default placeholder until added"}
+            </span>
+          </div>
+
+          {effectiveCanManage && !editingDescription && (
+            <button
+              type="button"
+              disabled={savingDescription}
+              onClick={() => {
+                setDescriptionDraft(persistedDescription);
+                setEditingDescription(true);
+              }}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                background: "#f8fafc",
+                color: "#0f172a",
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: savingDescription ? "not-allowed" : "pointer",
+              }}
+            >
+              {hasDescription ? "Edit Description" : "+ Add Description"}
+            </button>
+          )}
+        </div>
+
+        {editingDescription && effectiveCanManage ? (
+          <form
+            onSubmit={handleSaveDescription}
+            style={{ display: "grid", gap: 10 }}
+          >
+            <textarea
+              rows={3}
+              value={descriptionDraft}
+              onChange={(e) => setDescriptionDraft(e.target.value)}
+              placeholder={`Default description for ${
+                currentCampaign?.name || "this campaign"
+              } (e.g., Outbound follow-up & qualification)...`}
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 7,
+                border: "1px solid #cbd5e1",
+                fontSize: 13,
+                lineHeight: 1.45,
+                boxSizing: "border-box",
+                color: "#0f172a",
+              }}
+            />
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="submit"
+                disabled={savingDescription}
+                style={{
+                  padding: "6px 14px",
+                  borderRadius: 7,
+                  border: "1px solid #047857",
+                  background: "#059669",
+                  color: "#ffffff",
+                  fontWeight: 600,
+                  fontSize: 12,
+                  cursor: savingDescription ? "not-allowed" : "pointer",
+                }}
+              >
+                {savingDescription ? "Saving..." : "Save Description"}
+              </button>
+              <button
+                type="button"
+                disabled={savingDescription}
+                onClick={handleCancelDescriptionEdit}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "1px solid #cbd5e1",
+                  background: "#ffffff",
+                  color: "#334155",
+                  fontWeight: 600,
+                  fontSize: 12,
+                  cursor: savingDescription ? "not-allowed" : "pointer",
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: 7,
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+              fontSize: 13,
+              color: hasDescription ? "#1e293b" : "#64748b",
+              fontStyle: hasDescription ? "normal" : "italic",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {hasDescription
+              ? persistedDescription
+              : `Default: ${
+                  currentCampaign?.name || "Campaign"
+                } calling & lead follow-up (click "+ Add Description" to customize).`}
+          </div>
+        )}
+      </div>
+
       <div
         style={{
           padding: "12px 16px",
