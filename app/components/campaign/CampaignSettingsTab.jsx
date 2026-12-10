@@ -28,6 +28,23 @@ const SETTINGS_SECTIONS = [
   { id: "email", label: "Email Templates" },
 ];
 
+function mergeTemplateLists(existing = [], incoming = []) {
+  const map = new Map();
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    if (!item) continue;
+    const key = item.id || `${item.name || ""}::${item.subject || ""}`;
+    map.set(key, item);
+  }
+  for (const item of Array.isArray(existing) ? existing : []) {
+    if (!item) continue;
+    const key = item.id || `${item.name || ""}::${item.subject || ""}`;
+    if (!map.has(key)) {
+      map.set(key, item);
+    }
+  }
+  return Array.from(map.values());
+}
+
 export default function CampaignSettingsTab(props) {
   const {
     session,
@@ -162,16 +179,29 @@ export default function CampaignSettingsTab(props) {
     Array.isArray(emailTemplates) ? emailTemplates : []
   );
 
+  const prevCampaignIdRef = useRef(campaignId);
   useEffect(() => {
-    setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
-  }, [campaignId, smsTemplates]);
+    if (prevCampaignIdRef.current !== campaignId) {
+      prevCampaignIdRef.current = campaignId;
+      setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
+      setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+    }
+  }, [campaignId, smsTemplates, emailTemplates]);
 
   useEffect(() => {
-    setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
-  }, [campaignId, emailTemplates]);
+    if (Array.isArray(smsTemplates) && smsTemplates.length > 0) {
+      setLocalSmsTemplates((prev) => mergeTemplateLists(prev, smsTemplates));
+    }
+  }, [smsTemplates]);
+
+  useEffect(() => {
+    if (Array.isArray(emailTemplates) && emailTemplates.length > 0) {
+      setLocalEmailTemplates((prev) => mergeTemplateLists(prev, emailTemplates));
+    }
+  }, [emailTemplates]);
 
   const syncEmailTemplatesFromApi = useCallback(
-    async ({ signal = null } = {}) => {
+    async ({ signal = null, force = false } = {}) => {
       if (!campaignId && !effectiveTenantId) return;
       const params = new URLSearchParams();
       if (campaignId) {
@@ -208,16 +238,21 @@ export default function CampaignSettingsTab(props) {
         ? res.data.data
         : [];
 
-      setLocalEmailTemplates(list);
-      onEmailTemplatesChange?.(list);
+      if (list.length > 0 || force) {
+        setLocalEmailTemplates(list);
+        onEmailTemplatesChange?.(list);
+      }
     },
     [
       campaignId,
       effectiveTenantId,
-      session,
-      profile,
+      session?.access_token,
+      profile?.id,
+      profile?.tenant_id,
+      profile?.role,
       selectedTenantScope,
-      currentCampaign,
+      currentCampaign?.id,
+      currentCampaign?.tenant_id,
       onEmailTemplatesChange,
     ]
   );
@@ -236,7 +271,7 @@ export default function CampaignSettingsTab(props) {
     const list = Array.isArray(localSmsTemplates) ? localSmsTemplates : [];
     if (!campaignId) return list;
     return list.filter((t) => {
-      const pid = getTemplateProjectId(t);
+      const pid = getTemplateProjectId(t) || t?.projectId || t?.campaignId || "";
       return !pid || String(pid) === campaignId;
     });
   }, [localSmsTemplates, campaignId]);
@@ -245,7 +280,7 @@ export default function CampaignSettingsTab(props) {
     const list = Array.isArray(localEmailTemplates) ? localEmailTemplates : [];
     if (!campaignId) return list;
     return list.filter((t) => {
-      const pid = getTemplateProjectId(t);
+      const pid = getTemplateProjectId(t) || t?.projectId || t?.campaignId || "";
       return !pid || String(pid) === campaignId;
     });
   }, [localEmailTemplates, campaignId]);
