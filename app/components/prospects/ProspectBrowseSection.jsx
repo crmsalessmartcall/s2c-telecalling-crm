@@ -1,8 +1,7 @@
 "use client";
- 
+
 import { useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import { CallingChannelBar } from "@/lib/commChannelHelper";
 import ProspectFilterDrawer from "./ProspectFilterDrawer";
 import ProspectCallWorkspace from "./ProspectCallWorkspace";
 import ProspectEditForm from "./ProspectEditForm";
@@ -852,9 +851,6 @@ export default function ProspectBrowseSection({
     );
   }
 
-  const agentDisplayName =
-    profile?.full_name || profile?.name || session?.user?.email || "";
-
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <div
@@ -1224,43 +1220,22 @@ export default function ProspectBrowseSection({
                       </button>
 
                       {canCall && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenCallWorkspace(lead)}
-                            style={{
-                              padding: "5px 10px",
-                              borderRadius: 6,
-                              border: "1px solid #047857",
-                              background: "#ecfdf5",
-                              color: "#047857",
-                              fontWeight: 700,
-                              fontSize: 12,
-                              cursor: "pointer",
-                            }}
-                          >
-                            Log Call
-                          </button>
-
-                          <CallingChannelBar
-                            phone={lead.phone}
-                            email={lead.email}
-                            lead={lead}
-                            campaign={rowCampaign}
-                            profile={profile}
-                            agentName={agentDisplayName}
-                            disposition={lead.disposition}
-                            secondaryDisposition={secDispVal}
-                            followUpAt={lead.follow_up_at}
-                            remark={remarkVal}
-                            callFields={effectiveCallFields}
-                            forms={effectiveForms}
-                            hidePhoneNumbers={hidePhone}
-                            compact
-                            onDialLead={onDialLead}
-                            onNotify={onNotify}
-                          />
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCallWorkspace(lead)}
+                          style={{
+                            padding: "5px 10px",
+                            borderRadius: 6,
+                            border: "1px solid #047857",
+                            background: "#ecfdf5",
+                            color: "#047857",
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Call
+                        </button>
                       )}
                     </div>
                   </td>
