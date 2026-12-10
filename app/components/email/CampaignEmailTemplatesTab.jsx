@@ -55,13 +55,23 @@ function normalizeTemplateItem(tpl, fallback = {}) {
 }
 
 export default function CampaignEmailTemplatesTab({
-  projectId,
+  projectId: rawProjectId,
   campaign = null,
   callFields = [],
   forms = [],
   authHeaders = {},
   onTemplatesChange = null,
 }) {
+  const projectId = String(rawProjectId || campaign?.id || "").trim();
+  const campaignId = String(campaign?.id || projectId || "").trim();
+  const campaignName = campaign?.name || "";
+  const tenantId = String(
+    campaign?.tenant_id ||
+      campaign?.tenantId ||
+      authHeaders?.["x-tenant-id"] ||
+      ""
+  ).trim();
+
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -87,14 +97,6 @@ export default function CampaignEmailTemplatesTab({
   const notify = useCallback((type, message) => {
     setNotice({ type, message });
   }, []);
-
-  const campaignId = campaign?.id || "";
-  const campaignName = campaign?.name || "";
-  const tenantId =
-    campaign?.tenant_id ||
-    campaign?.tenantId ||
-    authHeaders?.["x-tenant-id"] ||
-    "";
 
   const syncTemplates = useCallback((nextList) => {
     const cleanList = Array.isArray(nextList) ? nextList : [];
@@ -161,11 +163,11 @@ export default function CampaignEmailTemplatesTab({
 
       try {
         const params = new URLSearchParams({
-          project_id: String(projectId),
-          campaign_id: String(projectId),
+          project_id: projectId,
+          campaign_id: projectId,
         });
         if (tenantId) {
-          params.set("tenant_id", String(tenantId));
+          params.set("tenant_id", tenantId);
         }
 
         const res = await fetch(`/api/email-templates?${params.toString()}`, {
@@ -190,6 +192,8 @@ export default function CampaignEmailTemplatesTab({
           ? data.templates
           : Array.isArray(data?.email_templates)
           ? data.email_templates
+          : Array.isArray(data?.data)
+          ? data.data
           : [];
 
         const normalizedList = rawList
@@ -388,10 +392,10 @@ export default function CampaignEmailTemplatesTab({
     try {
       const params = new URLSearchParams({ id: String(id) });
       if (tenantId) {
-        params.set("tenant_id", String(tenantId));
+        params.set("tenant_id", tenantId);
       }
       if (projectId) {
-        params.set("project_id", String(projectId));
+        params.set("project_id", projectId);
       }
 
       const res = await fetch(`/api/email-templates?${params.toString()}`, {
@@ -645,6 +649,3 @@ export default function CampaignEmailTemplatesTab({
     </div>
   );
 }
-```[cite: 7]
-
-If the list still looks empty after deploying this, check the **Console** or **Network** tab on `GET /api/email-templates`—if `GET /api/email-templates` returns a `400` or `500` error, share that response message and we'll trace it right away.
