@@ -76,6 +76,7 @@ async function resolveTenantId(supabase, request, profile, bodyOrQuery = {}) {
   const candidates = [
     bodyOrQuery?.tenant_id,
     bodyOrQuery?.tenantId,
+    request?.headers?.get?.("x-tenant-id"),
     profile?.tenant_id,
   ];
   for (const cand of candidates) {
@@ -122,6 +123,7 @@ function isMissingTableError(err) {
 function resolvePlaceholdersObject(source) {
   const candidate =
     source?.variable_defaults ??
+    source?.variable_fallbacks ??
     source?.default_placeholders ??
     source?.fallback_values ??
     source?.fallbacks;
@@ -146,11 +148,16 @@ function normalizeTemplateRow(row) {
   if (!row || typeof row !== "object") return row;
   const placeholders = resolvePlaceholdersObject(row);
   const resolvedName = String(row.name || row.template_name || "").trim();
-  const resolvedBody = String(row.body ?? row.content ?? row.message ?? "");
+  const resolvedBody = String(
+    row.body ?? row.content ?? row.message ?? row.html_body ?? ""
+  );
+  const resolvedReplyTo = String(
+    row.reply_to_email || row.reply_to || ""
+  ).trim();
   const isActive =
     row.is_active !== undefined
       ? Boolean(row.is_active)
-      : String(row.status || "Active").toLowerCase() === "active";
+      : String(row.status || "active").toLowerCase() === "active";
 
   return {
     ...row,
@@ -158,12 +165,15 @@ function normalizeTemplateRow(row) {
     template_name: resolvedName,
     body: resolvedBody,
     content: row.content ?? resolvedBody,
+    reply_to: resolvedReplyTo,
+    reply_to_email: resolvedReplyTo,
     project_id: row.project_id || row.campaign_id || null,
     campaign_id: row.campaign_id || row.project_id || null,
     variable_defaults: placeholders,
+    variable_fallbacks: placeholders,
     default_placeholders: placeholders,
     is_active: isActive,
-    status: row.status || (isActive ? "Active" : "Inactive"),
+    status: row.status || (isActive ? "active" : "inactive"),
   };
 }
 
@@ -172,7 +182,9 @@ const OPTIONAL_COLS = [
   "campaign_id",
   "from_name",
   "reply_to_email",
+  "reply_to",
   "variable_defaults",
+  "variable_fallbacks",
   "default_placeholders",
   "fallback_values",
   "is_default",
@@ -220,20 +232,38 @@ async function safeUpdateTemplateInTable(supabase, table, id, tenantId, updates)
     if (tenantId && isUuid(tenantId)) {
       q = q.eq("tenant_id", tenantId);
     }
-    const res = await q.select("*").single();
-    if (!res.error) return res;
+    const res = await q.select("*").maybeSingle();
+    if (!res.error && res.data) return res;
 
-    const badCol = OPTIONAL_COLS.find(
-      (col) => col in current && isMissingColumnError(res.error, col)
-    );
-    if (!badCol) return res;
-    delete current[badCol];
+    if (!res.error && !res.data && tenantId && isUuid(tenantId)) {
+      const retryWithoutTenant = await supabase
+        .from(table)
+        .update(current)
+        .eq("id", id)
+        .select("*")
+        .maybeSingle();
+      if (!retryWithoutTenant.error && retryWithoutTenant.data) {
+        return retryWithoutTenant;
+      }
+    }
+
+    if (res.error) {
+      const badCol = OPTIONAL_COLS.find(
+        (col) => col in current && isMissingColumnError(res.error, col)
+      );
+      if (!badCol) return res;
+      delete current[badCol];
+    } else {
+      return res;
+    }
   }
-  let fallbackQ = supabase.from(table).update(current).eq("id", id);
-  if (tenantId && isUuid(tenantId)) {
-    fallbackQ = fallbackQ.eq("tenant_id", tenantId);
-  }
-  return await fallbackQ.select("*").single();
+
+  return await supabase
+    .from(table)
+    .update(current)
+    .eq("id", id)
+    .select("*")
+    .maybeSingle();
 }
 
 async function safeUpdateTemplate(supabase, id, tenantId, updates) {
@@ -246,9 +276,9 @@ async function safeUpdateTemplate(supabase, id, tenantId, updates) {
       tenantId,
       updates
     );
-    if (!res.error) return res;
+    if (!res.error && res.data) return res;
     lastRes = res;
-    if (!isMissingTableError(res.error)) return res;
+    if (res.error && !isMissingTableError(res.error)) return res;
   }
   return lastRes;
 }
@@ -321,6 +351,7 @@ export async function GET(request) {
         count: 0,
         templates: [],
         email_templates: [],
+        data: [],
       });
     }
 
@@ -360,6 +391,7 @@ export async function GET(request) {
       count: sorted.length,
       templates: sorted,
       email_templates: sorted,
+      data: sorted,
     });
   } catch (err) {
     return NextResponse.json(
@@ -389,7 +421,7 @@ export async function POST(request) {
     const name = String(body?.name || body?.template_name || "").trim();
     const subject = String(body?.subject || "").trim();
     const templateBody = String(
-      body?.body ?? body?.content ?? body?.message ?? ""
+      body?.body ?? body?.content ?? body?.message ?? body?.html_body ?? ""
     ).trim();
 
     if (!tenantId || !projectId || !name || !subject || !templateBody) {
@@ -425,7 +457,13 @@ export async function POST(request) {
       profile?.id || body?.created_by || ""
     ).trim();
     const placeholders = resolvePlaceholdersObject(body);
-    const isActive = body?.is_active !== false;
+    const replyTo = String(
+      body?.reply_to_email ?? body?.reply_to ?? ""
+    ).trim();
+    const isActive =
+      body?.is_active !== undefined
+        ? Boolean(body.is_active)
+        : String(body?.status || "active").toLowerCase() === "active";
 
     const { data, error } = await safeInsertTemplate(supabase, {
       tenant_id: tenantId,
@@ -433,16 +471,18 @@ export async function POST(request) {
       campaign_id: projectId,
       name,
       from_name: String(body?.from_name || "").trim(),
-      reply_to_email: String(body?.reply_to_email || "").trim(),
+      reply_to_email: replyTo,
+      reply_to: replyTo,
       subject,
       body: templateBody,
       content: templateBody,
       variable_defaults: placeholders,
+      variable_fallbacks: placeholders,
       default_placeholders: placeholders,
       fallback_values: placeholders,
       is_default: isDefault,
       is_active: isActive,
-      status: isActive ? "Active" : "Inactive",
+      status: body?.status || (isActive ? "active" : "inactive"),
       created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
     });
 
@@ -503,33 +543,45 @@ export async function PATCH(request) {
     if (body?.from_name !== undefined) {
       updates.from_name = String(body.from_name || "").trim();
     }
-    if (body?.reply_to_email !== undefined) {
-      updates.reply_to_email = String(body.reply_to_email || "").trim();
+    if (body?.reply_to_email !== undefined || body?.reply_to !== undefined) {
+      const nextReplyTo = String(
+        body?.reply_to_email ?? body?.reply_to ?? ""
+      ).trim();
+      updates.reply_to_email = nextReplyTo;
+      updates.reply_to = nextReplyTo;
     }
     if (body?.subject !== undefined) updates.subject = String(body.subject).trim();
     if (
       body?.body !== undefined ||
       body?.content !== undefined ||
-      body?.message !== undefined
+      body?.message !== undefined ||
+      body?.html_body !== undefined
     ) {
       const nextBody = String(
-        body?.body ?? body?.content ?? body?.message ?? ""
+        body?.body ?? body?.content ?? body?.message ?? body?.html_body ?? ""
       ).trim();
       updates.body = nextBody;
       updates.content = nextBody;
     }
     if (body?.is_active !== undefined) {
-      updates.is_active = Boolean(body.is_active);
-      updates.status = Boolean(body.is_active) ? "Active" : "Inactive";
+      const activeBool = Boolean(body.is_active);
+      updates.is_active = activeBool;
+      updates.status = activeBool ? "active" : "inactive";
+    } else if (body?.status !== undefined) {
+      const nextStatus = String(body.status || "active").toLowerCase();
+      updates.status = nextStatus;
+      updates.is_active = nextStatus === "active";
     }
     if (
       body?.variable_defaults !== undefined ||
+      body?.variable_fallbacks !== undefined ||
       body?.default_placeholders !== undefined ||
       body?.fallback_values !== undefined ||
       body?.fallbacks !== undefined
     ) {
       const placeholders = resolvePlaceholdersObject(body);
       updates.variable_defaults = placeholders;
+      updates.variable_fallbacks = placeholders;
       updates.default_placeholders = placeholders;
       updates.fallback_values = placeholders;
     }
@@ -563,6 +615,12 @@ export async function PATCH(request) {
     );
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    if (!data) {
+      return NextResponse.json(
+        { error: "Email template not found." },
+        { status: 404 }
+      );
     }
 
     const normalized = normalizeTemplateRow(data);
@@ -620,7 +678,12 @@ export async function DELETE(request) {
       if (tenantId && isUuid(tenantId)) {
         deleteQuery = deleteQuery.eq("tenant_id", tenantId);
       }
-      const res = await deleteQuery.select("id");
+      let res = await deleteQuery.select("id");
+
+      if (!res.error && (!Array.isArray(res.data) || res.data.length === 0) && tenantId && isUuid(tenantId)) {
+        res = await supabase.from(table).delete().eq("id", id).select("id");
+      }
+
       if (!res.error) {
         lastRes = res;
         break;
