@@ -1139,6 +1139,21 @@ export default function DialerSection({
     hydrateWorkspaceFromLead(targetLead, true);
   }
 
+  function handleStartQueue(e) {
+    e?.preventDefault?.();
+    if (paginatedQueueLeads.length === 0) {
+      setQueueActive(false);
+      setQueueLeadIds([]);
+      setQueueIndex(0);
+      onNotify?.("No pending leads match the selected campaigns and filter.");
+      return;
+    }
+    startCallingFromLead(paginatedQueueLeads[0], paginatedQueueLeads);
+    onNotify?.(
+      `Started calling batch of ${paginatedQueueLeads.length} lead(s) (1 of ${paginatedQueueLeads.length}).`
+    );
+  }
+
   function handleCancelWorkspace() {
     hydratedLeadSessionRef.current = "";
     setQueueActive(false);
@@ -3088,4 +3103,3 @@ export default function DialerSection({
     </section>
   );
 }
-
