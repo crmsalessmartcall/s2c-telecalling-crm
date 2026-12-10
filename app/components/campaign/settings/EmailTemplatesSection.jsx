@@ -26,6 +26,21 @@ function insertAtCursor(fieldEl, currentValue, token) {
   return next;
 }
 
+function formatTemplateTime(tpl) {
+  const raw = tpl?.updated_at || tpl?.created_at;
+  if (!raw) return "";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return String(raw);
+  return parsed.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export default function EmailTemplatesSection({
   session,
   profile,
@@ -144,6 +159,7 @@ export default function EmailTemplatesSection({
         return;
       }
 
+      const nowIso = new Date().toISOString();
       const srvTpl = res.data?.template || res.data?.email_template || res.data?.data;
       const created = {
         id: srvTpl?.id || `email-${Date.now()}`,
@@ -154,7 +170,8 @@ export default function EmailTemplatesSection({
         is_active: Boolean(emailForm.is_active),
         campaign_id: campaign.id,
         project_id: campaign.id,
-        created_at: new Date().toISOString(),
+        created_at: nowIso,
+        updated_at: nowIso,
         ...(srvTpl || {}),
       };
 
@@ -203,6 +220,7 @@ export default function EmailTemplatesSection({
         body: editingEmailForm.body.trim(),
         default_placeholders: { ...defaultPlaceholders },
         is_active: Boolean(editingEmailForm.is_active),
+        updated_at: new Date().toISOString(),
       };
 
       const res = await safeJsonFetch("/api/email-templates", {
@@ -410,6 +428,7 @@ export default function EmailTemplatesSection({
         {templates.map((tpl) => {
           const isEditingThis = editingEmailId === tpl.id;
           const bodyText = tpl.body || tpl.html || tpl.content || "";
+          const formattedTime = formatTemplateTime(tpl);
           return (
             <div
               key={tpl.id}
@@ -476,6 +495,11 @@ export default function EmailTemplatesSection({
                       boxSizing: "border-box",
                     }}
                   />
+                  {formattedTime && (
+                    <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                      Last updated: {formattedTime}
+                    </div>
+                  )}
                   <div style={{ display: "flex", gap: 6 }}>
                     <button
                       type="submit"
@@ -509,6 +533,11 @@ export default function EmailTemplatesSection({
                       <span style={{ fontSize: 11.5, color: "#475569" }}>
                         {tpl.is_active === false ? "Inactive" : "Active"}
                       </span>
+                      {formattedTime && (
+                        <span style={{ fontSize: 11.5, color: "#64748b" }}>
+                          • {formattedTime}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: 12.5, fontWeight: 600, color: "#1e293b" }}>
                       Subject: {tpl.subject}
