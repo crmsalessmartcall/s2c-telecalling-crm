@@ -128,6 +128,14 @@ async function resolveProjectInfo(supabase, projectId) {
   return null;
 }
 
+async function safeRecordAdminActivity(payload) {
+  try {
+    await recordAdminActivity(payload);
+  } catch {
+    // Never fail template/config mutations if activity logging encounters a non-fatal error
+  }
+}
+
 export async function readGlobalCampaignDefaults(supabase) {
   const defaults = {
     dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
@@ -687,7 +695,7 @@ export async function POST(req) {
     const effectiveTenantId =
       data?.tenant_id || projInfo?.tenant_id || tenantId || null;
 
-    await recordAdminActivity({
+    await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: effectiveTenantId,
       actor: callerProfile || {
@@ -898,7 +906,7 @@ export async function PATCH(req) {
       callerProfile,
     });
 
-    await recordAdminActivity({
+    await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: data?.tenant_id || projInfo?.tenant_id || tenantId,
       actor: callerProfile || {
@@ -1010,7 +1018,7 @@ export async function DELETE(req) {
       body?.tenant_id ||
       null;
 
-    await recordAdminActivity({
+    await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: resolvedTenantId,
       actor: callerProfile || {
