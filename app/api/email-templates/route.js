@@ -145,16 +145,25 @@ function resolvePlaceholdersObject(source) {
 function normalizeTemplateRow(row) {
   if (!row || typeof row !== "object") return row;
   const placeholders = resolvePlaceholdersObject(row);
+  const resolvedName = String(row.name || row.template_name || "").trim();
+  const resolvedBody = String(row.body ?? row.content ?? row.message ?? "");
+  const isActive =
+    row.is_active !== undefined
+      ? Boolean(row.is_active)
+      : String(row.status || "Active").toLowerCase() === "active";
+
   return {
     ...row,
+    name: resolvedName,
+    template_name: resolvedName,
+    body: resolvedBody,
+    content: row.content ?? resolvedBody,
     project_id: row.project_id || row.campaign_id || null,
     campaign_id: row.campaign_id || row.project_id || null,
     variable_defaults: placeholders,
     default_placeholders: placeholders,
-    is_active:
-      row.is_active !== undefined
-        ? Boolean(row.is_active)
-        : String(row.status || "Active").toLowerCase() === "active",
+    is_active: isActive,
+    status: row.status || (isActive ? "Active" : "Inactive"),
   };
 }
 
@@ -244,35 +253,42 @@ async function safeUpdateTemplate(supabase, id, tenantId, updates) {
   return lastRes;
 }
 
-async function queryTemplatesFromTable(supabase, table, tenantId, projectId) {
-  const runQuery = async (projectCol) => {
-    let q = supabase
-      .from(table)
-      .select("*")
-      .order("created_at", { ascending: true });
+async function applyProjectOrCampaignFilter(query, projectId) {
+  if (!projectId || projectId === "all" || !isUuid(projectId)) {
+    return query;
+  }
+  return query.or(`project_id.eq.${projectId},campaign_id.eq.${projectId}`);
+}
 
+async function queryTemplatesFromTable(supabase, table, tenantId, projectId) {
+  const runQuery = async ({ orderByCreated = true, useOrFilter = true } = {}) => {
+    let q = supabase.from(table).select("*");
+    if (orderByCreated) {
+      q = q.order("created_at", { ascending: true });
+    }
     if (tenantId && isUuid(tenantId)) {
       q = q.eq("tenant_id", tenantId);
     }
-    if (projectId && projectId !== "all" && isUuid(projectId) && projectCol) {
-      q = q.eq(projectCol, projectId);
+    if (projectId && projectId !== "all" && isUuid(projectId)) {
+      if (useOrFilter) {
+        q = await applyProjectOrCampaignFilter(q, projectId);
+      } else {
+        q = q.eq("project_id", projectId);
+      }
     }
     return await q;
   };
 
-  let res = await runQuery("project_id");
-  if (res.error && isMissingColumnError(res.error, "project_id")) {
-    res = await runQuery("campaign_id");
+  let res = await runQuery({ orderByCreated: true, useOrFilter: true });
+  if (
+    res.error &&
+    (isMissingColumnError(res.error, "project_id") ||
+      isMissingColumnError(res.error, "campaign_id"))
+  ) {
+    res = await runQuery({ orderByCreated: true, useOrFilter: false });
   }
   if (res.error && isMissingColumnError(res.error, "created_at")) {
-    let fallbackQ = supabase.from(table).select("*");
-    if (tenantId && isUuid(tenantId)) {
-      fallbackQ = fallbackQ.eq("tenant_id", tenantId);
-    }
-    if (projectId && projectId !== "all" && isUuid(projectId)) {
-      fallbackQ = fallbackQ.eq("project_id", projectId);
-    }
-    res = await fallbackQ;
+    res = await runQuery({ orderByCreated: false, useOrFilter: true });
   }
   return res;
 }
@@ -302,6 +318,7 @@ export async function GET(request) {
     if (!tenantId && (!projectId || projectId === "all")) {
       return NextResponse.json({
         ok: true,
+        count: 0,
         templates: [],
         email_templates: [],
       });
@@ -340,6 +357,7 @@ export async function GET(request) {
 
     return NextResponse.json({
       ok: true,
+      count: sorted.length,
       templates: sorted,
       email_templates: sorted,
     });
@@ -368,7 +386,7 @@ export async function POST(request) {
       body?.project_id || body?.campaign_id || ""
     ).trim();
     const tenantId = await resolveTenantId(supabase, request, profile, body);
-    const name = String(body?.name || "").trim();
+    const name = String(body?.name || body?.template_name || "").trim();
     const subject = String(body?.subject || "").trim();
     const templateBody = String(
       body?.body ?? body?.content ?? body?.message ?? ""
@@ -398,7 +416,7 @@ export async function POST(request) {
           .from(table)
           .update({ is_default: false })
           .eq("tenant_id", tenantId)
-          .eq("project_id", projectId);
+          .or(`project_id.eq.${projectId},campaign_id.eq.${projectId}`);
         if (!resetRes.error || !isMissingTableError(resetRes.error)) break;
       }
     }
@@ -441,6 +459,8 @@ export async function POST(request) {
       {
         ok: true,
         id: normalized?.id,
+        created_template_name: normalized?.name,
+        message: `Email template "${normalized?.name}" created successfully.`,
         template: normalized,
         item: normalized,
         data: normalized,
@@ -478,7 +498,8 @@ export async function PATCH(request) {
     }
 
     const updates = { updated_at: new Date().toISOString() };
-    if (body?.name !== undefined) updates.name = String(body.name).trim();
+    const nextName = body?.name ?? body?.template_name;
+    if (nextName !== undefined) updates.name = String(nextName).trim();
     if (body?.from_name !== undefined) {
       updates.from_name = String(body.from_name || "").trim();
     }
@@ -522,7 +543,9 @@ export async function PATCH(request) {
           let resetQuery = supabase
             .from(table)
             .update({ is_default: false })
-            .eq("project_id", targetProjectId);
+            .or(
+              `project_id.eq.${targetProjectId},campaign_id.eq.${targetProjectId}`
+            );
           if (tenantId && isUuid(tenantId)) {
             resetQuery = resetQuery.eq("tenant_id", tenantId);
           }
