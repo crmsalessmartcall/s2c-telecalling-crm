@@ -196,17 +196,29 @@ function applyTemplateMergeTokens(text, tokenMap = {}) {
   return out;
 }
 
+function triggerTelephoneDialer(rawPhone) {
+  const cleaned = String(rawPhone || "").replace(/[^+\d]/g, "");
+  if (!cleaned || typeof window === "undefined") return false;
+  const telHref = `tel:${cleaned}`;
+  try {
+    const link = document.createElement("a");
+    link.href = telHref;
+    link.rel = "noopener noreferrer";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch {
+    window.location.href = telHref;
+  }
+  return true;
+}
+
 function TemplateComposerPanel({
   channel,
   targetPhone,
   targetEmail,
   templates = [],
   mergeTokens = {},
-  session,
-  tenantId,
-  projectId,
-  leadId,
-  campaignName,
   hidePhoneNumbers = false,
   onClose,
   onNotify,
@@ -219,7 +231,7 @@ function TemplateComposerPanel({
   const [emailSubject, setEmailSubject] = useState(
     initialTemplate?.subject
       ? applyTemplateMergeTokens(initialTemplate.subject, mergeTokens)
-      : `Update from ${campaignName || "CRM"}`
+      : `Update from ${mergeTokens.campaign_name || "CRM"}`
   );
   const [messageBody, setMessageBody] = useState(
     initialTemplate
@@ -231,7 +243,7 @@ function TemplateComposerPanel({
           mergeTokens
         )
       : `Hello ${mergeTokens.customer_name || "Customer"}, regarding ${
-          mergeTokens.campaign_name || campaignName || "your enquiry"
+          mergeTokens.campaign_name || "your enquiry"
         }.`
   );
   const [sending, setSending] = useState(false);
@@ -253,63 +265,27 @@ function TemplateComposerPanel({
     );
   }
 
-  async function handleSendTemplate() {
+  function handleSendTemplate() {
     if (sending) return;
     const trimmedMsg = messageBody.trim();
     if (!trimmedMsg) {
       onNotify?.("Please enter a message before sending.");
       return;
     }
-    if (channel === "email" && !String(recipientEmail || "").trim()) {
-      onNotify?.("Please enter a recipient email address.");
-      return;
-    }
-    if (
-      (channel === "whatsapp" || channel === "sms") &&
-      !String(targetPhone || "").trim()
-    ) {
-      onNotify?.("No phone number available for this prospect.");
-      return;
-    }
 
     setSending(true);
     try {
-      const headers = {
-        "Content-Type": "application/json",
-        ...(session?.access_token
-          ? { Authorization: `Bearer ${session.access_token}` }
-          : {}),
-      };
-
       if (channel === "whatsapp") {
-        const res = await safeJsonFetch("/api/whatsapp/send", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            tenant_id: tenantId || undefined,
-            project_id: projectId || undefined,
-            lead_id: leadId || undefined,
-            phone: targetPhone,
-            template_id: selectedTemplateId || undefined,
-            message: trimmedMsg,
-          }),
-        }).catch(() => null);
-
-        if (res && !res.ok) {
-          onNotify?.(res.data?.error || "Failed to send WhatsApp message.");
-          return;
-        }
         const digits = String(targetPhone || "").replace(/\D/g, "");
-        if (typeof window !== "undefined" && digits) {
-          window.open(
-            `https://wa.me/${digits}?text=${encodeURIComponent(trimmedMsg)}`,
-            "_blank",
-            "noopener,noreferrer"
-          );
+        if (typeof window !== "undefined") {
+          const waUrl = digits
+            ? `https://wa.me/${digits}?text=${encodeURIComponent(trimmedMsg)}`
+            : `https://wa.me/?text=${encodeURIComponent(trimmedMsg)}`;
+          window.open(waUrl, "_blank", "noopener,noreferrer");
         }
         onNotify?.(
-          `WhatsApp sent/opened for ${
-            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
+          `Opened WhatsApp for ${
+            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone || "prospect"
           }.`
         );
         onClose?.();
@@ -317,26 +293,16 @@ function TemplateComposerPanel({
       }
 
       if (channel === "sms") {
-        const res = await safeJsonFetch("/api/sms/send", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            tenant_id: tenantId || undefined,
-            project_id: projectId || undefined,
-            lead_id: leadId || undefined,
-            phone: targetPhone,
-            template_id: selectedTemplateId || undefined,
-            message: trimmedMsg,
-          }),
-        }).catch(() => null);
-
-        if (res && !res.ok) {
-          onNotify?.(res.data?.error || "Failed to send SMS.");
-          return;
+        const cleanedPhone = String(targetPhone || "").replace(/[^+\d]/g, "");
+        if (typeof window !== "undefined") {
+          const smsUrl = cleanedPhone
+            ? `sms:${cleanedPhone}?body=${encodeURIComponent(trimmedMsg)}`
+            : `sms:?body=${encodeURIComponent(trimmedMsg)}`;
+          window.location.href = smsUrl;
         }
         onNotify?.(
-          `SMS sent for ${
-            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
+          `Opened SMS app for ${
+            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone || "prospect"
           }.`
         );
         onClose?.();
@@ -344,25 +310,19 @@ function TemplateComposerPanel({
       }
 
       if (channel === "email") {
-        const res = await safeJsonFetch("/api/email/send", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            tenant_id: tenantId || undefined,
-            project_id: projectId || undefined,
-            lead_id: leadId || undefined,
-            to: recipientEmail.trim(),
-            template_id: selectedTemplateId || undefined,
-            subject: emailSubject.trim() || `Update from ${campaignName || "CRM"}`,
-            body: trimmedMsg,
-          }),
-        }).catch(() => null);
-
-        if (res && !res.ok) {
-          onNotify?.(res.data?.error || "Failed to send Email.");
-          return;
+        const toAddr = encodeURIComponent(String(recipientEmail || "").trim());
+        const subj = encodeURIComponent(
+          emailSubject.trim() || `Update from ${mergeTokens.campaign_name || "CRM"}`
+        );
+        const body = encodeURIComponent(trimmedMsg);
+        if (typeof window !== "undefined") {
+          window.location.href = `mailto:${toAddr}?subject=${subj}&body=${body}`;
         }
-        onNotify?.(`Email sent to ${recipientEmail.trim()}.`);
+        onNotify?.(
+          `Opened Email app${
+            recipientEmail.trim() ? ` for ${recipientEmail.trim()}` : ""
+          }.`
+        );
         onClose?.();
       }
     } finally {
@@ -528,9 +488,9 @@ function TemplateComposerPanel({
           }}
         >
           {sending
-            ? "Sending..."
+            ? "Opening..."
             : channel === "whatsapp"
-            ? "Send WhatsApp"
+            ? "Send on WhatsApp"
             : channel === "sms"
             ? "Send SMS"
             : "Send Email"}
@@ -551,7 +511,6 @@ export default function ProspectCallWorkspace({
   callFields = [],
   hidePhoneNumbers = false,
   onClose,
-  onDialLead,
   onPatchLeads,
   onReload,
   onNotify,
@@ -594,7 +553,6 @@ export default function ProspectCallWorkspace({
   const [fetchedForms, setFetchedForms] = useState([]);
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
 
-  // Variable channel template picker state next to phone number
   const [composerState, setComposerState] = useState(null);
   const [waTemplateList, setWaTemplateList] = useState([]);
   const [smsTemplateList, setSmsTemplateList] = useState([]);
@@ -1040,11 +998,6 @@ export default function ProspectCallWorkspace({
               ...mergeTokens,
               phone: activeForRow.phone || mergeTokens.phone,
             }}
-            session={session}
-            tenantId={effectiveTenantId}
-            projectId={targetProjectId}
-            leadId={lead.id}
-            campaignName={campaign?.name || ""}
             hidePhoneNumbers={hidePhoneNumbers}
             onClose={() => setComposerState(null)}
             onNotify={onNotify}
@@ -1054,14 +1007,18 @@ export default function ProspectCallWorkspace({
     );
   }
 
-  function handleDialPhone(phoneToDial) {
+  function handleDialPhone(phoneToDial, e) {
+    e?.preventDefault?.();
+    e?.stopPropagation?.();
     if (!phoneToDial) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
-    onDialLead?.({
-      ...enrichedLead,
-      phone: phoneToDial,
-    });
+    triggerTelephoneDialer(phoneToDial);
+    onNotify?.(
+      `Dialer ready for ${
+        hidePhoneNumbers ? maskPhone(phoneToDial) : phoneToDial
+      }.`
+    );
   }
 
   function handleAddSecondaryPhone(e) {
@@ -1857,7 +1814,7 @@ export default function ProspectCallWorkspace({
                 {primaryPhoneVal && (
                   <button
                     type="button"
-                    onClick={() => handleDialPhone(primaryPhoneVal)}
+                    onClick={(e) => handleDialPhone(primaryPhoneVal, e)}
                     style={{
                       padding: "5px 12px",
                       borderRadius: 6,
@@ -1920,7 +1877,7 @@ export default function ProspectCallWorkspace({
               </span>
               <button
                 type="button"
-                onClick={() => handleDialPhone(secNum)}
+                onClick={(e) => handleDialPhone(secNum, e)}
                 style={{
                   padding: "5px 12px",
                   borderRadius: 6,
