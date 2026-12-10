@@ -260,6 +260,359 @@ function sortContinuousQueue(list, currentUserId, nowMs) {
   });
 }
 
+function applyTemplateMergeTokens(text, tokenMap = {}) {
+  let out = String(text || "");
+  for (const [k, v] of Object.entries(tokenMap)) {
+    const valStr = v === undefined || v === null ? "" : String(v);
+    out = out.replace(new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, "gi"), valStr);
+  }
+  return out;
+}
+
+function QueueTemplateComposerPanel({
+  channel,
+  targetPhone,
+  targetEmail,
+  templates = [],
+  mergeTokens = {},
+  session,
+  tenantId,
+  projectId,
+  leadId,
+  campaignName,
+  hidePhoneNumbers = false,
+  onClose,
+  onNotify,
+}) {
+  const initialTemplate = templates[0] || null;
+  const [selectedTemplateId, setSelectedTemplateId] = useState(
+    initialTemplate ? String(initialTemplate.id || initialTemplate.name || "0") : ""
+  );
+  const [recipientEmail, setRecipientEmail] = useState(targetEmail || "");
+  const [emailSubject, setEmailSubject] = useState(
+    initialTemplate?.subject
+      ? applyTemplateMergeTokens(initialTemplate.subject, mergeTokens)
+      : `Update from ${campaignName || "CRM"}`
+  );
+  const [messageBody, setMessageBody] = useState(
+    initialTemplate
+      ? applyTemplateMergeTokens(
+          initialTemplate.body ||
+            initialTemplate.content ||
+            initialTemplate.message ||
+            "",
+          mergeTokens
+        )
+      : `Hello ${mergeTokens.customer_name || "Customer"}, regarding ${
+          mergeTokens.campaign_name || campaignName || "your enquiry"
+        }.`
+  );
+  const [sending, setSending] = useState(false);
+
+  function handlePickTemplate(nextId) {
+    setSelectedTemplateId(nextId);
+    const chosen = templates.find(
+      (t, idx) => String(t.id || t.name || idx) === String(nextId)
+    );
+    if (!chosen) return;
+    if (chosen.subject) {
+      setEmailSubject(applyTemplateMergeTokens(chosen.subject, mergeTokens));
+    }
+    setMessageBody(
+      applyTemplateMergeTokens(
+        chosen.body || chosen.content || chosen.message || "",
+        mergeTokens
+      )
+    );
+  }
+
+  async function handleSendTemplate() {
+    if (sending) return;
+    const trimmedMsg = messageBody.trim();
+    if (!trimmedMsg) {
+      onNotify?.("Please enter a message before sending.");
+      return;
+    }
+    if (channel === "email" && !String(recipientEmail || "").trim()) {
+      onNotify?.("Please enter a recipient email address.");
+      return;
+    }
+    if (
+      (channel === "whatsapp" || channel === "sms") &&
+      !String(targetPhone || "").trim()
+    ) {
+      onNotify?.("No phone number available for this prospect.");
+      return;
+    }
+
+    setSending(true);
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        ...(session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {}),
+      };
+
+      if (channel === "whatsapp") {
+        const res = await safeJsonFetch("/api/whatsapp/send", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            tenant_id: tenantId || undefined,
+            project_id: projectId || undefined,
+            lead_id: leadId || undefined,
+            phone: targetPhone,
+            template_id: selectedTemplateId || undefined,
+            message: trimmedMsg,
+          }),
+        }).catch(() => null);
+
+        if (res && !res.ok) {
+          onNotify?.(res.data?.error || "Failed to send WhatsApp message.");
+          return;
+        }
+        const digits = String(targetPhone || "").replace(/\D/g, "");
+        if (typeof window !== "undefined" && digits) {
+          window.open(
+            `https://wa.me/${digits}?text=${encodeURIComponent(trimmedMsg)}`,
+            "_blank",
+            "noopener,noreferrer"
+          );
+        }
+        onNotify?.(
+          `WhatsApp sent/opened for ${
+            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
+          }.`
+        );
+        onClose?.();
+        return;
+      }
+
+      if (channel === "sms") {
+        const res = await safeJsonFetch("/api/sms/send", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            tenant_id: tenantId || undefined,
+            project_id: projectId || undefined,
+            lead_id: leadId || undefined,
+            phone: targetPhone,
+            template_id: selectedTemplateId || undefined,
+            message: trimmedMsg,
+          }),
+        }).catch(() => null);
+
+        if (res && !res.ok) {
+          onNotify?.(res.data?.error || "Failed to send SMS.");
+          return;
+        }
+        onNotify?.(
+          `SMS sent for ${
+            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
+          }.`
+        );
+        onClose?.();
+        return;
+      }
+
+      if (channel === "email") {
+        const res = await safeJsonFetch("/api/email/send", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            tenant_id: tenantId || undefined,
+            project_id: projectId || undefined,
+            lead_id: leadId || undefined,
+            to: recipientEmail.trim(),
+            template_id: selectedTemplateId || undefined,
+            subject: emailSubject.trim() || `Update from ${campaignName || "CRM"}`,
+            body: trimmedMsg,
+          }),
+        }).catch(() => null);
+
+        if (res && !res.ok) {
+          onNotify?.(res.data?.error || "Failed to send Email.");
+          return;
+        }
+        onNotify?.(`Email sent to ${recipientEmail.trim()}.`);
+        onClose?.();
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div
+      style={{
+        padding: 12,
+        borderRadius: 8,
+        border: "1px solid #cbd5e1",
+        background: "#f8fafc",
+        display: "grid",
+        gap: 8,
+        maxWidth: 540,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <strong style={{ fontSize: 12.5, color: "#0f172a" }}>
+          {channel === "whatsapp"
+            ? "WhatsApp Template"
+            : channel === "sms"
+            ? "SMS Template"
+            : "Email Template"}{" "}
+          ({templates.length})
+        </strong>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            border: "none",
+            background: "transparent",
+            color: "#64748b",
+            fontWeight: 700,
+            fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          ✕
+        </button>
+      </div>
+
+      <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+        <span>Select Template</span>
+        <select
+          value={selectedTemplateId}
+          onChange={(e) => handlePickTemplate(e.target.value)}
+          style={{
+            padding: "6px 8px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            fontSize: 12.5,
+          }}
+        >
+          {templates.length > 0 ? (
+            templates.map((tpl, idx) => {
+              const idStr = String(tpl.id || tpl.name || idx);
+              return (
+                <option key={idStr} value={idStr}>
+                  {tpl.name || tpl.template_name || `Template ${idx + 1}`}
+                </option>
+              );
+            })
+          ) : (
+            <option value="">Custom Message</option>
+          )}
+        </select>
+      </label>
+
+      {channel === "email" && (
+        <>
+          <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <span>Recipient Email</span>
+            <input
+              type="email"
+              value={recipientEmail}
+              onChange={(e) => setRecipientEmail(e.target.value)}
+              placeholder="customer@example.com"
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            />
+          </label>
+          <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <span>Subject</span>
+            <input
+              type="text"
+              value={emailSubject}
+              onChange={(e) => setEmailSubject(e.target.value)}
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                fontSize: 12.5,
+              }}
+            />
+          </label>
+        </>
+      )}
+
+      <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+        <span>Message Preview</span>
+        <textarea
+          rows={3}
+          value={messageBody}
+          onChange={(e) => setMessageBody(e.target.value)}
+          style={{
+            width: "100%",
+            padding: "6px 8px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            fontSize: 12.5,
+            boxSizing: "border-box",
+          }}
+        />
+      </label>
+
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            padding: "5px 10px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            color: "#334155",
+            fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={sending}
+          onClick={handleSendTemplate}
+          style={{
+            padding: "5px 12px",
+            borderRadius: 6,
+            border: "1px solid #047857",
+            background: "#059669",
+            color: "#ffffff",
+            fontWeight: 700,
+            fontSize: 12,
+            cursor: sending ? "not-allowed" : "pointer",
+          }}
+        >
+          {sending
+            ? "Sending..."
+            : channel === "whatsapp"
+            ? "Send WhatsApp"
+            : channel === "sms"
+            ? "Send SMS"
+            : "Send Email"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function CampaignPendingCallsTab({
   session,
   profile,
@@ -317,6 +670,12 @@ export default function CampaignPendingCallsTab({
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
 
+  // Additional template-based WhatsApp, SMS, and Email state next to phone number
+  const [queueComposerState, setQueueComposerState] = useState(null);
+  const [waTemplateList, setWaTemplateList] = useState([]);
+  const [smsTemplateList, setSmsTemplateList] = useState([]);
+  const [emailTemplateList, setEmailTemplateList] = useState([]);
+
   const [customFieldEdits, setCustomFieldEdits] = useState({});
   const [editingFieldKeys, setEditingFieldKeys] = useState({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
@@ -335,6 +694,74 @@ export default function CampaignPendingCallsTab({
     }, 5000);
     return () => clearInterval(timer);
   }, []);
+
+  const targetProjectId = campaign?.id || "";
+  const effectiveTenantId =
+    selectedTenantScope || campaign?.tenant_id || profile?.tenant_id || "";
+
+  useEffect(() => {
+    if (!targetProjectId && !effectiveTenantId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {};
+        const params = new URLSearchParams();
+        if (targetProjectId) {
+          params.set("project_id", String(targetProjectId));
+          params.set("campaign_id", String(targetProjectId));
+        }
+        if (effectiveTenantId) {
+          params.set("tenant_id", String(effectiveTenantId));
+        }
+        const qs = params.toString();
+        const [waRes, smsRes, emailRes] = await Promise.all([
+          safeJsonFetch(`/api/whatsapp-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+          safeJsonFetch(`/api/sms-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+          safeJsonFetch(`/api/email-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const waItems =
+          waRes?.data?.templates ||
+          waRes?.data?.whatsapp_templates ||
+          waRes?.data?.data ||
+          [];
+        const smsItems =
+          smsRes?.data?.templates ||
+          smsRes?.data?.sms_templates ||
+          smsRes?.data?.data ||
+          [];
+        const emailItems =
+          emailRes?.data?.templates ||
+          emailRes?.data?.email_templates ||
+          emailRes?.data?.data ||
+          [];
+
+        if (Array.isArray(waItems) && waItems.length > 0) setWaTemplateList(waItems);
+        if (Array.isArray(smsItems) && smsItems.length > 0)
+          setSmsTemplateList(smsItems);
+        if (Array.isArray(emailItems) && emailItems.length > 0)
+          setEmailTemplateList(emailItems);
+      } catch {
+        // non-blocking
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [targetProjectId, effectiveTenantId, session?.access_token]);
 
   const minAllowedFollowUpInput = useMemo(
     () => toLocalDateTimeInputValue(nowTick),
@@ -582,6 +1009,7 @@ export default function CampaignPendingCallsTab({
       setNewSecondaryPhoneInput("");
       setCallTargetPhone(lead.phone || "");
       setCallPlacedForLead(false);
+      setQueueComposerState(null);
       setCustomFieldEdits(nextEdits);
       setEditingFieldKeys({});
       setExpandedHistoryIds({});
@@ -671,6 +1099,7 @@ export default function CampaignPendingCallsTab({
     setCallingActive(false);
     setActiveCallLeadId(null);
     setHydratedLeadId(null);
+    setQueueComposerState(null);
     setValidationError("");
   }
 
@@ -733,6 +1162,148 @@ export default function CampaignPendingCallsTab({
       );
     });
   }, [forms, selectedDisposition]);
+
+  const agentDisplayName =
+    profile?.full_name || profile?.name || session?.user?.email || "";
+
+  const queueMergeTokens = useMemo(() => {
+    const existingCustom = getCustomFields(activeCallLead);
+    return {
+      customer_name: leadNameVal || activeCallLead?.name || "Customer",
+      name: leadNameVal || activeCallLead?.name || "Customer",
+      phone: callTargetPhone || primaryPhoneVal || activeCallLead?.phone || "",
+      email: activeCallLead?.email || "",
+      campaign_name: campaign?.name || "Campaign",
+      campaign: campaign?.name || "Campaign",
+      agent_name: agentDisplayName || "Agent",
+      disposition: selectedDisposition || activeCallLead?.disposition || "",
+      secondary_disposition: selectedSecondaryDisposition || "",
+      follow_up_at: followUpDateTime || activeCallLead?.follow_up_at || "",
+      remark: remark || activeCallLead?.notes || "",
+      ...(typeof existingCustom === "object"
+        ? Object.fromEntries(
+            Object.entries(existingCustom).filter(
+              ([, v]) => typeof v === "string" || typeof v === "number"
+            )
+          )
+        : {}),
+    };
+  }, [
+    leadNameVal,
+    activeCallLead,
+    callTargetPhone,
+    primaryPhoneVal,
+    campaign?.name,
+    agentDisplayName,
+    selectedDisposition,
+    selectedSecondaryDisposition,
+    followUpDateTime,
+    remark,
+  ]);
+
+  function toggleQueueChannelComposer(channel, phoneForRow, rowKey) {
+    setQueueComposerState((prev) =>
+      prev && prev.channel === channel && prev.key === rowKey
+        ? null
+        : { channel, phone: phoneForRow, key: rowKey }
+    );
+  }
+
+  function renderQueueTemplateButtons(phoneForRow, rowKey) {
+    const buttons = [
+      {
+        channel: "whatsapp",
+        label: "WhatsApp",
+        bg: "#f0fdf4",
+        border: "#86efac",
+        color: "#166534",
+      },
+      {
+        channel: "sms",
+        label: "SMS",
+        bg: "#eff6ff",
+        border: "#93c5fd",
+        color: "#1e40af",
+      },
+      {
+        channel: "email",
+        label: "Email",
+        bg: "#f5f3ff",
+        border: "#c4b5fd",
+        color: "#5b21b6",
+      },
+    ];
+
+    const activeForRow =
+      queueComposerState && queueComposerState.key === rowKey
+        ? queueComposerState
+        : null;
+    const templatesForActive =
+      activeForRow?.channel === "whatsapp"
+        ? waTemplateList
+        : activeForRow?.channel === "sms"
+        ? smsTemplateList
+        : emailTemplateList;
+
+    return (
+      <div style={{ display: "grid", gap: 6 }}>
+        <div
+          style={{
+            display: "inline-flex",
+            gap: 6,
+            flexWrap: "wrap",
+            alignItems: "center",
+          }}
+        >
+          {buttons.map((b) => {
+            const isSelected = activeForRow?.channel === b.channel;
+            return (
+              <button
+                key={b.channel}
+                type="button"
+                onClick={() =>
+                  toggleQueueChannelComposer(b.channel, phoneForRow, rowKey)
+                }
+                style={{
+                  padding: "4px 9px",
+                  borderRadius: 6,
+                  border: `1px solid ${isSelected ? b.color : b.border}`,
+                  background: isSelected ? b.color : b.bg,
+                  color: isSelected ? "#ffffff" : b.color,
+                  fontWeight: 700,
+                  fontSize: 11.5,
+                  cursor: "pointer",
+                }}
+              >
+                {b.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeForRow && (
+          <QueueTemplateComposerPanel
+            channel={activeForRow.channel}
+            targetPhone={activeForRow.phone}
+            targetEmail={activeCallLead?.email || ""}
+            templates={templatesForActive}
+            mergeTokens={{
+              ...queueMergeTokens,
+              phone: activeForRow.phone || queueMergeTokens.phone,
+            }}
+            session={session}
+            tenantId={effectiveTenantId}
+            projectId={targetProjectId}
+            leadId={activeCallLead?.id}
+            campaignName={campaign?.name || ""}
+            hidePhoneNumbers={hidePhoneNumbers}
+            onClose={() => setQueueComposerState(null)}
+            onNotify={onNotify}
+          />
+        )}
+      </div>
+    );
+  }
 
   if (!canCall) {
     return (
@@ -1715,13 +2286,13 @@ export default function CampaignPendingCallsTab({
                 </>
               ) : (
                 <>
-                  <span>
+                  <strong>
                     {primaryPhoneVal
                       ? hidePhoneNumbers
                         ? maskPhone(primaryPhoneVal)
                         : primaryPhoneVal
                       : "No primary number"}
-                  </span>
+                  </strong>
                   {primaryPhoneVal && (
                     <>
                       <button
@@ -1759,6 +2330,8 @@ export default function CampaignPendingCallsTab({
                         hidePhoneNumbers={hidePhoneNumbers}
                         onNotify={onNotify}
                       />
+
+                      {renderQueueTemplateButtons(primaryPhoneVal, "primary")}
                     </>
                   )}
                   {canEditPrimaryPhone && (
@@ -1795,7 +2368,7 @@ export default function CampaignPendingCallsTab({
                 }}
               >
                 <span>
-                  {hidePhoneNumbers ? maskPhone(secNum) : secNum}{" "}
+                  <strong>{hidePhoneNumbers ? maskPhone(secNum) : secNum}</strong>{" "}
                   <span style={{ fontSize: 11.5, color: "#64748b" }}>
                     (Secondary)
                   </span>
@@ -1831,6 +2404,7 @@ export default function CampaignPendingCallsTab({
                   onNotify={onNotify}
                   compact
                 />
+                {renderQueueTemplateButtons(secNum, `secondary-${idx}`)}
               </div>
             ))}
 
