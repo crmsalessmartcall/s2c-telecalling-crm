@@ -136,6 +136,28 @@ async function safeRecordAdminActivity(payload) {
   }
 }
 
+function normalizeEmailTemplateRecord(row) {
+  if (!row || typeof row !== "object") return row;
+  const resolvedName = String(row.name || row.template_name || "").trim();
+  const resolvedBody = String(row.body ?? row.content ?? row.message ?? "");
+  const isActive =
+    row.is_active !== undefined
+      ? Boolean(row.is_active)
+      : String(row.status || "Active").toLowerCase() === "active";
+
+  return {
+    ...row,
+    name: resolvedName,
+    template_name: resolvedName,
+    body: resolvedBody,
+    content: row.content ?? resolvedBody,
+    project_id: row.project_id || row.campaign_id || null,
+    campaign_id: row.campaign_id || row.project_id || null,
+    is_active: isActive,
+    status: row.status || (isActive ? "Active" : "Inactive"),
+  };
+}
+
 export async function readGlobalCampaignDefaults(supabase) {
   const defaults = {
     dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
@@ -522,7 +544,9 @@ export async function GET(req) {
     const call_fields = fieldRes.error ? [] : fieldRes.data || [];
     const forms = formRes.error ? [] : formRes.data || [];
     const sms_templates = smsRes.error ? [] : smsRes.data || [];
-    const email_templates = emailRes.error ? [] : emailRes.data || [];
+    const email_templates = emailRes.error
+      ? []
+      : (emailRes.data || []).map(normalizeEmailTemplateRecord);
 
     return NextResponse.json({
       ok: true,
@@ -692,6 +716,8 @@ export async function POST(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const responseItem =
+      kind === "email_template" ? normalizeEmailTemplateRecord(data) : data;
     const effectiveTenantId =
       data?.tenant_id || projInfo?.tenant_id || tenantId || null;
 
@@ -721,6 +747,19 @@ export async function POST(req) {
         campaign: projInfo?.name || projectId || "global",
       },
     });
+
+    if (kind === "email_template") {
+      const createdName = responseItem?.name || payload.name || "Email Template";
+      return NextResponse.json({
+        ok: true,
+        id: responseItem?.id,
+        created_template_name: createdName,
+        message: `Email template "${createdName}" created successfully.`,
+        template: responseItem,
+        item: responseItem,
+        data: responseItem,
+      });
+    }
 
     return NextResponse.json({ ok: true, id: data?.id, item: data, data });
   } catch (err) {
@@ -896,6 +935,8 @@ export async function PATCH(req) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const responseItem =
+      kind === "email_template" ? normalizeEmailTemplateRecord(data) : data;
     const rowProjId = data?.project_id || data?.campaign_id || null;
     const projInfo = await resolveProjectInfo(supabase, rowProjId);
     const tenantId = await resolveTenantId({
@@ -931,6 +972,16 @@ export async function PATCH(req) {
         campaign: projInfo?.name || rowProjId || "global",
       },
     });
+
+    if (kind === "email_template") {
+      return NextResponse.json({
+        ok: true,
+        id: responseItem?.id,
+        template: responseItem,
+        item: responseItem,
+        data: responseItem,
+      });
+    }
 
     return NextResponse.json({ ok: true, id: data?.id, item: data, data });
   } catch (err) {
