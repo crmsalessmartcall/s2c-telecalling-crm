@@ -289,8 +289,11 @@ export async function POST(request) {
       created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
     });
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    if (error || !data?.id) {
+      return NextResponse.json(
+        { error: error?.message || "Database insert returned no record id." },
+        { status: 400 }
+      );
     }
 
     return NextResponse.json(
@@ -422,12 +425,17 @@ export async function DELETE(request) {
       deleteQuery = deleteQuery.eq("tenant_id", tenantId);
     }
 
-    const { error } = await deleteQuery;
+    const { data, error } = await deleteQuery.select("id");
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, deleted: true, deleted_id: id });
+    return NextResponse.json({
+      ok: true,
+      deleted: true,
+      deleted_id: id,
+      deleted_count: Array.isArray(data) ? data.length : 0,
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to delete SMS template" },
