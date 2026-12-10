@@ -246,7 +246,7 @@ function TemplateComposerPanel({
           mergeTokens.campaign_name || "your enquiry"
         }.`
   );
-  const [sending, setSending] = useState(false);
+  const [openingApp, setOpeningApp] = useState(false);
 
   function handlePickTemplate(nextId) {
     setSelectedTemplateId(nextId);
@@ -265,15 +265,15 @@ function TemplateComposerPanel({
     );
   }
 
-  function handleSendTemplate() {
-    if (sending) return;
+  function handleOpenDeviceChannel() {
+    if (openingApp) return;
     const trimmedMsg = messageBody.trim();
     if (!trimmedMsg) {
-      onNotify?.("Please enter a message before sending.");
+      onNotify?.("Please enter a message first.");
       return;
     }
 
-    setSending(true);
+    setOpeningApp(true);
     try {
       if (channel === "whatsapp") {
         const digits = String(targetPhone || "").replace(/\D/g, "");
@@ -301,7 +301,7 @@ function TemplateComposerPanel({
           window.location.href = smsUrl;
         }
         onNotify?.(
-          `Opened SMS app for ${
+          `Opened mobile SMS app for ${
             hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone || "prospect"
           }.`
         );
@@ -319,14 +319,14 @@ function TemplateComposerPanel({
           window.location.href = `mailto:${toAddr}?subject=${subj}&body=${body}`;
         }
         onNotify?.(
-          `Opened Email app${
+          `Opened email app${
             recipientEmail.trim() ? ` for ${recipientEmail.trim()}` : ""
           }.`
         );
         onClose?.();
       }
     } finally {
-      setSending(false);
+      setOpeningApp(false);
     }
   }
 
@@ -354,7 +354,7 @@ function TemplateComposerPanel({
           {channel === "whatsapp"
             ? "WhatsApp Template"
             : channel === "sms"
-            ? "SMS Template"
+            ? "Mobile SMS Template"
             : "Email Template"}{" "}
           ({templates.length})
         </strong>
@@ -474,8 +474,8 @@ function TemplateComposerPanel({
         </button>
         <button
           type="button"
-          disabled={sending}
-          onClick={handleSendTemplate}
+          disabled={openingApp}
+          onClick={handleOpenDeviceChannel}
           style={{
             padding: "5px 12px",
             borderRadius: 6,
@@ -484,16 +484,14 @@ function TemplateComposerPanel({
             color: "#ffffff",
             fontWeight: 700,
             fontSize: 12,
-            cursor: sending ? "not-allowed" : "pointer",
+            cursor: openingApp ? "not-allowed" : "pointer",
           }}
         >
-          {sending
-            ? "Opening..."
-            : channel === "whatsapp"
-            ? "Send on WhatsApp"
+          {channel === "whatsapp"
+            ? "Open WhatsApp"
             : channel === "sms"
-            ? "Send SMS"
-            : "Send Email"}
+            ? "Open Mobile SMS"
+            : "Open Email App"}
         </button>
       </div>
     </div>
