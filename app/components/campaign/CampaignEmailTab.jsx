@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
 const STANDARD_VARIABLES = [
@@ -32,7 +32,9 @@ function getAuthToken(session) {
       if (!raw) continue;
       const parsed = JSON.parse(raw);
       if (parsed?.access_token) return parsed.access_token;
-      if (parsed?.currentSession?.access_token) return parsed.currentSession.access_token;
+      if (parsed?.currentSession?.access_token) {
+        return parsed.currentSession.access_token;
+      }
     }
   } catch {
     // ignore storage errors
@@ -44,11 +46,54 @@ function getItemProjectId(item) {
   return item?.project_id || item?.campaign_id || item?.projectId || "";
 }
 
+function normalizeEmailTemplate(item, fallback = {}) {
+  if (!item || typeof item !== "object") return null;
+  const resolvedName = String(
+    item.name || item.template_name || fallback.name || ""
+  ).trim();
+  const resolvedBody = String(
+    item.body ?? item.html_body ?? item.content ?? fallback.body ?? ""
+  );
+  const isActive =
+    item.is_active !== undefined
+      ? Boolean(item.is_active)
+      : item.status
+      ? String(item.status).toLowerCase() === "active"
+      : fallback.status
+      ? String(fallback.status).toLowerCase() === "active"
+      : true;
+
+  return {
+    ...fallback,
+    ...item,
+    id: item.id || item.template_id || fallback.id || `email-${Date.now()}`,
+    name: resolvedName,
+    template_name: resolvedName,
+    project_id: item.project_id || item.campaign_id || fallback.project_id || "",
+    campaign_id: item.campaign_id || item.project_id || fallback.campaign_id || "",
+    from_name: item.from_name ?? item.sender_name ?? fallback.from_name ?? "",
+    reply_to:
+      item.reply_to || item.reply_to_email || fallback.reply_to || "",
+    status: item.status || (isActive ? "active" : "inactive"),
+    is_active: isActive,
+    subject: String(item.subject ?? fallback.subject ?? ""),
+    body: resolvedBody,
+    variable_fallbacks:
+      item.variable_fallbacks && typeof item.variable_fallbacks === "object"
+        ? item.variable_fallbacks
+        : item.variable_defaults && typeof item.variable_defaults === "object"
+        ? item.variable_defaults
+        : fallback.variable_fallbacks || {},
+  };
+}
+
 function extractVariables(...texts) {
   const seen = new Set();
   const keys = [];
   for (const text of texts) {
-    const matches = [...String(text || "").matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)];
+    const matches = [
+      ...String(text || "").matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g),
+    ];
     for (const m of matches) {
       const key = String(m[1] || "").trim();
       if (key && !seen.has(key)) {
@@ -65,13 +110,34 @@ function renderWithFallbacks(text = "", fallbacks = {}, campaignName = "") {
     ...SAMPLE_VALUES,
     campaign_name: campaignName || SAMPLE_VALUES.campaign_name,
   };
-  return String(text || "").replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, rawKey) => {
-    const key = String(rawKey || "").trim();
-    const fb = fallbacks?.[key];
-    if (fb !== undefined && String(fb).trim() !== "") return String(fb);
-    if (sample[key] !== undefined && String(sample[key]).trim() !== "") return String(sample[key]);
-    return `[${key}]`;
-  });
+  return String(text || "").replace(
+    /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g,
+    (_match, rawKey) => {
+      const key = String(rawKey || "").trim();
+      const fb = fallbacks?.[key];
+      if (fb !== undefined && String(fb).trim() !== "") return String(fb);
+      if (sample[key] !== undefined && String(sample[key]).trim() !== "") {
+        return String(sample[key]);
+      }
+      return `[${key}]`;
+    }
+  );
+}
+
+function applyTemplatesUpdate(onTemplatesChange, updaterOrList) {
+  if (typeof onTemplatesChange !== "function") return;
+  try {
+    onTemplatesChange((prev = []) => {
+      const base = Array.isArray(prev) ? prev : [];
+      return typeof updaterOrList === "function"
+        ? updaterOrList(base)
+        : updaterOrList;
+    });
+  } catch {
+    if (typeof updaterOrList !== "function") {
+      onTemplatesChange(updaterOrList);
+    }
+  }
 }
 
 export default function CampaignEmailTab({
@@ -90,9 +156,14 @@ export default function CampaignEmailTab({
   const bodyRef = useRef(null);
   const activeTargetRef = useRef("body");
 
-  const projectId = campaign?.id || "";
+  const projectId = String(campaign?.id || "").trim();
   const projectName = campaign?.name || "";
+  const effectiveTenantId = String(
+    selectedTenantScope || campaign?.tenant_id || profile?.tenant_id || ""
+  ).trim();
 
+  const [fetchedTemplates, setFetchedTemplates] = useState([]);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [editingId, setEditingId] = useState("");
   const [name, setName] = useState("");
   const [fromName, setFromName] = useState("");
@@ -115,7 +186,9 @@ export default function CampaignEmailTab({
       map.set(v.key, { ...v, isCustom: false });
     }
     for (const f of callFields || []) {
-      const rawKey = String(f?.field_key || f?.key || f?.name || f?.label || "")
+      const rawKey = String(
+        f?.field_key || f?.key || f?.name || f?.label || ""
+      )
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9_]+/g, "_")
@@ -131,14 +204,101 @@ export default function CampaignEmailTab({
     return Array.from(map.values());
   }, [callFields]);
 
+  const fetchEmailTemplates = useCallback(
+    async ({ signal = null } = {}) => {
+      if (!projectId && !effectiveTenantId) {
+        setFetchedTemplates([]);
+        return [];
+      }
+
+      setLoadingTemplates(true);
+      try {
+        const params = new URLSearchParams();
+        if (projectId) {
+          params.set("project_id", projectId);
+          params.set("campaign_id", projectId);
+        }
+        if (effectiveTenantId) {
+          params.set("tenant_id", effectiveTenantId);
+        }
+
+        const token = getAuthToken(session);
+        const res = await fetch(`/api/email-templates?${params.toString()}`, {
+          method: "GET",
+          headers: {
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(effectiveTenantId ? { "x-tenant-id": effectiveTenantId } : {}),
+          },
+          cache: "no-store",
+          signal: signal || undefined,
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (signal?.aborted) return [];
+        if (!res.ok) return [];
+
+        const rawList = Array.isArray(data?.templates)
+          ? data.templates
+          : Array.isArray(data?.email_templates)
+          ? data.email_templates
+          : Array.isArray(data?.data)
+          ? data.data
+          : [];
+
+        const normalized = rawList
+          .map((item) => normalizeEmailTemplate(item))
+          .filter(Boolean);
+
+        setFetchedTemplates(normalized);
+        applyTemplatesUpdate(onTemplatesChange, normalized);
+        return normalized;
+      } catch (err) {
+        if (err?.name === "AbortError" || signal?.aborted) return [];
+        return [];
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingTemplates(false);
+        }
+      }
+    },
+    [projectId, effectiveTenantId, session, onTemplatesChange]
+  );
+
+  useEffect(() => {
+    setErrorMsg("");
+    const controller = new AbortController();
+    fetchEmailTemplates({ signal: controller.signal });
+    return () => controller.abort();
+  }, [projectId, effectiveTenantId, fetchEmailTemplates]);
+
+  const mergedTemplates = useMemo(() => {
+    const propList = Array.isArray(emailTemplates) ? emailTemplates : [];
+    const byId = new Map();
+
+    for (const item of fetchedTemplates) {
+      const norm = normalizeEmailTemplate(item);
+      if (norm?.id) {
+        byId.set(String(norm.id), norm);
+      }
+    }
+    for (const item of propList) {
+      const norm = normalizeEmailTemplate(item);
+      if (norm?.id) {
+        const existing = byId.get(String(norm.id));
+        byId.set(String(norm.id), existing ? { ...existing, ...norm } : norm);
+      }
+    }
+
+    return Array.from(byId.values());
+  }, [fetchedTemplates, emailTemplates]);
+
   const filteredTemplates = useMemo(() => {
-    const list = Array.isArray(emailTemplates) ? emailTemplates : [];
-    if (!projectId) return list;
-    return list.filter((t) => {
+    if (!projectId) return mergedTemplates;
+    return mergedTemplates.filter((t) => {
       const pid = getItemProjectId(t);
       return !pid || String(pid) === String(projectId);
     });
-  }, [emailTemplates, projectId]);
+  }, [mergedTemplates, projectId]);
 
   const usedKeys = useMemo(() => {
     const tokenKeys = extractVariables(subject, body);
@@ -147,10 +307,6 @@ export default function CampaignEmailTab({
     );
     return Array.from(new Set([...tokenKeys, ...fbKeys]));
   }, [subject, body, fallbacks]);
-
-  useEffect(() => {
-    setErrorMsg("");
-  }, [projectId]);
 
   function resetForm() {
     setEditingId("");
@@ -173,13 +329,19 @@ export default function CampaignEmailTab({
     setEditingId(String(tpl.id || ""));
     setName(tpl.name || tpl.template_name || "");
     setFromName(tpl.from_name || tpl.sender_name || "");
-    setReplyTo(tpl.reply_to || "");
-    setStatus(String(tpl.status || "active").toLowerCase());
+    setReplyTo(tpl.reply_to || tpl.reply_to_email || "");
+    setStatus(String(tpl.status || (tpl.is_active === false ? "inactive" : "active")).toLowerCase());
     setSubject(tpl.subject || "");
     setBody(tpl.body || tpl.html_body || tpl.content || "");
-    setFallbacks(
+    const fbSource =
       tpl.variable_fallbacks && typeof tpl.variable_fallbacks === "object"
-        ? { ...tpl.variable_fallbacks }
+        ? tpl.variable_fallbacks
+        : tpl.variable_defaults && typeof tpl.variable_defaults === "object"
+        ? tpl.variable_defaults
+        : null;
+    setFallbacks(
+      fbSource
+        ? { ...fbSource }
         : {
             lead_name: "there",
             company: "your company",
@@ -265,15 +427,19 @@ export default function CampaignEmailTab({
       id: editingId || undefined,
       project_id: projectId || undefined,
       campaign_id: projectId || undefined,
-      tenant_id: selectedTenantScope || profile?.tenant_id || undefined,
+      tenant_id: effectiveTenantId || undefined,
       name: cleanName,
+      template_name: cleanName,
       from_name: fromName.trim() || null,
       reply_to: replyTo.trim() || null,
+      reply_to_email: replyTo.trim() || null,
       status,
+      is_active: status === "active",
       subject: cleanSubject,
       body: cleanBody,
       variables: usedKeys,
       variable_fallbacks: cleanFallbacks,
+      variable_defaults: cleanFallbacks,
     };
 
     setSaving(true);
@@ -284,11 +450,12 @@ export default function CampaignEmailTab({
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(effectiveTenantId ? { "x-tenant-id": effectiveTenantId } : {}),
         },
         body: JSON.stringify(payload),
       });
 
-      const record =
+      const rawRecord =
         res?.data?.email_template ||
         res?.data?.template ||
         res?.data?.item || {
@@ -297,12 +464,22 @@ export default function CampaignEmailTab({
           updated_at: new Date().toISOString(),
         };
 
-      if (typeof onTemplatesChange === "function") {
-        onTemplatesChange((prev = []) => {
-          const list = Array.isArray(prev) ? prev : [];
+      const record = normalizeEmailTemplate(rawRecord, payload);
+
+      if (record) {
+        setFetchedTemplates((prev) => {
+          const exists = prev.some((x) => String(x.id) === String(record.id));
+          return exists
+            ? prev.map((x) => (String(x.id) === String(record.id) ? record : x))
+            : [record, ...prev];
+        });
+
+        applyTemplatesUpdate(onTemplatesChange, (list) => {
           const exists = list.some((x) => String(x.id) === String(record.id));
           if (exists) {
-            return list.map((x) => (String(x.id) === String(record.id) ? record : x));
+            return list.map((x) =>
+              String(x.id) === String(record.id) ? record : x
+            );
           }
           return [record, ...list];
         });
@@ -319,6 +496,7 @@ export default function CampaignEmailTab({
             ? `Updated Email template "${cleanName}".`
             : `Created Email template "${cleanName}".`
         );
+        await fetchEmailTemplates();
         await onReloadAll?.();
       }
 
@@ -336,21 +514,28 @@ export default function CampaignEmailTab({
     setErrorMsg("");
     try {
       const token = getAuthToken(session);
-      const params = new URLSearchParams({ channel: "email", id: String(tpl.id) });
+      const params = new URLSearchParams({
+        channel: "email",
+        id: String(tpl.id),
+      });
       if (projectId) params.set("project_id", String(projectId));
+      if (effectiveTenantId) params.set("tenant_id", String(effectiveTenantId));
 
       const res = await safeJsonFetch(`/api/call-config?${params.toString()}`, {
         method: "DELETE",
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(effectiveTenantId ? { "x-tenant-id": effectiveTenantId } : {}),
         },
       });
 
-      if (typeof onTemplatesChange === "function") {
-        onTemplatesChange((prev = []) =>
-          (prev || []).filter((x) => String(x.id) !== String(tpl.id))
-        );
-      }
+      setFetchedTemplates((prev) =>
+        prev.filter((x) => String(x.id) !== String(tpl.id))
+      );
+
+      applyTemplatesUpdate(onTemplatesChange, (list) =>
+        list.filter((x) => String(x.id) !== String(tpl.id))
+      );
 
       if (String(editingId) === String(tpl.id)) {
         resetForm();
@@ -358,10 +543,12 @@ export default function CampaignEmailTab({
 
       if (!res?.ok) {
         onNotify?.(
-          res?.data?.error || `Removed Email template "${tpl.name || "template"}" from view.`
+          res?.data?.error ||
+            `Removed Email template "${tpl.name || "template"}" from view.`
         );
       } else {
         onNotify?.(`Deleted Email template "${tpl.name || "template"}".`);
+        await fetchEmailTemplates();
         await onReloadAll?.();
       }
     } catch (err) {
@@ -399,8 +586,9 @@ export default function CampaignEmailTab({
               {editingId ? "Edit Email Template" : "Create Email Template"}
             </h3>
             <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
-              Campaign: <strong>{projectName || "Selected Campaign"}</strong> • Click a field
-              (Subject or Body) then insert <code>{"{{variable}}"}</code> tokens.
+              Campaign: <strong>{projectName || "Selected Campaign"}</strong> • Click
+              a field (Subject or Body) then insert <code>{"{{variable}}"}</code>{" "}
+              tokens.
             </p>
           </div>
           {editingId && (
@@ -431,7 +619,9 @@ export default function CampaignEmailTab({
               gap: 12,
             }}
           >
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Template Name *
               <input
                 type="text"
@@ -449,7 +639,9 @@ export default function CampaignEmailTab({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               From Name
               <input
                 type="text"
@@ -466,7 +658,9 @@ export default function CampaignEmailTab({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Reply-To Email
               <input
                 type="email"
@@ -483,7 +677,9 @@ export default function CampaignEmailTab({
               />
             </label>
 
-            <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+            <label
+              style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+            >
               Status
               <select
                 value={status}
@@ -532,7 +728,9 @@ export default function CampaignEmailTab({
             </div>
           </div>
 
-          <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+          <label
+            style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+          >
             Subject Line *
             <input
               ref={subjectRef}
@@ -554,7 +752,9 @@ export default function CampaignEmailTab({
             />
           </label>
 
-          <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+          <label
+            style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}
+          >
             Email Body *
             <textarea
               ref={bodyRef}
@@ -604,7 +804,12 @@ export default function CampaignEmailTab({
                 {usedKeys.map((k) => (
                   <label
                     key={k}
-                    style={{ display: "grid", gap: 3, fontSize: 11, fontWeight: 600 }}
+                    style={{
+                      display: "grid",
+                      gap: 3,
+                      fontSize: 11,
+                      fontWeight: 600,
+                    }}
                   >
                     <code>{`{{${k}}}`}</code>
                     <input
@@ -612,7 +817,10 @@ export default function CampaignEmailTab({
                       placeholder={`Fallback for ${k}`}
                       value={fallbacks?.[k] ?? ""}
                       onChange={(e) =>
-                        setFallbacks((prev) => ({ ...prev, [k]: e.target.value }))
+                        setFallbacks((prev) => ({
+                          ...prev,
+                          [k]: e.target.value,
+                        }))
                       }
                       disabled={!canManageCampaign}
                       style={{
@@ -645,13 +853,17 @@ export default function CampaignEmailTab({
             <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>
               Subject: {previewSubject || "—"}
             </div>
-            <div style={{ fontSize: 13, color: "#334155", whiteSpace: "pre-wrap" }}>
+            <div
+              style={{ fontSize: 13, color: "#334155", whiteSpace: "pre-wrap" }}
+            >
               {previewBody || "Email body preview will appear here."}
             </div>
           </div>
 
           {errorMsg && (
-            <div style={{ fontSize: 12, fontWeight: 600, color: "#b91c1c" }}>{errorMsg}</div>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "#b91c1c" }}>
+              {errorMsg}
+            </div>
           )}
 
           {canManageCampaign && (
@@ -691,11 +903,41 @@ export default function CampaignEmailTab({
           gap: 10,
         }}
       >
-        <h4 style={{ margin: 0, fontSize: 14, color: "#0f172a" }}>
-          Saved Email Templates ({filteredTemplates.length})
-        </h4>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <h4 style={{ margin: 0, fontSize: 14, color: "#0f172a" }}>
+            Saved Email Templates ({filteredTemplates.length})
+          </h4>
+          <button
+            type="button"
+            onClick={() => fetchEmailTemplates()}
+            disabled={loadingTemplates}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid #cbd5e1",
+              background: "#f8fafc",
+              color: "#334155",
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: loadingTemplates ? "not-allowed" : "pointer",
+            }}
+          >
+            {loadingTemplates ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
 
-        {filteredTemplates.length === 0 ? (
+        {loadingTemplates && filteredTemplates.length === 0 ? (
+          <p style={{ margin: 0, fontSize: 13, color: "#64748b" }}>
+            Loading Email templates...
+          </p>
+        ) : filteredTemplates.length === 0 ? (
           <p style={{ margin: 0, fontSize: 13, color: "#64748b" }}>
             No Email templates configured for this campaign yet.
           </p>
@@ -703,8 +945,11 @@ export default function CampaignEmailTab({
           <div style={{ display: "grid", gap: 10 }}>
             {filteredTemplates.map((tpl, idx) => {
               const id = tpl.id || `email-${idx}`;
-              const tplName = tpl.name || tpl.template_name || `Email Template ${idx + 1}`;
-              const tplStatus = String(tpl.status || "active").toLowerCase();
+              const tplName =
+                tpl.name || tpl.template_name || `Email Template ${idx + 1}`;
+              const tplStatus = String(
+                tpl.status || (tpl.is_active === false ? "inactive" : "active")
+              ).toLowerCase();
 
               return (
                 <div
@@ -722,7 +967,14 @@ export default function CampaignEmailTab({
                   }}
                 >
                   <div style={{ display: "grid", gap: 4, maxWidth: 760 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
                       <strong style={{ fontSize: 13 }}>{tplName}</strong>
                       <span
                         style={{
@@ -730,24 +982,39 @@ export default function CampaignEmailTab({
                           borderRadius: 999,
                           fontSize: 11,
                           fontWeight: 700,
-                          background: tplStatus === "active" ? "#dcfce7" : "#e2e8f0",
-                          color: tplStatus === "active" ? "#166534" : "#475569",
+                          background:
+                            tplStatus === "active" ? "#dcfce7" : "#e2e8f0",
+                          color:
+                            tplStatus === "active" ? "#166534" : "#475569",
                         }}
                       >
                         {tplStatus}
                       </span>
-                      {tpl.reply_to && (
+                      {(tpl.reply_to || tpl.reply_to_email) && (
                         <span style={{ fontSize: 11, color: "#475569" }}>
-                          Reply-To: <code>{tpl.reply_to}</code>
+                          Reply-To:{" "}
+                          <code>{tpl.reply_to || tpl.reply_to_email}</code>
                         </span>
                       )}
                     </div>
                     {tpl.subject && (
-                      <div style={{ fontSize: 12, fontWeight: 600, color: "#0f172a" }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: "#0f172a",
+                        }}
+                      >
                         Subject: {tpl.subject}
                       </div>
                     )}
-                    <div style={{ fontSize: 12, color: "#334155", whiteSpace: "pre-wrap" }}>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "#334155",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
                       {tpl.body || tpl.html_body || tpl.content || ""}
                     </div>
                   </div>
@@ -782,7 +1049,10 @@ export default function CampaignEmailTab({
                           color: "#b91c1c",
                           fontSize: 12,
                           fontWeight: 600,
-                          cursor: deletingId === String(id) ? "not-allowed" : "pointer",
+                          cursor:
+                            deletingId === String(id)
+                              ? "not-allowed"
+                              : "pointer",
                         }}
                       >
                         {deletingId === String(id) ? "Deleting..." : "Delete"}
