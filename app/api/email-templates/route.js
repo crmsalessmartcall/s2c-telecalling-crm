@@ -4,6 +4,8 @@ import { getServiceSupabase } from "@/lib/supabaseServer";
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const TABLE_CANDIDATES = ["campaign_email_templates", "email_templates"];
+
 function isUuid(val) {
   return UUID_REGEX.test(String(val || "").trim());
 }
@@ -107,20 +109,76 @@ function isMissingColumnError(err, colName) {
   );
 }
 
+function isMissingTableError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes("relation") ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table") ||
+    msg.includes("schema cache")
+  );
+}
+
+function resolvePlaceholdersObject(source) {
+  const candidate =
+    source?.variable_defaults ??
+    source?.default_placeholders ??
+    source?.fallback_values ??
+    source?.fallbacks;
+
+  if (!candidate) return {};
+  if (typeof candidate === "string") {
+    try {
+      const parsed = JSON.parse(candidate);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof candidate === "object" && !Array.isArray(candidate)
+    ? candidate
+    : {};
+}
+
+function normalizeTemplateRow(row) {
+  if (!row || typeof row !== "object") return row;
+  const placeholders = resolvePlaceholdersObject(row);
+  return {
+    ...row,
+    project_id: row.project_id || row.campaign_id || null,
+    campaign_id: row.campaign_id || row.project_id || null,
+    variable_defaults: placeholders,
+    default_placeholders: placeholders,
+    is_active:
+      row.is_active !== undefined
+        ? Boolean(row.is_active)
+        : String(row.status || "Active").toLowerCase() === "active",
+  };
+}
+
 const OPTIONAL_COLS = [
+  "project_id",
+  "campaign_id",
   "from_name",
   "reply_to_email",
   "variable_defaults",
+  "default_placeholders",
+  "fallback_values",
   "is_default",
   "is_active",
+  "status",
+  "content",
   "created_by",
+  "updated_at",
 ];
 
-async function safeInsertTemplate(supabase, payload) {
+async function safeInsertTemplateInTable(supabase, table, payload) {
   const current = { ...payload };
   for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
     const res = await supabase
-      .from("campaign_email_templates")
+      .from(table)
       .insert(current)
       .select("*")
       .single();
@@ -132,20 +190,24 @@ async function safeInsertTemplate(supabase, payload) {
     if (!badCol) return res;
     delete current[badCol];
   }
-  return await supabase
-    .from("campaign_email_templates")
-    .insert(current)
-    .select("*")
-    .single();
+  return await supabase.from(table).insert(current).select("*").single();
 }
 
-async function safeUpdateTemplate(supabase, id, tenantId, updates) {
+async function safeInsertTemplate(supabase, payload) {
+  let lastRes = null;
+  for (const table of TABLE_CANDIDATES) {
+    const res = await safeInsertTemplateInTable(supabase, table, payload);
+    if (!res.error) return res;
+    lastRes = res;
+    if (!isMissingTableError(res.error)) return res;
+  }
+  return lastRes;
+}
+
+async function safeUpdateTemplateInTable(supabase, table, id, tenantId, updates) {
   const current = { ...updates };
   for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
-    let q = supabase
-      .from("campaign_email_templates")
-      .update(current)
-      .eq("id", id);
+    let q = supabase.from(table).update(current).eq("id", id);
     if (tenantId && isUuid(tenantId)) {
       q = q.eq("tenant_id", tenantId);
     }
@@ -158,14 +220,61 @@ async function safeUpdateTemplate(supabase, id, tenantId, updates) {
     if (!badCol) return res;
     delete current[badCol];
   }
-  let fallbackQ = supabase
-    .from("campaign_email_templates")
-    .update(current)
-    .eq("id", id);
+  let fallbackQ = supabase.from(table).update(current).eq("id", id);
   if (tenantId && isUuid(tenantId)) {
     fallbackQ = fallbackQ.eq("tenant_id", tenantId);
   }
   return await fallbackQ.select("*").single();
+}
+
+async function safeUpdateTemplate(supabase, id, tenantId, updates) {
+  let lastRes = null;
+  for (const table of TABLE_CANDIDATES) {
+    const res = await safeUpdateTemplateInTable(
+      supabase,
+      table,
+      id,
+      tenantId,
+      updates
+    );
+    if (!res.error) return res;
+    lastRes = res;
+    if (!isMissingTableError(res.error)) return res;
+  }
+  return lastRes;
+}
+
+async function queryTemplatesFromTable(supabase, table, tenantId, projectId) {
+  const runQuery = async (projectCol) => {
+    let q = supabase
+      .from(table)
+      .select("*")
+      .order("created_at", { ascending: true });
+
+    if (tenantId && isUuid(tenantId)) {
+      q = q.eq("tenant_id", tenantId);
+    }
+    if (projectId && projectId !== "all" && isUuid(projectId) && projectCol) {
+      q = q.eq(projectCol, projectId);
+    }
+    return await q;
+  };
+
+  let res = await runQuery("project_id");
+  if (res.error && isMissingColumnError(res.error, "project_id")) {
+    res = await runQuery("campaign_id");
+  }
+  if (res.error && isMissingColumnError(res.error, "created_at")) {
+    let fallbackQ = supabase.from(table).select("*");
+    if (tenantId && isUuid(tenantId)) {
+      fallbackQ = fallbackQ.eq("tenant_id", tenantId);
+    }
+    if (projectId && projectId !== "all" && isUuid(projectId)) {
+      fallbackQ = fallbackQ.eq("project_id", projectId);
+    }
+    res = await fallbackQ;
+  }
+  return res;
 }
 
 export async function GET(request) {
@@ -191,33 +300,49 @@ export async function GET(request) {
     });
 
     if (!tenantId && (!projectId || projectId === "all")) {
-      return NextResponse.json({ ok: true, templates: [] });
+      return NextResponse.json({
+        ok: true,
+        templates: [],
+        email_templates: [],
+      });
     }
 
-    let query = supabase
-      .from("campaign_email_templates")
-      .select("*")
-      .order("created_at", { ascending: true });
-
-    if (tenantId && isUuid(tenantId)) {
-      query = query.eq("tenant_id", tenantId);
+    let finalRes = null;
+    for (const table of TABLE_CANDIDATES) {
+      const res = await queryTemplatesFromTable(
+        supabase,
+        table,
+        tenantId,
+        projectId
+      );
+      if (!res.error) {
+        finalRes = res;
+        break;
+      }
+      finalRes = res;
+      if (!isMissingTableError(res.error)) break;
     }
-    if (projectId && projectId !== "all" && isUuid(projectId)) {
-      query = query.eq("project_id", projectId);
+
+    if (finalRes?.error) {
+      return NextResponse.json(
+        { error: finalRes.error.message },
+        { status: 400 }
+      );
     }
 
-    const { data, error } = await query;
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-
-    const sorted = Array.isArray(data)
-      ? [...data].sort(
-          (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
-        )
+    const normalized = Array.isArray(finalRes?.data)
+      ? finalRes.data.map(normalizeTemplateRow)
       : [];
 
-    return NextResponse.json({ ok: true, templates: sorted });
+    const sorted = [...normalized].sort(
+      (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
+    );
+
+    return NextResponse.json({
+      ok: true,
+      templates: sorted,
+      email_templates: sorted,
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to load Email templates" },
@@ -245,7 +370,9 @@ export async function POST(request) {
     const tenantId = await resolveTenantId(supabase, request, profile, body);
     const name = String(body?.name || "").trim();
     const subject = String(body?.subject || "").trim();
-    const templateBody = String(body?.body || body?.message || "").trim();
+    const templateBody = String(
+      body?.body ?? body?.content ?? body?.message ?? ""
+    ).trim();
 
     if (!tenantId || !projectId || !name || !subject || !templateBody) {
       return NextResponse.json(
@@ -266,31 +393,38 @@ export async function POST(request) {
 
     const isDefault = Boolean(body?.is_default);
     if (isDefault) {
-      await supabase
-        .from("campaign_email_templates")
-        .update({ is_default: false })
-        .eq("tenant_id", tenantId)
-        .eq("project_id", projectId);
+      for (const table of TABLE_CANDIDATES) {
+        const resetRes = await supabase
+          .from(table)
+          .update({ is_default: false })
+          .eq("tenant_id", tenantId)
+          .eq("project_id", projectId);
+        if (!resetRes.error || !isMissingTableError(resetRes.error)) break;
+      }
     }
 
     const createdByCandidate = String(
       profile?.id || body?.created_by || ""
     ).trim();
+    const placeholders = resolvePlaceholdersObject(body);
+    const isActive = body?.is_active !== false;
 
     const { data, error } = await safeInsertTemplate(supabase, {
       tenant_id: tenantId,
       project_id: projectId,
+      campaign_id: projectId,
       name,
       from_name: String(body?.from_name || "").trim(),
       reply_to_email: String(body?.reply_to_email || "").trim(),
       subject,
       body: templateBody,
-      variable_defaults:
-        body?.variable_defaults && typeof body.variable_defaults === "object"
-          ? body.variable_defaults
-          : {},
+      content: templateBody,
+      variable_defaults: placeholders,
+      default_placeholders: placeholders,
+      fallback_values: placeholders,
       is_default: isDefault,
-      is_active: body?.is_active !== false,
+      is_active: isActive,
+      status: isActive ? "Active" : "Inactive",
       created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
     });
 
@@ -298,8 +432,16 @@ export async function POST(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const normalized = normalizeTemplateRow(data);
+
     return NextResponse.json(
-      { ok: true, id: data?.id, template: data, item: data },
+      {
+        ok: true,
+        id: normalized?.id,
+        template: normalized,
+        item: normalized,
+        data: normalized,
+      },
       { status: 201 }
     );
   } catch (err) {
@@ -341,14 +483,31 @@ export async function PATCH(request) {
       updates.reply_to_email = String(body.reply_to_email || "").trim();
     }
     if (body?.subject !== undefined) updates.subject = String(body.subject).trim();
-    if (body?.body !== undefined || body?.message !== undefined) {
-      updates.body = String(body?.body ?? body?.message ?? "").trim();
+    if (
+      body?.body !== undefined ||
+      body?.content !== undefined ||
+      body?.message !== undefined
+    ) {
+      const nextBody = String(
+        body?.body ?? body?.content ?? body?.message ?? ""
+      ).trim();
+      updates.body = nextBody;
+      updates.content = nextBody;
     }
     if (body?.is_active !== undefined) {
       updates.is_active = Boolean(body.is_active);
+      updates.status = Boolean(body.is_active) ? "Active" : "Inactive";
     }
-    if (body?.variable_defaults && typeof body.variable_defaults === "object") {
-      updates.variable_defaults = body.variable_defaults;
+    if (
+      body?.variable_defaults !== undefined ||
+      body?.default_placeholders !== undefined ||
+      body?.fallback_values !== undefined ||
+      body?.fallbacks !== undefined
+    ) {
+      const placeholders = resolvePlaceholdersObject(body);
+      updates.variable_defaults = placeholders;
+      updates.default_placeholders = placeholders;
+      updates.fallback_values = placeholders;
     }
     if (body?.is_default !== undefined) {
       updates.is_default = Boolean(body.is_default);
@@ -356,14 +515,17 @@ export async function PATCH(request) {
         body?.project_id || body?.campaign_id || ""
       ).trim();
       if (updates.is_default && isUuid(targetProjectId)) {
-        let resetQuery = supabase
-          .from("campaign_email_templates")
-          .update({ is_default: false })
-          .eq("project_id", targetProjectId);
-        if (tenantId && isUuid(tenantId)) {
-          resetQuery = resetQuery.eq("tenant_id", tenantId);
+        for (const table of TABLE_CANDIDATES) {
+          let resetQuery = supabase
+            .from(table)
+            .update({ is_default: false })
+            .eq("project_id", targetProjectId);
+          if (tenantId && isUuid(tenantId)) {
+            resetQuery = resetQuery.eq("tenant_id", tenantId);
+          }
+          const resetRes = await resetQuery;
+          if (!resetRes.error || !isMissingTableError(resetRes.error)) break;
         }
-        await resetQuery;
       }
     }
 
@@ -377,7 +539,14 @@ export async function PATCH(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, template: data, item: data });
+    const normalized = normalizeTemplateRow(data);
+
+    return NextResponse.json({
+      ok: true,
+      template: normalized,
+      item: normalized,
+      data: normalized,
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to update Email template" },
@@ -419,18 +588,26 @@ export async function DELETE(request) {
       );
     }
 
-    let deleteQuery = supabase
-      .from("campaign_email_templates")
-      .delete()
-      .eq("id", id);
-
-    if (tenantId && isUuid(tenantId)) {
-      deleteQuery = deleteQuery.eq("tenant_id", tenantId);
+    let lastRes = null;
+    for (const table of TABLE_CANDIDATES) {
+      let deleteQuery = supabase.from(table).delete().eq("id", id);
+      if (tenantId && isUuid(tenantId)) {
+        deleteQuery = deleteQuery.eq("tenant_id", tenantId);
+      }
+      const res = await deleteQuery;
+      if (!res.error) {
+        lastRes = res;
+        break;
+      }
+      lastRes = res;
+      if (!isMissingTableError(res.error)) break;
     }
 
-    const { error } = await deleteQuery;
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    if (lastRes?.error) {
+      return NextResponse.json(
+        { error: lastRes.error.message },
+        { status: 400 }
+      );
     }
 
     return NextResponse.json({ ok: true, deleted: true, deleted_id: id });
