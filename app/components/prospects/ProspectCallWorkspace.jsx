@@ -2,10 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
-import {
-  CallingChannelBar,
-  MobilePhoneCallModal,
-} from "@/lib/commChannelHelper";
+import { MobilePhoneCallModal } from "@/lib/commChannelHelper";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -597,8 +594,8 @@ export default function ProspectCallWorkspace({
   const [fetchedForms, setFetchedForms] = useState([]);
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
 
-  // Additional channel template picker state next to phone number
-  const [composerState, setComposerState] = useState(null); // { channel, phone, key } | null
+  // Variable channel template picker state next to phone number
+  const [composerState, setComposerState] = useState(null);
   const [waTemplateList, setWaTemplateList] = useState([]);
   const [smsTemplateList, setSmsTemplateList] = useState([]);
   const [emailTemplateList, setEmailTemplateList] = useState([]);
@@ -1001,7 +998,14 @@ export default function ProspectCallWorkspace({
 
     return (
       <div style={{ display: "grid", gap: 6 }}>
-        <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+        <div
+          style={{
+            display: "inline-flex",
+            gap: 6,
+            flexWrap: "wrap",
+            alignItems: "center",
+          }}
+        >
           {buttons.map((b) => {
             const isSelected = activeForRow?.channel === b.channel;
             return (
@@ -1048,6 +1052,16 @@ export default function ProspectCallWorkspace({
         )}
       </div>
     );
+  }
+
+  function handleDialPhone(phoneToDial) {
+    if (!phoneToDial) return;
+    setCallTargetPhone(phoneToDial);
+    setCallPlacedForLead(true);
+    onDialLead?.({
+      ...enrichedLead,
+      phone: phoneToDial,
+    });
   }
 
   function handleAddSecondaryPhone(e) {
@@ -1771,9 +1785,7 @@ export default function ProspectCallWorkspace({
               gap: 8,
             }}
           >
-            <strong style={{ fontSize: 13, color: "#0f172a" }}>
-              Call / SMS / WhatsApp / Email
-            </strong>
+            <strong style={{ fontSize: 13, color: "#0f172a" }}>Call</strong>
             <button
               type="button"
               onClick={() => setAddingSecondaryPhone((prev) => !prev)}
@@ -1842,27 +1854,24 @@ export default function ProspectCallWorkspace({
                     : "No primary number"}
                 </strong>
 
-                <CallingChannelBar
-                  phone={primaryPhoneVal}
-                  email={enrichedLead?.email}
-                  lead={enrichedLead}
-                  campaign={campaign}
-                  profile={profile}
-                  agentName={agentDisplayName}
-                  disposition={selectedDisposition}
-                  secondaryDisposition={selectedSecondaryDisposition}
-                  followUpAt={followUpDateTime}
-                  remark={remark}
-                  callFields={effectiveCallFields}
-                  forms={effectiveForms}
-                  hidePhoneNumbers={hidePhoneNumbers}
-                  onDialLead={(dialPayload) => {
-                    setCallTargetPhone(dialPayload?.phone || primaryPhoneVal);
-                    setCallPlacedForLead(true);
-                    onDialLead?.(dialPayload);
-                  }}
-                  onNotify={onNotify}
-                />
+                {primaryPhoneVal && (
+                  <button
+                    type="button"
+                    onClick={() => handleDialPhone(primaryPhoneVal)}
+                    style={{
+                      padding: "5px 12px",
+                      borderRadius: 6,
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Call {hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
+                  </button>
+                )}
 
                 {renderTemplatePickerButtons(primaryPhoneVal, "primary")}
 
@@ -1909,28 +1918,22 @@ export default function ProspectCallWorkspace({
                 <strong>{hidePhoneNumbers ? maskPhone(secNum) : secNum}</strong>{" "}
                 <span style={{ fontSize: 11.5, color: "#64748b" }}>(Secondary)</span>
               </span>
-              <CallingChannelBar
-                phone={secNum}
-                email={enrichedLead?.email}
-                lead={enrichedLead}
-                campaign={campaign}
-                profile={profile}
-                agentName={agentDisplayName}
-                disposition={selectedDisposition}
-                secondaryDisposition={selectedSecondaryDisposition}
-                followUpAt={followUpDateTime}
-                remark={remark}
-                callFields={effectiveCallFields}
-                forms={effectiveForms}
-                hidePhoneNumbers={hidePhoneNumbers}
-                compact
-                onDialLead={(dialPayload) => {
-                  setCallTargetPhone(dialPayload?.phone || secNum);
-                  setCallPlacedForLead(true);
-                  onDialLead?.(dialPayload);
+              <button
+                type="button"
+                onClick={() => handleDialPhone(secNum)}
+                style={{
+                  padding: "5px 12px",
+                  borderRadius: 6,
+                  border: "1px solid #15803d",
+                  background: "#16a34a",
+                  color: "#ffffff",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  cursor: "pointer",
                 }}
-                onNotify={onNotify}
-              />
+              >
+                Call {hidePhoneNumbers ? maskPhone(secNum) : secNum}
+              </button>
               {renderTemplatePickerButtons(secNum, `secondary-${idx}`)}
             </div>
           ))}
