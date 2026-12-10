@@ -77,6 +77,59 @@ function maskPhone(phone) {
   return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
 }
 
+function normalizeTokenKey(key) {
+  return String(key || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function applyMergeTokens(text, tokenMap = {}) {
+  const src = String(text || "");
+  if (!src) return "";
+
+  const lookup = new Map();
+  for (const [k, v] of Object.entries(tokenMap || {})) {
+    const val = v === undefined || v === null ? "" : String(v);
+    if (k) {
+      lookup.set(String(k).trim().toLowerCase(), val);
+      const norm = normalizeTokenKey(k);
+      if (norm && !lookup.has(norm)) lookup.set(norm, val);
+    }
+  }
+
+  return src.replace(
+    /\{\{\s*([^{}]+?)\s*\}\}|\{\s*([^{}]+?)\s*\}|\[\[\s*([^\[\]]+?)\s*\]\]|%([a-zA-Z0-9_.-]+)%/g,
+    (match, t1, t2, t3, t4) => {
+      const name = String(t1 || t2 || t3 || t4 || "").trim();
+      if (!name) return match;
+      const lower = name.toLowerCase();
+      const norm = normalizeTokenKey(name);
+      if (lookup.has(lower)) return lookup.get(lower);
+      if (norm && lookup.has(norm)) return lookup.get(norm);
+      return match;
+    }
+  );
+}
+
+function launchTelephoneLink(rawPhone) {
+  const cleaned = String(rawPhone || "").replace(/[^+\d]/g, "");
+  if (!cleaned || typeof window === "undefined") return false;
+  const href = `tel:${cleaned}`;
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = href;
+    anchor.rel = "noopener noreferrer";
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } catch {
+    window.location.href = href;
+  }
+  return true;
+}
+
 function getStatusBadgeStyle(status) {
   const st = String(status || "new").toLowerCase();
   if (st === "converted" || st === "connected" || st === "completed") {
@@ -277,6 +330,194 @@ function buildRoundRobinCampaignQueue(leadsList, orderedCampaignIds) {
   return result;
 }
 
+function SmsComposerBox({
+  phone,
+  hidePhone = false,
+  templates = [],
+  mergeTokens = {},
+  onClose,
+  onNotify,
+}) {
+  const firstTpl = templates[0] || null;
+  const [selectedTplId, setSelectedTplId] = useState(
+    firstTpl ? String(firstTpl.id || firstTpl.name || "0") : ""
+  );
+
+  const initialBody = useMemo(() => {
+    const raw =
+      firstTpl?.body ??
+      firstTpl?.content ??
+      firstTpl?.message ??
+      firstTpl?.text ??
+      firstTpl?.sms_body ??
+      "Hello {{customer_name}}, regarding {{campaign_name}}.";
+    return applyMergeTokens(raw, mergeTokens);
+  }, [firstTpl, mergeTokens]);
+
+  const [smsText, setSmsText] = useState(initialBody);
+  const [smsDirty, setSmsDirty] = useState(false);
+
+  useEffect(() => {
+    if (!smsDirty) {
+      setSmsText(initialBody);
+    }
+  }, [initialBody, smsDirty]);
+
+  function handleSelectTemplate(nextId) {
+    setSelectedTplId(nextId);
+    setSmsDirty(false);
+    const chosen = templates.find(
+      (t, i) => String(t.id || t.name || i) === String(nextId)
+    );
+    const raw =
+      chosen?.body ??
+      chosen?.content ??
+      chosen?.message ??
+      chosen?.text ??
+      chosen?.sms_body ??
+      "Hello {{customer_name}}, regarding {{campaign_name}}.";
+    setSmsText(applyMergeTokens(raw, mergeTokens));
+  }
+
+  function handleSendSms() {
+    const merged = applyMergeTokens(smsText.trim(), mergeTokens);
+    if (!merged) {
+      onNotify?.("Please enter an SMS message first.");
+      return;
+    }
+    const cleanedPhone = String(phone || "").replace(/[^+\d]/g, "");
+    if (!cleanedPhone) {
+      onNotify?.("No phone number available for SMS.");
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.location.href = `sms:${cleanedPhone}?body=${encodeURIComponent(merged)}`;
+    }
+    onNotify?.(
+      `Opened SMS composer for ${hidePhone ? maskPhone(phone) : phone}.`
+    );
+    onClose?.();
+  }
+
+  return (
+    <div
+      style={{
+        marginTop: 6,
+        padding: 10,
+        borderRadius: 8,
+        border: "1px solid #93c5fd",
+        background: "#eff6ff",
+        display: "grid",
+        gap: 8,
+        maxWidth: 460,
+        textAlign: "left",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <strong style={{ fontSize: 12, color: "#1e40af" }}>
+          Send SMS to {hidePhone ? maskPhone(phone) : phone}
+        </strong>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            border: "none",
+            background: "transparent",
+            color: "#475569",
+            fontWeight: 700,
+            fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          ✕
+        </button>
+      </div>
+
+      {templates.length > 0 && (
+        <select
+          value={selectedTplId}
+          onChange={(e) => handleSelectTemplate(e.target.value)}
+          style={{
+            padding: "5px 8px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            fontSize: 12,
+          }}
+        >
+          {templates.map((tpl, i) => {
+            const keyStr = String(tpl.id || tpl.name || i);
+            return (
+              <option key={keyStr} value={keyStr}>
+                {tpl.name || tpl.template_name || `SMS Template ${i + 1}`}
+              </option>
+            );
+          })}
+        </select>
+      )}
+
+      <textarea
+        rows={3}
+        value={smsText}
+        onChange={(e) => {
+          setSmsDirty(true);
+          setSmsText(e.target.value);
+        }}
+        style={{
+          width: "100%",
+          padding: "6px 8px",
+          borderRadius: 6,
+          border: "1px solid #cbd5e1",
+          background: "#ffffff",
+          fontSize: 12,
+          boxSizing: "border-box",
+        }}
+      />
+
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            padding: "4px 10px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            color: "#334155",
+            fontSize: 11.5,
+            cursor: "pointer",
+          }}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={handleSendSms}
+          style={{
+            padding: "4px 12px",
+            borderRadius: 6,
+            border: "1px solid #1d4ed8",
+            background: "#2563eb",
+            color: "#ffffff",
+            fontWeight: 700,
+            fontSize: 11.5,
+            cursor: "pointer",
+          }}
+        >
+          Open SMS App
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function DialerSection({
   session,
   profile,
@@ -307,6 +548,8 @@ export default function DialerSection({
   const [loadingConfig, setLoadingConfig] = useState(false);
 
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+  const [smsTemplates, setSmsTemplates] = useState([]);
+  const [activeSmsTarget, setActiveSmsTarget] = useState(null);
 
   const allActiveIds = useMemo(
     () => (activeProjects || []).map((p) => p.id).filter(Boolean),
@@ -446,6 +689,7 @@ export default function DialerSection({
       : [];
 
     setProspectDetailsOpen(false);
+    setActiveSmsTarget(null);
     setLeadNameVal(lead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(lead.phone || "");
@@ -617,6 +861,51 @@ export default function DialerSection({
     fetchedConfigByProject,
   ]);
 
+  useEffect(() => {
+    const projId = currentLead?.project_id || currentLead?.campaign_id || activeCampaignId;
+    const tenantId = selectedTenantScope || activeCampaign?.tenant_id || profile?.tenant_id || "";
+    if (!projId && !tenantId) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const params = new URLSearchParams();
+        if (projId) {
+          params.set("project_id", String(projId));
+          params.set("campaign_id", String(projId));
+        }
+        if (tenantId) params.set("tenant_id", String(tenantId));
+        const headers = session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : {};
+        const res = await safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
+          cache: "no-store",
+          headers,
+        }).catch(() => null);
+        if (cancelled) return;
+        const list =
+          res?.data?.templates || res?.data?.sms_templates || res?.data?.data || [];
+        if (Array.isArray(list) && list.length > 0) {
+          setSmsTemplates(list);
+        }
+      } catch {
+        // non-blocking
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentLead?.project_id,
+    currentLead?.campaign_id,
+    activeCampaignId,
+    selectedTenantScope,
+    activeCampaign?.tenant_id,
+    profile?.tenant_id,
+    session?.access_token,
+  ]);
+
   const campaignDispositions = useMemo(() => {
     const targetProjectId = currentLead?.project_id || currentLead?.campaign_id;
     if (!targetProjectId) return [];
@@ -762,6 +1051,48 @@ export default function DialerSection({
   const agentDisplayName =
     profile?.full_name || profile?.name || session?.user?.email || "";
 
+  const activeMergeTokens = useMemo(() => {
+    const campaignName =
+      projectById[currentLead?.project_id || currentLead?.campaign_id]?.name ||
+      activeCampaign?.name ||
+      "Campaign";
+    const custName = leadNameVal || currentLead?.name || "Customer";
+    const custPhone = primaryPhoneVal || currentLead?.phone || "";
+    const existingCf = getCustomFields(currentLead);
+
+    return {
+      customer_name: custName,
+      customer: custName,
+      name: custName,
+      lead_name: custName,
+      phone: custPhone,
+      mobile: custPhone,
+      phone_number: custPhone,
+      campaign_name: campaignName,
+      campaign: campaignName,
+      agent_name: agentDisplayName || "Agent",
+      agent: agentDisplayName || "Agent",
+      disposition: form.disposition || currentLead?.disposition || "",
+      secondary_disposition: selectedSecondaryDisposition || "",
+      follow_up_at: form.follow_up_at || currentLead?.follow_up_at || "",
+      remark: form.notes || currentLead?.notes || "",
+      ...existingCf,
+      ...customFieldEdits,
+    };
+  }, [
+    projectById,
+    currentLead,
+    activeCampaign?.name,
+    leadNameVal,
+    primaryPhoneVal,
+    agentDisplayName,
+    form.disposition,
+    selectedSecondaryDisposition,
+    form.follow_up_at,
+    form.notes,
+    customFieldEdits,
+  ]);
+
   function toggleCampaignSelection(campaignId) {
     setFilter((prev) => {
       const current = Array.isArray(prev.campaignIds) ? prev.campaignIds : [];
@@ -808,27 +1139,13 @@ export default function DialerSection({
     hydrateWorkspaceFromLead(targetLead, true);
   }
 
-  function handleStartQueue(e) {
-    e?.preventDefault?.();
-    if (paginatedQueueLeads.length === 0) {
-      setQueueActive(false);
-      setQueueLeadIds([]);
-      setQueueIndex(0);
-      onNotify?.("No pending leads match the selected campaigns and filter.");
-      return;
-    }
-    startCallingFromLead(paginatedQueueLeads[0], paginatedQueueLeads);
-    onNotify?.(
-      `Started calling batch of ${paginatedQueueLeads.length} lead(s) (1 of ${paginatedQueueLeads.length}).`
-    );
-  }
-
   function handleCancelWorkspace() {
     hydratedLeadSessionRef.current = "";
     setQueueActive(false);
     setQueueLeadIds([]);
     setQueueIndex(0);
     setCallPlacedLocal(false);
+    setActiveSmsTarget(null);
     setSelectedSecondaryDisposition("");
     setValidationError("");
     setForm((prev) => ({
@@ -850,6 +1167,7 @@ export default function DialerSection({
       onNotify?.("No phone number available to call.");
       return;
     }
+    launchTelephoneLink(phoneNum);
     setCallPlacedLocal(true);
     setForm((prev) => ({
       ...prev,
@@ -857,6 +1175,28 @@ export default function DialerSection({
       status: "connected",
       callStartedAt: prev.callStartedAt || new Date().toISOString(),
     }));
+  }
+
+  function handleRowDirectCall(lead, rowHidePhone) {
+    if (!lead?.phone) {
+      onNotify?.("No phone number available for this prospect.");
+      return;
+    }
+    launchTelephoneLink(lead.phone);
+    startCallingFromLead(lead, paginatedQueueLeads);
+    setCallPlacedLocal(true);
+    setForm((prev) => ({
+      ...prev,
+      lead_id: lead.id || prev.lead_id,
+      phone: lead.phone,
+      status: "connected",
+      callStartedAt: prev.callStartedAt || new Date().toISOString(),
+    }));
+    onNotify?.(
+      `Dialing ${lead.name || "prospect"} (${
+        rowHidePhone ? maskPhone(lead.phone) : lead.phone
+      })...`
+    );
   }
 
   function handleAddExtraPhone() {
@@ -1581,7 +1921,9 @@ export default function DialerSection({
                 gap: 8,
               }}
             >
-              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>Call &amp; WhatsApp</strong>
+              <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
+                Call, WhatsApp &amp; SMS
+              </strong>
               <button
                 type="button"
                 onClick={() => setAddingPhone((v) => !v)}
@@ -1670,6 +2012,30 @@ export default function DialerSection({
                         hidePhoneNumbers={hidePhone}
                         onNotify={onNotify}
                       />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveSmsTarget((prev) =>
+                            prev?.key === "primary"
+                              ? null
+                              : { key: "primary", phone: primaryPhoneVal }
+                          )
+                        }
+                        style={{
+                          padding: "6px 12px",
+                          borderRadius: 7,
+                          border: "1px solid #93c5fd",
+                          background:
+                            activeSmsTarget?.key === "primary" ? "#2563eb" : "#eff6ff",
+                          color:
+                            activeSmsTarget?.key === "primary" ? "#ffffff" : "#1e40af",
+                          fontWeight: 700,
+                          fontSize: 12.5,
+                          cursor: "pointer",
+                        }}
+                      >
+                        SMS
+                      </button>
                     </>
                   )}
                   {canEditPrimaryPhone && (
@@ -1693,45 +2059,103 @@ export default function DialerSection({
               )}
             </div>
 
-            {extraNumbers.map((altPhone) => (
-              <div key={altPhone} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 13, color: "#334155" }}>
-                  {hidePhone ? maskPhone(altPhone) : altPhone}
-                </span>
-                <button
-                  type="button"
-                  onClick={(e) => handleLocalCallClick(altPhone, e)}
-                  style={{
-                    padding: "5px 11px",
-                    borderRadius: 7,
-                    border: "1px solid #15803d",
-                    background: "#16a34a",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  Call {hidePhone ? maskPhone(altPhone) : altPhone}
-                </button>
-                <WhatsAppActionButton
-                  phone={altPhone}
-                  lead={enrichedCurrentLeadForWhatsApp}
-                  campaign={campaignObjForLead}
-                  agentName={agentDisplayName}
-                  disposition={form.disposition}
-                  secondaryDisposition={selectedSecondaryDisposition}
-                  followUpAt={form.follow_up_at}
-                  remark={form.notes}
-                  templates={campaignObjForLead?.whatsapp_templates || []}
-                  callFields={callFields}
-                  forms={forms}
-                  variableDefaults={campaignObjForLead?.whatsapp_variable_defaults || {}}
-                  hidePhoneNumbers={hidePhone}
-                  onNotify={onNotify}
-                  compact
-                />
-              </div>
+            {activeSmsTarget?.key === "primary" && primaryPhoneVal && (
+              <SmsComposerBox
+                phone={primaryPhoneVal}
+                hidePhone={hidePhone}
+                templates={smsTemplates}
+                mergeTokens={{
+                  ...activeMergeTokens,
+                  phone: primaryPhoneVal,
+                  mobile: primaryPhoneVal,
+                  phone_number: primaryPhoneVal,
+                }}
+                onClose={() => setActiveSmsTarget(null)}
+                onNotify={onNotify}
+              />
+            )}
+
+            {extraNumbers.map((altPhone, altIdx) => (
+              <Fragment key={altPhone}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 13, color: "#334155" }}>
+                    {hidePhone ? maskPhone(altPhone) : altPhone}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => handleLocalCallClick(altPhone, e)}
+                    style={{
+                      padding: "5px 11px",
+                      borderRadius: 7,
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Call {hidePhone ? maskPhone(altPhone) : altPhone}
+                  </button>
+                  <WhatsAppActionButton
+                    phone={altPhone}
+                    lead={enrichedCurrentLeadForWhatsApp}
+                    campaign={campaignObjForLead}
+                    agentName={agentDisplayName}
+                    disposition={form.disposition}
+                    secondaryDisposition={selectedSecondaryDisposition}
+                    followUpAt={form.follow_up_at}
+                    remark={form.notes}
+                    templates={campaignObjForLead?.whatsapp_templates || []}
+                    callFields={callFields}
+                    forms={forms}
+                    variableDefaults={campaignObjForLead?.whatsapp_variable_defaults || {}}
+                    hidePhoneNumbers={hidePhone}
+                    onNotify={onNotify}
+                    compact
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveSmsTarget((prev) =>
+                        prev?.key === `alt-${altIdx}`
+                          ? null
+                          : { key: `alt-${altIdx}`, phone: altPhone }
+                      )
+                    }
+                    style={{
+                      padding: "5px 10px",
+                      borderRadius: 7,
+                      border: "1px solid #93c5fd",
+                      background:
+                        activeSmsTarget?.key === `alt-${altIdx}` ? "#2563eb" : "#eff6ff",
+                      color:
+                        activeSmsTarget?.key === `alt-${altIdx}` ? "#ffffff" : "#1e40af",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    SMS
+                  </button>
+                </div>
+
+                {activeSmsTarget?.key === `alt-${altIdx}` && (
+                  <SmsComposerBox
+                    phone={altPhone}
+                    hidePhone={hidePhone}
+                    templates={smsTemplates}
+                    mergeTokens={{
+                      ...activeMergeTokens,
+                      phone: altPhone,
+                      mobile: altPhone,
+                      phone_number: altPhone,
+                    }}
+                    onClose={() => setActiveSmsTarget(null)}
+                    onNotify={onNotify}
+                  />
+                )}
+              </Fragment>
             ))}
 
             {addingPhone && (
@@ -2446,13 +2870,13 @@ export default function DialerSection({
           <tbody>
             {paginatedQueueLeads.map((lead, idx) => {
               const isFu = isOverdueOrDueFollowUp(lead, nowTick);
-              const projName =
-                projectById[lead.project_id || lead.campaign_id]?.name || "—";
-              const rowHidePhone = Boolean(
-                projectById[lead.project_id || lead.campaign_id]?.hide_phone_numbers
-              );
+              const rowProj = projectById[lead.project_id || lead.campaign_id] || null;
+              const projName = rowProj?.name || "—";
+              const rowHidePhone = Boolean(rowProj?.hide_phone_numbers);
+              const rowKey = `row-${lead.id || idx}`;
+
               return (
-                <Fragment key={lead.id}>
+                <Fragment key={lead.id || idx}>
                   <tr
                     style={{
                       borderBottom:
@@ -2497,22 +2921,102 @@ export default function DialerSection({
                       {lead.created_at ? new Date(lead.created_at).toLocaleDateString() : "—"}
                     </td>
                     <td style={{ padding: "10px 14px", textAlign: "right" }}>
-                      <button
-                        type="button"
-                        onClick={() => startCallingFromLead(lead, paginatedQueueLeads)}
+                      <div
                         style={{
-                          padding: "5px 12px",
-                          borderRadius: 6,
-                          border: "1px solid #047857",
-                          background: "#ecfdf5",
-                          color: "#047857",
-                          fontWeight: 700,
-                          fontSize: 12,
-                          cursor: "pointer",
+                          display: "inline-flex",
+                          gap: 6,
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          justifyContent: "flex-end",
                         }}
                       >
-                        Call
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRowDirectCall(lead, rowHidePhone)}
+                          style={{
+                            padding: "5px 10px",
+                            borderRadius: 6,
+                            border: "1px solid #047857",
+                            background: "#ecfdf5",
+                            color: "#047857",
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Call
+                        </button>
+
+                        {lead.phone && (
+                          <WhatsAppActionButton
+                            phone={lead.phone}
+                            lead={lead}
+                            campaign={rowProj}
+                            agentName={agentDisplayName}
+                            disposition={lead.disposition || ""}
+                            secondaryDisposition={
+                              lead.secondary_disposition || lead.sub_disposition || ""
+                            }
+                            followUpAt={lead.follow_up_at || ""}
+                            remark={lead.notes || ""}
+                            templates={rowProj?.whatsapp_templates || []}
+                            callFields={callFields}
+                            forms={forms}
+                            variableDefaults={rowProj?.whatsapp_variable_defaults || {}}
+                            hidePhoneNumbers={rowHidePhone}
+                            onNotify={onNotify}
+                            compact
+                          />
+                        )}
+
+                        {lead.phone && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveSmsTarget((prev) =>
+                                prev?.key === rowKey
+                                  ? null
+                                  : { key: rowKey, phone: lead.phone, lead, proj: rowProj }
+                              )
+                            }
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 6,
+                              border: "1px solid #93c5fd",
+                              background:
+                                activeSmsTarget?.key === rowKey ? "#2563eb" : "#eff6ff",
+                              color:
+                                activeSmsTarget?.key === rowKey ? "#ffffff" : "#1e40af",
+                              fontWeight: 700,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            SMS
+                          </button>
+                        )}
+                      </div>
+
+                      {activeSmsTarget?.key === rowKey && lead.phone && (
+                        <SmsComposerBox
+                          phone={lead.phone}
+                          hidePhone={rowHidePhone}
+                          templates={smsTemplates}
+                          mergeTokens={{
+                            customer_name: lead.name || "Customer",
+                            customer: lead.name || "Customer",
+                            name: lead.name || "Customer",
+                            phone: lead.phone,
+                            mobile: lead.phone,
+                            campaign_name: projName,
+                            campaign: projName,
+                            agent_name: agentDisplayName || "Agent",
+                            ...getCustomFields(lead),
+                          }}
+                          onClose={() => setActiveSmsTarget(null)}
+                          onNotify={onNotify}
+                        />
+                      )}
                     </td>
                   </tr>
                 </Fragment>
@@ -2584,3 +3088,4 @@ export default function DialerSection({
     </section>
   );
 }
+```[cite: 8]
