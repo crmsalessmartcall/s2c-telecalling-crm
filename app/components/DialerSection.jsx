@@ -48,6 +48,18 @@ function getLeadFieldValue(lead, key) {
   return "";
 }
 
+function getLeadEmail(lead) {
+  if (!lead) return "";
+  const direct =
+    lead.email ||
+    lead.customer_email ||
+    lead.email_address ||
+    getLeadFieldValue(lead, "email") ||
+    getLeadFieldValue(lead, "customer_email") ||
+    "";
+  return String(direct || "").trim();
+}
+
 function formatLocalInput(isoOrMs) {
   if (!isoOrMs) return "";
   const d = new Date(isoOrMs);
@@ -518,6 +530,177 @@ function SmsComposerBox({
   );
 }
 
+function EmailComposerBox({
+  initialEmail = "",
+  customerName = "",
+  mergeTokens = {},
+  onClose,
+  onNotify,
+}) {
+  const [toEmail, setToEmail] = useState(initialEmail);
+  const [subject, setSubject] = useState(
+    applyMergeTokens("Follow-up regarding {{campaign_name}}", mergeTokens)
+  );
+  const [bodyText, setBodyText] = useState(
+    applyMergeTokens(
+      "Hi {{customer_name}},\n\nSharing details regarding {{campaign_name}}.\n\nBest regards,\n{{agent_name}}",
+      mergeTokens
+    )
+  );
+
+  useEffect(() => {
+    setToEmail(initialEmail);
+  }, [initialEmail]);
+
+  function handleSendEmail() {
+    const cleanTo = String(toEmail || "").trim();
+    const cleanSubject = applyMergeTokens(subject.trim(), mergeTokens);
+    const cleanBody = applyMergeTokens(bodyText.trim(), mergeTokens);
+
+    if (!cleanTo && !cleanSubject && !cleanBody) {
+      onNotify?.("Enter an email address or message before opening Email.");
+      return;
+    }
+
+    if (typeof window !== "undefined") {
+      const query = new URLSearchParams();
+      if (cleanSubject) query.set("subject", cleanSubject);
+      if (cleanBody) query.set("body", cleanBody);
+      const qs = query.toString();
+      window.location.href = `mailto:${encodeURIComponent(cleanTo)}${qs ? `?${qs}` : ""}`;
+    }
+
+    onNotify?.(
+      `Opened Email composer${cleanTo ? ` for ${cleanTo}` : customerName ? ` for ${customerName}` : ""}.`
+    );
+    onClose?.();
+  }
+
+  return (
+    <div
+      style={{
+        marginTop: 6,
+        padding: 10,
+        borderRadius: 8,
+        border: "1px solid #c4b5fd",
+        background: "#f5f3ff",
+        display: "grid",
+        gap: 8,
+        maxWidth: 460,
+        textAlign: "left",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <strong style={{ fontSize: 12, color: "#5b21b6" }}>
+          Send Email{customerName ? ` to ${customerName}` : ""}
+        </strong>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            border: "none",
+            background: "transparent",
+            color: "#475569",
+            fontWeight: 700,
+            fontSize: 12,
+            cursor: "pointer",
+          }}
+        >
+          ✕
+        </button>
+      </div>
+
+      <input
+        type="email"
+        placeholder="Recipient email address..."
+        value={toEmail}
+        onChange={(e) => setToEmail(e.target.value)}
+        style={{
+          width: "100%",
+          padding: "5px 8px",
+          borderRadius: 6,
+          border: "1px solid #cbd5e1",
+          background: "#ffffff",
+          fontSize: 12,
+          boxSizing: "border-box",
+        }}
+      />
+
+      <input
+        type="text"
+        placeholder="Subject..."
+        value={subject}
+        onChange={(e) => setSubject(e.target.value)}
+        style={{
+          width: "100%",
+          padding: "5px 8px",
+          borderRadius: 6,
+          border: "1px solid #cbd5e1",
+          background: "#ffffff",
+          fontSize: 12,
+          boxSizing: "border-box",
+        }}
+      />
+
+      <textarea
+        rows={3}
+        value={bodyText}
+        onChange={(e) => setBodyText(e.target.value)}
+        style={{
+          width: "100%",
+          padding: "6px 8px",
+          borderRadius: 6,
+          border: "1px solid #cbd5e1",
+          background: "#ffffff",
+          fontSize: 12,
+          boxSizing: "border-box",
+        }}
+      />
+
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            padding: "4px 10px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            color: "#334155",
+            fontSize: 11.5,
+            cursor: "pointer",
+          }}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={handleSendEmail}
+          style={{
+            padding: "4px 12px",
+            borderRadius: 6,
+            border: "1px solid #6d28d9",
+            background: "#7c3aed",
+            color: "#ffffff",
+            fontWeight: 700,
+            fontSize: 11.5,
+            cursor: "pointer",
+          }}
+        >
+          Open Email App
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function DialerSection({
   session,
   profile,
@@ -550,6 +733,7 @@ export default function DialerSection({
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
   const [smsTemplates, setSmsTemplates] = useState([]);
   const [activeSmsTarget, setActiveSmsTarget] = useState(null);
+  const [activeEmailTarget, setActiveEmailTarget] = useState(null);
 
   const allActiveIds = useMemo(
     () => (activeProjects || []).map((p) => p.id).filter(Boolean),
@@ -690,6 +874,7 @@ export default function DialerSection({
 
     setProspectDetailsOpen(false);
     setActiveSmsTarget(null);
+    setActiveEmailTarget(null);
     setLeadNameVal(lead.name || "");
     setEditingName(false);
     setPrimaryPhoneVal(lead.phone || "");
@@ -1058,6 +1243,7 @@ export default function DialerSection({
       "Campaign";
     const custName = leadNameVal || currentLead?.name || "Customer";
     const custPhone = primaryPhoneVal || currentLead?.phone || "";
+    const custEmail = getLeadEmail(enrichedCurrentLeadForWhatsApp || currentLead);
     const existingCf = getCustomFields(currentLead);
 
     return {
@@ -1068,6 +1254,8 @@ export default function DialerSection({
       phone: custPhone,
       mobile: custPhone,
       phone_number: custPhone,
+      email: custEmail,
+      customer_email: custEmail,
       campaign_name: campaignName,
       campaign: campaignName,
       agent_name: agentDisplayName || "Agent",
@@ -1082,6 +1270,7 @@ export default function DialerSection({
   }, [
     projectById,
     currentLead,
+    enrichedCurrentLeadForWhatsApp,
     activeCampaign?.name,
     leadNameVal,
     primaryPhoneVal,
@@ -1092,6 +1281,77 @@ export default function DialerSection({
     form.notes,
     customFieldEdits,
   ]);
+
+  function renderEmailButton(targetLead, targetKey, compact = false) {
+    const emailAddr = getLeadEmail(targetLead);
+    const displayName =
+      targetLead === currentLead
+        ? leadNameVal || targetLead?.name || "Customer"
+        : targetLead?.name || "Customer";
+    const targetProj =
+      projectById[targetLead?.project_id || targetLead?.campaign_id] || activeCampaign;
+    const targetTokens =
+      targetLead === currentLead
+        ? activeMergeTokens
+        : {
+            customer_name: displayName,
+            customer: displayName,
+            name: displayName,
+            phone: targetLead?.phone || "",
+            mobile: targetLead?.phone || "",
+            email: emailAddr,
+            customer_email: emailAddr,
+            campaign_name: targetProj?.name || "Campaign",
+            campaign: targetProj?.name || "Campaign",
+            agent_name: agentDisplayName || "Agent",
+            ...getCustomFields(targetLead),
+          };
+
+    const isSelected = activeEmailTarget?.key === targetKey;
+
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSmsTarget(null);
+            setActiveEmailTarget((prev) =>
+              prev?.key === targetKey
+                ? null
+                : {
+                    key: targetKey,
+                    email: emailAddr,
+                    customerName: displayName,
+                    mergeTokens: targetTokens,
+                  }
+            );
+          }}
+          style={{
+            padding: compact ? "5px 10px" : "6px 12px",
+            borderRadius: 7,
+            border: "1px solid #c4b5fd",
+            background: isSelected ? "#7c3aed" : "#f5f3ff",
+            color: isSelected ? "#ffffff" : "#5b21b6",
+            fontWeight: 700,
+            fontSize: compact ? 12 : 12.5,
+            cursor: "pointer",
+          }}
+        >
+          Email
+        </button>
+
+        {isSelected && (
+          <EmailComposerBox
+            initialEmail={activeEmailTarget.email}
+            customerName={activeEmailTarget.customerName}
+            mergeTokens={activeEmailTarget.mergeTokens}
+            onClose={() => setActiveEmailTarget(null)}
+            onNotify={onNotify}
+          />
+        )}
+      </>
+    );
+  }
 
   function toggleCampaignSelection(campaignId) {
     setFilter((prev) => {
@@ -1161,6 +1421,7 @@ export default function DialerSection({
     setQueueIndex(0);
     setCallPlacedLocal(false);
     setActiveSmsTarget(null);
+    setActiveEmailTarget(null);
     setSelectedSecondaryDisposition("");
     setValidationError("");
     setForm((prev) => ({
@@ -1937,7 +2198,7 @@ export default function DialerSection({
               }}
             >
               <strong style={{ fontSize: 13.5, color: "#0f172a" }}>
-                Call, WhatsApp &amp; SMS
+                Call, WhatsApp, SMS &amp; Email
               </strong>
               <button
                 type="button"
@@ -1957,7 +2218,7 @@ export default function DialerSection({
               </button>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {canEditPrimaryPhone && editingPrimaryPhone ? (
                 <>
                   <input
@@ -2029,13 +2290,14 @@ export default function DialerSection({
                       />
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          setActiveEmailTarget(null);
                           setActiveSmsTarget((prev) =>
                             prev?.key === "primary"
                               ? null
                               : { key: "primary", phone: primaryPhoneVal }
-                          )
-                        }
+                          );
+                        }}
                         style={{
                           padding: "6px 12px",
                           borderRadius: 7,
@@ -2053,6 +2315,7 @@ export default function DialerSection({
                       </button>
                     </>
                   )}
+                  {renderEmailButton(enrichedCurrentLeadForWhatsApp || currentLead, "primary", false)}
                   {canEditPrimaryPhone && (
                     <button
                       type="button"
@@ -2092,7 +2355,7 @@ export default function DialerSection({
 
             {extraNumbers.map((altPhone, altIdx) => (
               <Fragment key={altPhone}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 13, color: "#334155" }}>
                     {hidePhone ? maskPhone(altPhone) : altPhone}
                   </span>
@@ -2131,13 +2394,14 @@ export default function DialerSection({
                   />
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      setActiveEmailTarget(null);
                       setActiveSmsTarget((prev) =>
                         prev?.key === `alt-${altIdx}`
                           ? null
                           : { key: `alt-${altIdx}`, phone: altPhone }
-                      )
-                    }
+                      );
+                    }}
                     style={{
                       padding: "5px 10px",
                       borderRadius: 7,
@@ -2153,6 +2417,11 @@ export default function DialerSection({
                   >
                     SMS
                   </button>
+                  {renderEmailButton(
+                    enrichedCurrentLeadForWhatsApp || currentLead,
+                    `alt-${altIdx}`,
+                    true
+                  )}
                 </div>
 
                 {activeSmsTarget?.key === `alt-${altIdx}` && (
@@ -2987,13 +3256,14 @@ export default function DialerSection({
                         {lead.phone && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setActiveEmailTarget(null);
                               setActiveSmsTarget((prev) =>
                                 prev?.key === rowKey
                                   ? null
                                   : { key: rowKey, phone: lead.phone, lead, proj: rowProj }
-                              )
-                            }
+                              );
+                            }}
                             style={{
                               padding: "5px 10px",
                               borderRadius: 6,
@@ -3010,6 +3280,8 @@ export default function DialerSection({
                             SMS
                           </button>
                         )}
+
+                        {renderEmailButton(lead, rowKey, true)}
                       </div>
 
                       {activeSmsTarget?.key === rowKey && lead.phone && (
@@ -3023,6 +3295,7 @@ export default function DialerSection({
                             name: lead.name || "Customer",
                             phone: lead.phone,
                             mobile: lead.phone,
+                            email: getLeadEmail(lead),
                             campaign_name: projName,
                             campaign: projName,
                             agent_name: agentDisplayName || "Agent",
