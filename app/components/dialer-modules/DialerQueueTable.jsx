@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import {
   getCustomFields,
   getLeadEmail,
@@ -18,46 +18,16 @@ export default function DialerQueueTable({
   whatsappTemplates = [],
   smsTemplates = [],
   emailTemplates = [],
-  callFields = [],
-  forms = [],
-  activeChannelTarget = null,
-  activeSmsTarget = null,
-  activeEmailTarget = null,
-  onSetActiveChannelTarget,
-  onSetActiveSmsTarget,
-  onSetActiveEmailTarget,
   onRowDirectCall,
   onNotify,
 }) {
-  function resolveTarget(rowKey, fallbackPhone, fallbackEmail, fallbackName, fallbackHidePhone, fallbackTokens) {
-    if (activeChannelTarget?.key === rowKey) return activeChannelTarget;
-    if (activeSmsTarget?.key === rowKey && activeSmsTarget?.channel === "whatsapp") {
-      return { ...activeSmsTarget, channel: "whatsapp" };
-    }
-    if (activeSmsTarget?.key === rowKey) {
-      return { ...activeSmsTarget, channel: "sms" };
-    }
-    if (activeEmailTarget?.key === rowKey) {
-      return { ...activeEmailTarget, channel: "email" };
-    }
-    return {
-      key: rowKey,
-      channel: "whatsapp",
-      phone: fallbackPhone,
-      email: fallbackEmail,
-      customerName: fallbackName,
-      hidePhone: fallbackHidePhone,
-      mergeTokens: fallbackTokens,
-    };
-  }
+  const [openComposer, setOpenComposer] = useState(null);
 
-  function handleToggleChannel(rowKey, channel, payload) {
-    onSetActiveSmsTarget?.(null);
-    onSetActiveEmailTarget?.(null);
-    onSetActiveChannelTarget?.((prev) =>
-      prev?.key === rowKey && prev?.channel === channel
+  function toggleComposer(rowKey, channel, payload) {
+    setOpenComposer((prev) =>
+      prev?.rowKey === rowKey && prev?.channel === channel
         ? null
-        : { ...payload, key: rowKey, channel }
+        : { rowKey, channel, ...payload }
     );
   }
 
@@ -90,13 +60,15 @@ export default function DialerQueueTable({
         <tbody>
           {paginatedQueueLeads.map((lead, idx) => {
             const isFu = isOverdueOrDueFollowUp(lead, nowTick);
-            const rowProj = projectById[lead.project_id || lead.campaign_id] || null;
+            const rowProj =
+              projectById[lead.project_id || lead.campaign_id] || null;
             const projName = rowProj?.name || "—";
             const rowHidePhone = Boolean(rowProj?.hide_phone_numbers);
             const rowKey = `row-${lead.id || idx}`;
             const emailAddr = getLeadEmail(lead);
             const displayName = lead?.name || "Customer";
             const cf = getCustomFields(lead);
+
             const rowWaTemplates =
               Array.isArray(rowProj?.whatsapp_templates) &&
               rowProj.whatsapp_templates.length > 0
@@ -105,6 +77,7 @@ export default function DialerQueueTable({
 
             const rowTokens = {
               customer_name: displayName,
+              first_name: displayName.split(" ")[0] || displayName,
               customer: displayName,
               name: displayName,
               phone: lead?.phone || "",
@@ -128,18 +101,7 @@ export default function DialerQueueTable({
                 : {}),
             };
 
-            const currentOpen = resolveTarget(
-              rowKey,
-              lead.phone,
-              emailAddr,
-              displayName,
-              rowHidePhone,
-              rowTokens
-            );
-            const isComposerOpen =
-              activeChannelTarget?.key === rowKey ||
-              activeSmsTarget?.key === rowKey ||
-              activeEmailTarget?.key === rowKey;
+            const isThisRowOpen = openComposer?.rowKey === rowKey;
 
             return (
               <Fragment key={lead.id || idx}>
@@ -151,7 +113,13 @@ export default function DialerQueueTable({
                         : "none",
                   }}
                 >
-                  <td style={{ padding: "10px 14px", fontWeight: 600, color: "#0f172a" }}>
+                  <td
+                    style={{
+                      padding: "10px 14px",
+                      fontWeight: 600,
+                      color: "#0f172a",
+                    }}
+                  >
                     {lead.name || "Unnamed Prospect"}
                     {isAgent && !lead.assigned_to && (
                       <span
@@ -169,11 +137,19 @@ export default function DialerQueueTable({
                       </span>
                     )}
                   </td>
-                  <td style={{ padding: "10px 14px", color: "#334155" }}>{projName}</td>
+                  <td style={{ padding: "10px 14px", color: "#334155" }}>
+                    {projName}
+                  </td>
                   <td style={{ padding: "10px 14px", color: "#0f172a" }}>
                     {rowHidePhone ? maskPhone(lead.phone) : lead.phone || "—"}
                   </td>
-                  <td style={{ padding: "10px 14px", color: "#334155", fontSize: 12 }}>
+                  <td
+                    style={{
+                      padding: "10px 14px",
+                      color: "#334155",
+                      fontSize: 12,
+                    }}
+                  >
                     {isFu ? (
                       <span>
                         Follow-Up (Due)
@@ -185,7 +161,13 @@ export default function DialerQueueTable({
                       <span>Fresh</span>
                     )}
                   </td>
-                  <td style={{ padding: "10px 14px", color: "#64748b", fontSize: 12 }}>
+                  <td
+                    style={{
+                      padding: "10px 14px",
+                      color: "#64748b",
+                      fontSize: 12,
+                    }}
+                  >
                     {lead.created_at
                       ? new Date(lead.created_at).toLocaleDateString()
                       : "—"}
@@ -221,11 +203,12 @@ export default function DialerQueueTable({
                         <button
                           type="button"
                           onClick={() =>
-                            handleToggleChannel(rowKey, "whatsapp", {
+                            toggleComposer(rowKey, "whatsapp", {
                               phone: lead.phone,
                               email: emailAddr,
                               customerName: displayName,
                               hidePhone: rowHidePhone,
+                              waTemplates: rowWaTemplates,
                               mergeTokens: rowTokens,
                             })
                           }
@@ -234,11 +217,13 @@ export default function DialerQueueTable({
                             borderRadius: 6,
                             border: "1px solid #86efac",
                             background:
-                              isComposerOpen && currentOpen.channel === "whatsapp"
+                              isThisRowOpen &&
+                              openComposer.channel === "whatsapp"
                                 ? "#16a34a"
                                 : "#f0fdf4",
                             color:
-                              isComposerOpen && currentOpen.channel === "whatsapp"
+                              isThisRowOpen &&
+                              openComposer.channel === "whatsapp"
                                 ? "#ffffff"
                                 : "#166534",
                             fontWeight: 700,
@@ -254,11 +239,12 @@ export default function DialerQueueTable({
                         <button
                           type="button"
                           onClick={() =>
-                            handleToggleChannel(rowKey, "sms", {
+                            toggleComposer(rowKey, "sms", {
                               phone: lead.phone,
                               email: emailAddr,
                               customerName: displayName,
                               hidePhone: rowHidePhone,
+                              waTemplates: rowWaTemplates,
                               mergeTokens: rowTokens,
                             })
                           }
@@ -267,11 +253,11 @@ export default function DialerQueueTable({
                             borderRadius: 6,
                             border: "1px solid #93c5fd",
                             background:
-                              isComposerOpen && currentOpen.channel === "sms"
+                              isThisRowOpen && openComposer.channel === "sms"
                                 ? "#2563eb"
                                 : "#eff6ff",
                             color:
-                              isComposerOpen && currentOpen.channel === "sms"
+                              isThisRowOpen && openComposer.channel === "sms"
                                 ? "#ffffff"
                                 : "#1e40af",
                             fontWeight: 700,
@@ -286,11 +272,12 @@ export default function DialerQueueTable({
                       <button
                         type="button"
                         onClick={() =>
-                          handleToggleChannel(rowKey, "email", {
+                          toggleComposer(rowKey, "email", {
                             phone: lead.phone || "",
                             email: emailAddr,
                             customerName: displayName,
                             hidePhone: rowHidePhone,
+                            waTemplates: rowWaTemplates,
                             mergeTokens: rowTokens,
                           })
                         }
@@ -299,11 +286,11 @@ export default function DialerQueueTable({
                           borderRadius: 6,
                           border: "1px solid #c4b5fd",
                           background:
-                            isComposerOpen && currentOpen.channel === "email"
+                            isThisRowOpen && openComposer.channel === "email"
                               ? "#7c3aed"
                               : "#f5f3ff",
                           color:
-                            isComposerOpen && currentOpen.channel === "email"
+                            isThisRowOpen && openComposer.channel === "email"
                               ? "#ffffff"
                               : "#5b21b6",
                           fontWeight: 700,
@@ -315,22 +302,18 @@ export default function DialerQueueTable({
                       </button>
                     </div>
 
-                    {isComposerOpen && (
+                    {isThisRowOpen && (
                       <UnifiedChannelComposerBox
-                        channel={currentOpen.channel}
-                        phone={currentOpen.phone}
-                        email={currentOpen.email}
-                        customerName={currentOpen.customerName}
-                        hidePhone={currentOpen.hidePhone}
-                        waTemplates={rowWaTemplates}
+                        channel={openComposer.channel}
+                        phone={openComposer.phone}
+                        email={openComposer.email}
+                        customerName={openComposer.customerName}
+                        hidePhone={openComposer.hidePhone}
+                        waTemplates={openComposer.waTemplates}
                         smsTemplates={smsTemplates}
                         emailTemplates={emailTemplates}
-                        mergeTokens={currentOpen.mergeTokens}
-                        onClose={() => {
-                          onSetActiveChannelTarget?.(null);
-                          onSetActiveSmsTarget?.(null);
-                          onSetActiveEmailTarget?.(null);
-                        }}
+                        mergeTokens={openComposer.mergeTokens}
+                        onClose={() => setOpenComposer(null)}
                         onNotify={onNotify}
                       />
                     )}
