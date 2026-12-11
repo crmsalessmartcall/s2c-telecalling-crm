@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import {
   extractCustomFieldsFromRow,
   normalizeAndValidatePhone,
@@ -8,27 +8,11 @@ import {
 import { recordAdminActivity } from "@/lib/activityTracker";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 
-export const maxDuration = 60; // seconds (Vercel); client sends small chunks anyway
+export const maxDuration = 60;
 export const dynamic = "force-dynamic";
-
-const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-function getSupabaseServer() {
-  const url =
-    process.env.SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
-  const key =
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
 
 const STD_KEYS = new Set([
   "name",
@@ -49,7 +33,7 @@ const STD_KEYS = new Set([
 
 export async function POST(req) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -57,50 +41,54 @@ export async function POST(req) {
       );
     }
 
-    const authHeader = req.headers.get("authorization") || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!token) {
+    const caller = await getCallerProfile(req, supabase);
+    if (caller?.error || !caller?.profile) {
       return NextResponse.json(
-        { error: "Missing authorization token." },
-        { status: 401 }
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
       );
     }
 
-    const { data: authData, error: authErr } = await supabase.auth.getUser(token);
-    if (authErr || !authData?.user) {
-      return NextResponse.json(
-        { error: "Invalid or expired session." },
-        { status: 401 }
-      );
-    }
+    const profile = caller.profile;
+    const isSuperAdmin =
+      String(profile?.role || "").trim().toLowerCase() === "super_admin";
 
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("id, role, tenant_id, full_name, email")
-      .eq("id", authData.user.id)
-      .maybeSingle();
-
-    if (!profile) {
-      return NextResponse.json(
-        { error: "User profile not found." },
-        { status: 403 }
-      );
-    }
-
-    const body = await req.json();
-    const projectId = body?.project_id || body?.campaign_id || null;
-    let tenantId =
-      profile.role === "super_admin"
-        ? body?.tenant_id || profile.tenant_id || null
-        : profile.tenant_id || null;
+    const body = await req.json().catch(() => ({}));
+    const projectId = String(
+      body?.project_id || body?.campaign_id || ""
+    ).trim() || null;
+    let tenantId = isSuperAdmin
+      ? body?.tenant_id || profile.tenant_id || null
+      : profile.tenant_id || null;
 
     let campaignName = null;
     if (projectId) {
-      const { data: proj } = await supabase
+      const { data: proj, error: projErr } = await supabase
         .from("projects")
-        .select("name, tenant_id")
+        .select("id, name, tenant_id")
         .eq("id", projectId)
         .maybeSingle();
+
+      if (projErr) {
+        return NextResponse.json({ error: projErr.message }, { status: 400 });
+      }
+      if (!proj) {
+        return NextResponse.json(
+          { error: "Campaign/project not found." },
+          { status: 404 }
+        );
+      }
+      if (
+        !isSuperAdmin &&
+        tenantId &&
+        proj.tenant_id &&
+        String(proj.tenant_id) !== String(tenantId)
+      ) {
+        return NextResponse.json(
+          { error: "Campaign/project belongs to another tenant." },
+          { status: 403 }
+        );
+      }
       campaignName = proj?.name || null;
       if (!tenantId && proj?.tenant_id) {
         tenantId = proj.tenant_id;
@@ -186,22 +174,18 @@ export async function POST(req) {
       const label = String(nf?.label || nf?.field_key || "").trim();
       if (!key || !label) continue;
 
-      try {
-        await supabase.from("call_fields").insert({
-          field_key: key,
-          label,
-          field_type: nf?.field_type || "text",
-          ...(projectId ? { project_id: projectId } : {}),
-          ...(tenantId ? { tenant_id: tenantId } : {}),
-        });
+      const { error: cfErr } = await supabase.from("call_fields").insert({
+        field_key: key,
+        label,
+        field_type: nf?.field_type || "text",
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+      });
+      if (!cfErr) {
         createdFieldsCount += 1;
-      } catch {
-        // Ignore if field already exists
       }
     }
 
-    // Load ALL existing leads of this campaign (not just the first 1000),
-    // otherwise rows beyond 1000 are treated as new and get duplicated.
     const { data: existingLeads = [], error: existingErr } = await fetchAllRows(
       (from, to) => {
         let q = supabase
@@ -262,6 +246,31 @@ export async function POST(req) {
         continue;
       }
 
+      const rowProjectId =
+        String(row.project_id || row.campaign_id || projectId || "").trim() ||
+        null;
+      if (rowProjectId && projectId && rowProjectId !== projectId) {
+        const { data: rowProj } = await supabase
+          .from("projects")
+          .select("id, tenant_id")
+          .eq("id", rowProjectId)
+          .maybeSingle();
+        if (
+          !rowProj ||
+          (!isSuperAdmin &&
+            tenantId &&
+            rowProj.tenant_id &&
+            String(rowProj.tenant_id) !== String(tenantId))
+        ) {
+          errors.push({
+            row_number: rowNumber,
+            raw: rowProjectId,
+            reason: "Row project_id does not belong to your tenant.",
+          });
+          continue;
+        }
+      }
+
       const cleanPhone = phoneCheck.normalized;
       const cleanName =
         String(row.name ?? row.customer_name ?? "").trim() ||
@@ -269,7 +278,6 @@ export async function POST(req) {
       const cleanEmail = String(row.email ?? "").trim() || null;
       const cleanNotes = String(row.notes ?? "").trim() || null;
       const customFields = extractCustomFieldsFromRow(row, STD_KEYS);
-      const rowProjectId = row.project_id || row.campaign_id || projectId;
 
       const hasExplicitAssignee =
         (row.user_id !== undefined &&
@@ -281,8 +289,6 @@ export async function POST(req) {
 
       const existing = byNormalizedPhone.get(cleanPhone);
       if (existing?.__pending) {
-        // Same phone appears twice in this file: merge into the queued insert
-        // (later row wins for filled values, same as before).
         const target = existing.__pending;
         if (row.name || row.customer_name) target.payload.name = cleanName;
         if (cleanEmail) target.payload.email = cleanEmail;
@@ -337,15 +343,12 @@ export async function POST(req) {
           ...(row.follow_up_at ? { follow_up_at: row.follow_up_at } : {}),
         };
 
-        // Queue for bulk insert (one request per 500 rows instead of one per row).
         const pendingRec = { payload: insertPayload, rowNumber, cleanPhone };
         pendingInserts.push(pendingRec);
-        // Reserve the phone so a duplicate inside the same file merges into it.
         byNormalizedPhone.set(cleanPhone, { __pending: pendingRec });
       }
     }
 
-    // Run updates 10 at a time (much faster than one by one).
     for (let i = 0; i < pendingUpdates.length; i += 10) {
       const group = pendingUpdates.slice(i, i + 10);
       const results = await Promise.all(
@@ -366,7 +369,6 @@ export async function POST(req) {
       });
     }
 
-    // Bulk insert queued new leads in chunks of 500.
     for (let i = 0; i < pendingInserts.length; i += 500) {
       const chunk = pendingInserts.slice(i, i + 500);
       const { error: bulkErr } = await supabase
@@ -376,7 +378,6 @@ export async function POST(req) {
         createdCount += chunk.length;
         continue;
       }
-      // Bulk failed (e.g. one bad row): fall back to row-by-row for this chunk.
       for (const c of chunk) {
         const { error: oneErr } = await supabase.from("leads").insert(c.payload);
         if (oneErr) {
