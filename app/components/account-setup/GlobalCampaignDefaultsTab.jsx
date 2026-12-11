@@ -4,6 +4,9 @@ import { useCallback, useEffect, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 
 export const DEFAULT_GLOBAL_SETTINGS = {
+  scope: "all_tenants_new_campaigns",
+  super_admin_only: true,
+  allow_tenant_campaign_edit_later: true,
   dispositions: [
     {
       name: "Connected",
@@ -70,7 +73,7 @@ export const DEFAULT_GLOBAL_SETTINGS = {
       name: "Standard WhatsApp Follow-Up",
       body: "Hello {{customer_name}}, following up regarding your inquiry with {{campaign_name}}. Please let us know a convenient time to connect.",
       variable_mode: "variable_and_fixed",
-      fixed_values: { source_tag: "SmartCall" },
+      fixed_value: "SmartCall",
       allow_customer_edit: true,
     },
   ],
@@ -80,7 +83,7 @@ export const DEFAULT_GLOBAL_SETTINGS = {
       name: "Standard SMS Follow-Up",
       body: "Hi {{customer_name}}, thank you for speaking with {{agent_name}} regarding {{campaign_name}}. Reply or call us back for assistance.",
       variable_mode: "variable_and_fixed",
-      fixed_values: { source_tag: "SmartCall" },
+      fixed_value: "SmartCall",
       allow_customer_edit: true,
     },
   ],
@@ -91,7 +94,7 @@ export const DEFAULT_GLOBAL_SETTINGS = {
       subject: "Follow-up regarding {{campaign_name}} — {{customer_name}}",
       body: "Hi {{customer_name}},\n\nThank you for your time regarding {{campaign_name}}. Sharing a quick summary and next steps.\n\nBest regards,\n{{agent_name}}",
       variable_mode: "variable_and_fixed",
-      fixed_values: { source_tag: "SmartCall" },
+      fixed_value: "SmartCall",
       allow_customer_edit: true,
     },
   ],
@@ -176,6 +179,7 @@ function ensureDefaultEmailField(fieldsList) {
 
 export default function GlobalCampaignDefaultsTab({
   session,
+  profile,
   isSuperAdmin,
   isActive,
   onNotify,
@@ -301,6 +305,8 @@ export default function GlobalCampaignDefaultsTab({
     }
   }, [isSuperAdmin, isActive, loadGlobalDefaults]);
 
+  if (!isSuperAdmin) return null;
+
   function startEditingDisposition(idx) {
     const target = globalDispositions[idx];
     setEditingDispIndex(idx);
@@ -367,6 +373,11 @@ export default function GlobalCampaignDefaultsTab({
 
       const payload = {
         scope: "global_defaults",
+        tenant_scope: "all_tenants",
+        apply_to_new_campaigns_only: true,
+        allow_tenant_campaign_edit_later: true,
+        updated_by_role: "super_admin",
+        updated_by_email: profile?.email || session?.user?.email || "",
         dispositions: finalizedDispositions,
         forms: finalizedForms,
         whatsapp_templates: globalWaTemplates,
@@ -400,7 +411,7 @@ export default function GlobalCampaignDefaultsTab({
       }
 
       onNotify?.(
-        "Saved Global Campaign Settings (Dispositions, Forms, WhatsApp/SMS/Email Templates, Custom Fields). Newly created campaigns will inherit these defaults."
+        "Saved Super Admin Global Campaign Settings across all tenants. Newly created tenants and new campaigns will use these defaults and can be edited later inside each campaign."
       );
     } finally {
       setSavingGlobalDefaults(false);
@@ -532,8 +543,6 @@ export default function GlobalCampaignDefaultsTab({
     setNewCfCustomerEdit(true);
   }
 
-  if (!isSuperAdmin) return null;
-
   const activeTemplatesList =
     templateChannel === "whatsapp"
       ? globalWaTemplates
@@ -575,13 +584,14 @@ export default function GlobalCampaignDefaultsTab({
       >
         <div>
           <h3 style={{ margin: 0, fontSize: 16, color: "#0f172a" }}>
-            Global Campaign Defaults (Applies to Newly Created Campaigns Only)
+            Global Campaign Defaults — Super Admin Only (All Tenants · New Campaigns)
           </h3>
           <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
-            Configure default dispositions, forms, WhatsApp/SMS/Email templates,
-            and custom fields (including Email &amp; Date). Newly created
-            campaigns inherit these defaults; managers, admins, and supervisors
-            can update them anytime.
+            Visible and editable by Super Admin only. Saving updates defaults for
+            all tenants so newly created tenants and new campaigns automatically
+            receive these dispositions, forms, WhatsApp/SMS/Email templates, and
+            fields (including Email &amp; Date), and can edit them later inside
+            their respective campaign.
           </p>
         </div>
 
@@ -913,7 +923,7 @@ export default function GlobalCampaignDefaultsTab({
                 checked={newFormCustomerEdit}
                 onChange={(e) => setNewFormCustomerEdit(e.target.checked)}
               />{" "}
-              Customer can edit later
+              Editable in campaign later
             </label>
             <button
               type="submit"
@@ -1069,7 +1079,7 @@ export default function GlobalCampaignDefaultsTab({
                             )
                           }
                         />{" "}
-                        Customer editable
+                        Editable in campaign later
                       </label>
                       <button
                         type="button"
@@ -1269,7 +1279,7 @@ export default function GlobalCampaignDefaultsTab({
                   checked={newTplCustomerEdit}
                   onChange={(e) => setNewTplCustomerEdit(e.target.checked)}
                 />{" "}
-                Customer / Agent can edit later
+                Editable in campaign later
               </label>
             </div>
 
@@ -1413,7 +1423,7 @@ export default function GlobalCampaignDefaultsTab({
                             )
                           }
                         />{" "}
-                        Customer / Agent can edit later
+                        Editable in campaign later
                       </label>
                       <div>
                         <button
@@ -1460,7 +1470,7 @@ export default function GlobalCampaignDefaultsTab({
                             : ""}{" "}
                           ·{" "}
                           {tpl.allow_customer_edit !== false
-                            ? "Editable later"
+                            ? "Editable in campaign later"
                             : "Fixed"}
                         </span>
                       </div>
@@ -1563,7 +1573,7 @@ export default function GlobalCampaignDefaultsTab({
                 checked={newCfCustomerEdit}
                 onChange={(e) => setNewCfCustomerEdit(e.target.checked)}
               />{" "}
-              Customer can edit later
+              Editable in campaign later
             </label>
             <button
               type="submit"
@@ -1682,7 +1692,7 @@ export default function GlobalCampaignDefaultsTab({
                             )
                           }
                         />{" "}
-                        Customer editable
+                        Editable in campaign later
                       </label>
                       <button
                         type="button"
@@ -1715,7 +1725,7 @@ export default function GlobalCampaignDefaultsTab({
                         · {cf.field_type}
                         {isDefaultEmail ? " · Default Email Field" : ""}
                         {cf.allow_customer_edit !== false
-                          ? " · Customer editable"
+                          ? " · Editable in campaign later"
                           : ""}
                       </div>
                       <div style={{ display: "flex", gap: 6 }}>
