@@ -176,7 +176,6 @@ export async function GET(req) {
       activityQuery = activityQuery.eq("tenant_id", targetTenantId);
     }
 
-    // Apply SQL category filter when querying a specific non-session category
     if (category && category !== "all" && category !== "session") {
       activityQuery = activityQuery.eq("category", category);
     }
@@ -188,7 +187,7 @@ export async function GET(req) {
       )
       .or("logout_reason.eq.inactivity,status.eq.inactivity_logout")
       .order("ended_at", { ascending: false })
-      .limit(200);
+      .limit(limit);
 
     if (targetTenantId) {
       inactivityQuery = inactivityQuery.eq("tenant_id", targetTenantId);
