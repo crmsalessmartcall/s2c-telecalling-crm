@@ -1728,29 +1728,3 @@ export default function CampaignsSection({
     </section>
   );
 }
-{activeCampaignTab === "pending_calls" && !isProvisioning && (
-        <CampaignPendingCallsTab
-          session={session}
-          profile={profile}
-          selectedTenantScope={selectedTenantScope}
-          campaign={activeCampaign}
-          teamUsers={teamUsers}
-          callFields={effectiveCampaignConfig.fields}
-          dispositions={effectiveCampaignConfig.dispositions}
-          forms={effectiveCampaignConfig.forms}
-          campaignLeads={pendingCallLeads}
-          pendingCallLeads={pendingCallLeads}
-          unassignedOpenLeads={unassignedOpenLeads}
-          onAllocateLeadToUser={allocateLeadToCurrentUser}
-          onAllocateNextUnassignedLead={allocateNextUnassignedLeadToCurrentUser}
-          isAgent={isAgent}
-          hidePhoneNumbers={Boolean(activeCampaign?.hide_phone_numbers)}
-          onReloadAll={onReloadAll}
-          onNotify={onNotify}
-          onPatchLeads={patchLeadsLocal}
-          onDialLead={handleDialWithAutoAssign}
-        />
-      )}
-    </section>
-  );
-}
