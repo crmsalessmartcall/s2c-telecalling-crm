@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import crypto from "crypto";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import {
   extractCustomFieldsFromRow,
   normalizeAndValidatePhone,
@@ -9,24 +10,19 @@ import { recordAdminActivity } from "@/lib/activityTracker";
 
 export const dynamic = "force-dynamic";
 
-const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
-
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function getSupabaseServer() {
-  const url =
-    process.env.SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
-  const key =
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
+const ALLOWED_INGEST_ROLES = new Set([
+  "super_admin",
+  "tenant_admin",
+  "admin",
+  "supervisor",
+  "team_lead",
+  "team_leader",
+  "tl",
+  "manager",
+]);
 
 const STD_KEYS = new Set([
   "name",
@@ -47,19 +43,22 @@ const STD_KEYS = new Set([
   "tenant_id",
 ]);
 
-function extractBearerToken(req) {
-  const authHeader = req.headers.get("authorization") || "";
-  if (authHeader.toLowerCase().startsWith("bearer ")) {
-    return authHeader.slice(7).trim();
-  }
-  const apiKeyHeader =
-    req.headers.get("x-api-key") || req.headers.get("x-ingest-key") || "";
-  return apiKeyHeader.trim();
+function extractIngestKey(req) {
+  const headerKey =
+    req.headers.get("x-ingest-key") || req.headers.get("x-api-key") || "";
+  return headerKey.trim();
+}
+
+function timingSafeEqualsString(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export async function POST(req, context) {
   try {
-    const supabase = getSupabaseServer();
+    const supabase = getServiceSupabase();
     if (!supabase) {
       return NextResponse.json(
         { error: "Supabase server client not configured." },
@@ -68,7 +67,7 @@ export async function POST(req, context) {
     }
 
     const params = await context?.params;
-    const projectId = params?.id || "";
+    const projectId = String(params?.id || "").trim();
     if (!projectId) {
       return NextResponse.json(
         { error: "Campaign/project ID is required in URL." },
@@ -76,7 +75,6 @@ export async function POST(req, context) {
       );
     }
 
-    // Verify project exists and get its tenant_id
     const { data: project, error: projErr } = await supabase
       .from("projects")
       .select("id, tenant_id, name")
@@ -93,20 +91,41 @@ export async function POST(req, context) {
       );
     }
 
+    // Authenticate caller OR verify per-request ingest secret
+    const caller = await getCallerProfile(req, supabase);
+    const providedIngestKey = extractIngestKey(req);
+    const configuredIngestSecret = String(
+      process.env.CAMPAIGN_INGEST_SECRET || ""
+    ).trim();
+    const hasValidIngestSecret =
+      Boolean(configuredIngestSecret) &&
+      timingSafeEqualsString(providedIngestKey, configuredIngestSecret);
+
     let callerProfile = null;
-    const token = extractBearerToken(req);
-    if (token) {
-      const { data: authData } = await supabase.auth.getUser(token);
-      if (authData?.user?.id) {
-        const { data: prof } = await supabase
-          .from("profiles")
-          .select("id, role, tenant_id, full_name, email, is_active")
-          .eq("id", authData.user.id)
-          .maybeSingle();
-        if (prof && prof.is_active !== false) {
-          callerProfile = prof;
-        }
+    if (!caller.error && caller.profile) {
+      callerProfile = caller.profile;
+      const role = String(callerProfile.role || "").trim().toLowerCase();
+      if (!ALLOWED_INGEST_ROLES.has(role)) {
+        return NextResponse.json(
+          { error: "Forbidden: insufficient role to ingest leads." },
+          { status: 403 }
+        );
       }
+      if (
+        role !== "super_admin" &&
+        project.tenant_id &&
+        String(callerProfile.tenant_id || "") !== String(project.tenant_id)
+      ) {
+        return NextResponse.json(
+          { error: "Forbidden: campaign belongs to another tenant." },
+          { status: 403 }
+        );
+      }
+    } else if (!hasValidIngestSecret) {
+      return NextResponse.json(
+        { error: caller.error || "Unauthorized" },
+        { status: caller.status || 401 }
+      );
     }
 
     const body = await req.json().catch(() => ({}));
@@ -132,7 +151,7 @@ export async function POST(req, context) {
       );
     }
 
-    // Load profiles in this tenant to resolve custom user_id ("sachinwaghmare", "sachinagent") -> profiles.id (UUID)
+    // Load profiles in this tenant to resolve custom user_id -> profiles.id (UUID)
     let profileQuery = supabase.from("profiles").select("id, user_id, email");
     if (tenantId) {
       profileQuery = profileQuery.eq("tenant_id", tenantId);
@@ -199,17 +218,15 @@ export async function POST(req, context) {
       const key = normalizeFieldKey(nf?.field_key || nf?.label);
       const label = String(nf?.label || nf?.field_key || "").trim();
       if (!key || !label) continue;
-      try {
-        await supabase.from("call_fields").insert({
-          field_key: key,
-          label,
-          field_type: nf?.field_type || "text",
-          project_id: project.id,
-          ...(tenantId ? { tenant_id: tenantId } : {}),
-        });
+      const { error: cfErr } = await supabase.from("call_fields").insert({
+        field_key: key,
+        label,
+        field_type: nf?.field_type || "text",
+        project_id: project.id,
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+      });
+      if (!cfErr) {
         createdFieldsCount += 1;
-      } catch {
-        // Ignore duplicate field keys
       }
     }
 
@@ -358,8 +375,8 @@ export async function POST(req, context) {
         tenantId,
         actor: callerProfile || {
           id: null,
-          full_name: "API Ingest",
-          role: "api",
+          full_name: "Ingest Key",
+          role: "api_ingest",
         },
         category: "leads",
         action: "leads_uploaded",
