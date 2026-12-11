@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-function isUuid(val) {
-  return UUID_REGEX.test(String(val || "").trim());
-}
+import {
+  isUuid,
+  normalizeChannelTemplateRow,
+  resolveTemplatePlaceholders,
+} from "@/lib/commChannelHelper";
 
 function getBearerToken(request) {
   const authHeader =
@@ -211,11 +209,13 @@ export async function GET(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const sorted = Array.isArray(data)
-      ? [...data].sort(
-          (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
-        )
+    const normalized = Array.isArray(data)
+      ? data.map((row) => normalizeChannelTemplateRow(row, "sms"))
       : [];
+
+    const sorted = [...normalized].sort(
+      (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
+    );
 
     return NextResponse.json({ ok: true, templates: sorted });
   } catch (err) {
@@ -272,6 +272,7 @@ export async function POST(request) {
     const createdByCandidate = String(
       profile?.id || body?.created_by || ""
     ).trim();
+    const placeholders = resolveTemplatePlaceholders(body);
 
     const { data, error } = await safeInsertTemplate(supabase, {
       tenant_id: tenantId,
@@ -280,10 +281,7 @@ export async function POST(request) {
       sender_id: String(body?.sender_id || "").trim(),
       dlt_template_id: String(body?.dlt_template_id || "").trim(),
       body: templateBody,
-      variable_defaults:
-        body?.variable_defaults && typeof body.variable_defaults === "object"
-          ? body.variable_defaults
-          : {},
+      variable_defaults: placeholders,
       is_default: isDefault,
       is_active: body?.is_active !== false,
       created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
@@ -296,8 +294,10 @@ export async function POST(request) {
       );
     }
 
+    const normalized = normalizeChannelTemplateRow(data, "sms");
+
     return NextResponse.json(
-      { ok: true, id: data?.id, template: data, item: data },
+      { ok: true, id: normalized?.id, template: normalized, item: normalized },
       { status: 201 }
     );
   } catch (err) {
@@ -345,7 +345,7 @@ export async function PATCH(request) {
       updates.is_active = Boolean(body.is_active);
     }
     if (body?.variable_defaults && typeof body.variable_defaults === "object") {
-      updates.variable_defaults = body.variable_defaults;
+      updates.variable_defaults = resolveTemplatePlaceholders(body);
     }
     if (body?.is_default !== undefined) {
       updates.is_default = Boolean(body.is_default);
@@ -374,7 +374,9 @@ export async function PATCH(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, template: data, item: data });
+    const normalized = normalizeChannelTemplateRow(data, "sms");
+
+    return NextResponse.json({ ok: true, template: normalized, item: normalized });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to update SMS template" },
