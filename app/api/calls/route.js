@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { normalizeAndValidatePhone } from "@/lib/ingestHelpers";
+import { fetchAllRows } from "@/lib/fetchAllRows";
 
 const DEFAULT_SUPABASE_URL = "https://yabrgtrerjyzahmswbzw.supabase.co";
 
@@ -70,15 +71,16 @@ export async function GET(req) {
     const requestedTenantId = searchParams.get("tenant_id") || "";
     const tenantId = resolveTenantScope(profile, requestedTenantId);
 
-    let query = supabase
-      .from("call_logs")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (tenantId) query = query.eq("tenant_id", tenantId);
-    if (projectId) query = query.eq("project_id", projectId);
-
-    const { data, error } = await query;
+    const { data, error } = await fetchAllRows((from, to) => {
+      let query = supabase
+        .from("call_logs")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
+      if (tenantId) query = query.eq("tenant_id", tenantId);
+      if (projectId) query = query.eq("project_id", projectId);
+      return query.range(from, to);
+    });
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
