@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { normalizeChannelTemplateRow } from "@/lib/commChannelHelper";
 import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
 import CampaignMembersTab from "@/app/components/campaign/CampaignMembersTab";
 import CampaignProspectsTab from "@/app/components/campaign/CampaignProspectsTab";
@@ -86,6 +87,26 @@ function getItemProjectId(item) {
   return item?.project_id || item?.campaign_id || item?.projectId || "";
 }
 
+function mergeByIdPreservingExisting(existingArr = [], incomingArr = [], projectId = "") {
+  const map = new Map();
+  for (const item of Array.isArray(existingArr) ? existingArr : []) {
+    if (!item) continue;
+    const key = String(item.id || item.name || item.key || map.size);
+    map.set(key, item);
+  }
+  for (const item of Array.isArray(incomingArr) ? incomingArr : []) {
+    if (!item) continue;
+    const itemProj = getItemProjectId(item);
+    if (projectId && itemProj && String(itemProj) !== String(projectId)) {
+      continue;
+    }
+    const key = String(item.id || item.name || item.key || map.size);
+    const prev = map.get(key) || {};
+    map.set(key, { ...prev, ...item });
+  }
+  return Array.from(map.values());
+}
+
 export default function CampaignsSection({
   session,
   profile,
@@ -104,6 +125,7 @@ export default function CampaignsSection({
   callFields = [],
   dispositions = [],
   forms = [],
+  whatsappTemplates = [],
   smsTemplates = [],
   emailTemplates = [],
   leads = [],
@@ -164,6 +186,9 @@ export default function CampaignsSection({
   const [localClonedCampaigns, setLocalClonedCampaigns] = useState([]);
   const [localMemberMap, setLocalMemberMap] = useState({});
   const [campaignConfigsById, setCampaignConfigsById] = useState({});
+  const [localWhatsappTemplates, setLocalWhatsappTemplates] = useState(
+    Array.isArray(whatsappTemplates) ? whatsappTemplates : []
+  );
   const [localSmsTemplates, setLocalSmsTemplates] = useState(
     Array.isArray(smsTemplates) ? smsTemplates : []
   );
@@ -174,11 +199,21 @@ export default function CampaignsSection({
   const [localDeletedLeadIds, setLocalDeletedLeadIds] = useState([]);
 
   useEffect(() => {
-    setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
+    setLocalWhatsappTemplates((prev) =>
+      mergeByIdPreservingExisting(prev, whatsappTemplates)
+    );
+  }, [whatsappTemplates]);
+
+  useEffect(() => {
+    setLocalSmsTemplates((prev) =>
+      mergeByIdPreservingExisting(prev, smsTemplates)
+    );
   }, [smsTemplates]);
 
   useEffect(() => {
-    setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+    setLocalEmailTemplates((prev) =>
+      mergeByIdPreservingExisting(prev, emailTemplates)
+    );
   }, [emailTemplates]);
 
   useEffect(() => {
@@ -214,6 +249,124 @@ export default function CampaignsSection({
   useEffect(() => {
     setCurrentPage(1);
   }, [listTab, searchQuery, selectedTenantScope]);
+
+  const updateLocalMemberState = useCallback((projectId, userId, isMember) => {
+    if (!projectId || !userId) return;
+    setLocalMemberMap((prev) => ({
+      ...prev,
+      [projectId]: {
+        ...(prev[projectId] || {}),
+        [userId]: isMember,
+      },
+    }));
+  }, []);
+
+  const fetchCampaignExistingData = useCallback(
+    async (projectId) => {
+      if (!projectId) return;
+      const token = getAuthToken(session);
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      const qs = `project_id=${encodeURIComponent(projectId)}&campaign_id=${encodeURIComponent(projectId)}`;
+
+      try {
+        const [cfgRes, waRes, smsRes, emailRes] = await Promise.all([
+          safeJsonFetch(`/api/call-config?${qs}`, { headers }),
+          safeJsonFetch(`/api/whatsapp-templates?${qs}`, { headers }),
+          safeJsonFetch(`/api/sms-templates?${qs}`, { headers }),
+          safeJsonFetch(`/api/email-templates?${qs}`, { headers }),
+        ]);
+
+        const cfgData = cfgRes?.ok ? cfgRes.data || {} : {};
+        const fetchedFields = Array.isArray(cfgData.call_fields)
+          ? cfgData.call_fields
+          : Array.isArray(cfgData.fields)
+          ? cfgData.fields
+          : [];
+        const fetchedDisps = Array.isArray(cfgData.dispositions)
+          ? cfgData.dispositions
+          : [];
+        const fetchedForms = Array.isArray(cfgData.forms) ? cfgData.forms : [];
+
+        setCampaignConfigsById((prev) => {
+          const existing = prev[projectId] || {
+            fields: (callFields || []).filter(
+              (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(projectId)
+            ),
+            dispositions: (dispositions || []).filter(
+              (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(projectId)
+            ),
+            forms: (forms || []).filter(
+              (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(projectId)
+            ),
+          };
+          return {
+            ...prev,
+            [projectId]: {
+              fields: mergeByIdPreservingExisting(existing.fields, fetchedFields, projectId),
+              dispositions: mergeByIdPreservingExisting(
+                existing.dispositions,
+                fetchedDisps,
+                projectId
+              ),
+              forms: mergeByIdPreservingExisting(existing.forms, fetchedForms, projectId),
+            },
+          };
+        });
+
+        const rawWa = [
+          ...(Array.isArray(cfgData.whatsapp_templates) ? cfgData.whatsapp_templates : []),
+          ...(waRes?.ok && Array.isArray(waRes.data?.whatsapp_templates)
+            ? waRes.data.whatsapp_templates
+            : waRes?.ok && Array.isArray(waRes.data?.templates)
+            ? waRes.data.templates
+            : []),
+        ].map((r) => normalizeChannelTemplateRow(r, "whatsapp"));
+
+        const rawSms = [
+          ...(Array.isArray(cfgData.sms_templates) ? cfgData.sms_templates : []),
+          ...(smsRes?.ok && Array.isArray(smsRes.data?.sms_templates)
+            ? smsRes.data.sms_templates
+            : smsRes?.ok && Array.isArray(smsRes.data?.templates)
+            ? smsRes.data.templates
+            : []),
+        ].map((r) => normalizeChannelTemplateRow(r, "sms"));
+
+        const rawEmail = [
+          ...(Array.isArray(cfgData.email_templates) ? cfgData.email_templates : []),
+          ...(emailRes?.ok && Array.isArray(emailRes.data?.email_templates)
+            ? emailRes.data.email_templates
+            : emailRes?.ok && Array.isArray(emailRes.data?.templates)
+            ? emailRes.data.templates
+            : []),
+        ].map((r) => normalizeChannelTemplateRow(r, "email"));
+
+        if (rawWa.length > 0) {
+          setLocalWhatsappTemplates((prev) =>
+            mergeByIdPreservingExisting(prev, rawWa, projectId)
+          );
+        }
+        if (rawSms.length > 0) {
+          setLocalSmsTemplates((prev) =>
+            mergeByIdPreservingExisting(prev, rawSms, projectId)
+          );
+        }
+        if (rawEmail.length > 0) {
+          setLocalEmailTemplates((prev) =>
+            mergeByIdPreservingExisting(prev, rawEmail, projectId)
+          );
+        }
+      } catch {
+        // Keep any existing loaded items intact if background refresh fails
+      }
+    },
+    [session, callFields, dispositions, forms]
+  );
+
+  useEffect(() => {
+    if (isWorkspaceOpen && selectedProjectId) {
+      fetchCampaignExistingData(selectedProjectId);
+    }
+  }, [isWorkspaceOpen, selectedProjectId, fetchCampaignExistingData]);
 
   useEffect(() => {
     const serverById = new Map();
@@ -512,6 +665,9 @@ export default function CampaignsSection({
     onSelectProject?.(projectId);
     setIsWorkspaceOpen(true);
     setActiveCampaignTab(isAgent ? "pending_calls" : "setting");
+    if (projectId) {
+      fetchCampaignExistingData(projectId);
+    }
   }
 
   function backToCampaignList() {
@@ -634,12 +790,14 @@ export default function CampaignsSection({
       onNotify?.("You are not allowed to create campaigns.");
       return;
     }
+    const trimmedName = projectForm.name.trim();
+    if (!trimmedName) return;
+
     const token = getAuthToken(session);
-    if (!token || !projectForm.name.trim()) return;
     setCreatingCampaign(true);
     try {
       const payload = {
-        name: projectForm.name.trim(),
+        name: trimmedName,
         description: projectForm.description.trim(),
         status: "active",
         tenant_id: canSelectTenant ? selectedTenantScope || undefined : undefined,
@@ -648,7 +806,7 @@ export default function CampaignsSection({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload),
       });
@@ -672,6 +830,9 @@ export default function CampaignsSection({
       setListTab("active");
       setCurrentPage(1);
       onNotify?.(`Created campaign "${createdObj.name}".`);
+      if (createdObj.id) {
+        await fetchCampaignExistingData(createdObj.id);
+      }
       await onReloadAll?.();
     } finally {
       setCreatingCampaign(false);
@@ -882,17 +1043,6 @@ export default function CampaignsSection({
     } finally {
       setBusyProjectId(null);
     }
-  }
-
-  function updateLocalMemberState(projectId, userId, isMember) {
-    if (!projectId || !userId) return;
-    setLocalMemberMap((prev) => ({
-      ...prev,
-      [projectId]: {
-        ...(prev[projectId] || {}),
-        [userId]: isMember,
-      },
-    }));
   }
 
   if (!isWorkspaceOpen || !activeCampaign) {
@@ -1424,15 +1574,22 @@ export default function CampaignsSection({
           callFields={effectiveCampaignConfig.fields}
           dispositions={effectiveCampaignConfig.dispositions}
           forms={effectiveCampaignConfig.forms}
+          whatsappTemplates={localWhatsappTemplates}
           smsTemplates={localSmsTemplates}
           emailTemplates={localEmailTemplates}
           canManageCampaign={canManageCampaign}
-          onReloadAll={onReloadAll}
+          onReloadAll={async () => {
+            if (selectedProjectId) {
+              await fetchCampaignExistingData(selectedProjectId);
+            }
+            return await onReloadAll?.();
+          }}
           onNotify={onNotify}
           onPatchCampaign={(patch) => patchCampaignLocal(activeCampaign.id, patch)}
           onUpdateCampaignConfig={(updater) =>
             updateCampaignConfigState(activeCampaign.id, updater)
           }
+          onWhatsappTemplatesChange={setLocalWhatsappTemplates}
           onSmsTemplatesChange={setLocalSmsTemplates}
           onEmailTemplatesChange={setLocalEmailTemplates}
         />
@@ -1571,3 +1728,5 @@ export default function CampaignsSection({
     </section>
   );
 }
+
+Once you update **`app/components/CampaignsSection.jsx`**, paste **`CampaignSettingsTab.jsx`** next so we can inspect how it loads and saves existing dispositions, custom fields, forms, WhatsApp templates, SMS templates, and Email templates in the database without altering existing campaign data.
