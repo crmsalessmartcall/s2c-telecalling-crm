@@ -3,7 +3,7 @@ import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
 import { recordAdminActivity } from "@/lib/activityTracker";
-import { seedCampaignFromGlobalDefaults } from "@/lib/commChannelHelper";
+import { seedCampaignFromGlobalDefaults } from "@/lib/channelCore";
 
 export const dynamic = "force-dynamic";
 
