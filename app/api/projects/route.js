@@ -3,6 +3,7 @@ import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
 import { recordAdminActivity } from "@/lib/activityTracker";
+import { seedCampaignFromGlobalDefaults } from "@/lib/commChannelHelper";
 
 export const dynamic = "force-dynamic";
 
@@ -60,7 +61,7 @@ function isSchemaColumnError(err, colName) {
 }
 
 async function safeInsertRows(supabase, table, rows) {
-  if (!Array.isArray(rows) || rows.length === 0) return;
+  if (!Array.isArray(rows) || rows.length === 0) return { error: null };
 
   let currentRows = rows.map((r) => ({ ...r }));
   const optionalCols = [
@@ -76,15 +77,37 @@ async function safeInsertRows(supabase, table, rows) {
     "key",
     "linked_dispositions",
     "fields",
+    "category",
+    "sender_id",
+    "dlt_template_id",
+    "template_id",
+    "status",
+    "is_active",
+    "is_default",
+    "from_name",
+    "reply_to_email",
+    "reply_to",
+    "body",
+    "content",
+    "message",
+    "subject",
+    "variable_defaults",
+    "variable_fallbacks",
+    "default_placeholders",
+    "fallback_values",
+    "fallbacks",
+    "variables",
+    "created_by",
+    "updated_at",
     "tenant_id",
   ];
 
   for (let attempt = 0; attempt <= optionalCols.length; attempt++) {
     const { error } = await supabase.from(table).insert(currentRows);
-    if (!error) return;
+    if (!error) return { error: null };
 
     const badCol = optionalCols.find((col) => isSchemaColumnError(error, col));
-    if (!badCol) return;
+    if (!badCol) return { error };
 
     currentRows = currentRows.map((row) => {
       const copy = { ...row };
@@ -92,6 +115,7 @@ async function safeInsertRows(supabase, table, rows) {
       return copy;
     });
   }
+  return { error: null };
 }
 
 async function ensureCreatorCampaignMember(supabase, projectId, userId, tenantId) {
@@ -137,76 +161,41 @@ async function ensureCreatorCampaignMember(supabase, projectId, userId, tenantId
   }
 }
 
-async function seedNewCampaignDefaults(supabase, projectId, tenantId, projectName) {
-  if (!supabase || !projectId || !tenantId) return;
+async function seedNewCampaignDefaults(
+  supabase,
+  projectId,
+  tenantId,
+  projectName,
+  createdBy = null
+) {
+  if (!supabase || !projectId || !tenantId) return null;
 
   const globalDefaults = await readGlobalCampaignDefaults(supabase);
+  const hydratedDefaults = {
+    ...globalDefaults,
+    whatsapp_templates: (globalDefaults?.whatsapp_templates || []).map((tpl) =>
+      tpl && typeof tpl === "object"
+        ? {
+            ...tpl,
+            body: String(tpl.body || "").replace(
+              /\{\{campaign_name\}\}/g,
+              projectName || ""
+            ),
+          }
+        : tpl
+    ),
+  };
 
-  const dispRows = (globalDefaults.dispositions || [])
-    .filter((d) => String(d?.name || "").trim())
-    .map((d) => ({
-      tenant_id: tenantId,
-      project_id: projectId,
-      campaign_id: projectId,
-      name: String(d.name).trim(),
-      requires_followup: Boolean(d.requires_followup),
-      secondary_options: Array.isArray(d.secondary_options)
-        ? d.secondary_options
-        : [],
-    }));
-  await safeInsertRows(supabase, "dispositions", dispRows);
+  const result = await seedCampaignFromGlobalDefaults({
+    supabase,
+    globalDefaults: hydratedDefaults,
+    tenantId,
+    projectId,
+    createdBy,
+    insertRowFn: (table, row) => safeInsertRows(supabase, table, [row]),
+  });
 
-  const fieldRows = (globalDefaults.call_fields || [])
-    .filter((cf) => String(cf?.label || cf?.field_key || cf?.key || "").trim())
-    .map((cf) => {
-      const label = String(cf.label || cf.field_key || cf.key).trim();
-      const keyVal = String(
-        cf.field_key ||
-          cf.key ||
-          label
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "_")
-            .replace(/^_|_$/g, "")
-      ).trim();
-      return {
-        tenant_id: tenantId,
-        project_id: projectId,
-        campaign_id: projectId,
-        key: keyVal,
-        field_key: keyVal,
-        label,
-        field_type: cf.field_type || "text",
-        options: Array.isArray(cf.options) ? cf.options : [],
-        is_editable: cf.is_editable !== false,
-        is_displayed: cf.is_displayed !== false,
-      };
-    });
-  await safeInsertRows(supabase, "call_fields", fieldRows);
-
-  const formRows = (globalDefaults.forms || [])
-    .filter((fm) => String(fm?.name || "").trim())
-    .map((fm) => ({
-      tenant_id: tenantId,
-      project_id: projectId,
-      campaign_id: projectId,
-      name: String(fm.name).trim(),
-      linked_dispositions: Array.isArray(fm.linked_dispositions)
-        ? fm.linked_dispositions
-        : [],
-      fields: Array.isArray(fm.fields) ? fm.fields : [],
-    }));
-  await safeInsertRows(supabase, "campaign_forms", formRows);
-
-  const waTemplates = (globalDefaults.whatsapp_templates || [])
-    .filter((tpl) => String(tpl?.name || "").trim() && String(tpl?.body || "").trim())
-    .map((tpl) => ({
-      tenant_id: tenantId,
-      project_id: projectId,
-      campaign_id: projectId,
-      name: String(tpl.name).trim(),
-      body: String(tpl.body).replace(/\{\{campaign_name\}\}/g, projectName || ""),
-    }));
-  await safeInsertRows(supabase, "whatsapp_templates", waTemplates);
+  return result?.seeded || null;
 }
 
 async function getVisibleProjectIdsForHierarchy(
@@ -465,12 +454,14 @@ export async function POST(req) {
       );
     }
 
+    let seededSummary = null;
     if (!isCopiedCampaign) {
-      await seedNewCampaignDefaults(
+      seededSummary = await seedNewCampaignDefaults(
         supabase,
         createdProject.id,
         tenantId,
-        createdProject.name
+        createdProject.name,
+        caller?.profile?.id || null
       );
     }
 
@@ -487,6 +478,7 @@ export async function POST(req) {
         status: createdProject.status || "active",
         hide_phone_numbers: createdProject.hide_phone_numbers,
         is_copied: isCopiedCampaign,
+        ...(seededSummary ? { seeded: seededSummary } : {}),
       },
     });
 
@@ -662,7 +654,8 @@ export async function PATCH(req) {
 
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId: updatedProject.tenant_id || existing.tenant_id || caller.profile.tenant_id,
+      tenantId:
+        updatedProject.tenant_id || existing.tenant_id || caller.profile.tenant_id,
       actor: caller.profile,
       category: "campaign",
       action:
