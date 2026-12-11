@@ -8,7 +8,11 @@ import {
   isOverdueOrDueFollowUp,
   maskPhone,
 } from "./dialerHelpers";
-import { EmailComposerBox, SmsComposerBox } from "./DialerTemplateComposers";
+import {
+  EmailComposerBox,
+  SmsComposerBox,
+  WhatsAppComposerBox,
+} from "./DialerTemplateComposers";
 
 export default function DialerQueueTable({
   paginatedQueueLeads = [],
@@ -22,8 +26,11 @@ export default function DialerQueueTable({
   forms = [],
   activeSmsTarget = null,
   activeEmailTarget = null,
+  activeWhatsAppTarget = null,
   onSetActiveSmsTarget,
   onSetActiveEmailTarget,
+  onSetActiveWhatsAppTarget,
+  whatsappTemplates = [],
   onRowDirectCall,
   onNotify,
 }) {
@@ -180,6 +187,49 @@ export default function DialerQueueTable({
                         <button
                           type="button"
                           onClick={() => {
+                            onSetActiveSmsTarget?.(null);
+                            onSetActiveEmailTarget?.(null);
+                            onSetActiveWhatsAppTarget?.((prev) =>
+                              prev?.key === rowKey
+                                ? null
+                                : {
+                                    key: rowKey,
+                                    phone: lead.phone,
+                                    hidePhone: rowHidePhone,
+                                    mergeTokens: rowTokens,
+                                    templates:
+                                      Array.isArray(rowProj?.whatsapp_templates) &&
+                                      rowProj.whatsapp_templates.length > 0
+                                        ? rowProj.whatsapp_templates
+                                        : whatsappTemplates,
+                                  }
+                            );
+                          }}
+                          style={{
+                            padding: "5px 8px",
+                            borderRadius: 6,
+                            border: "1px solid #86efac",
+                            background:
+                              activeWhatsAppTarget?.key === rowKey
+                                ? "#15803d"
+                                : "#f0fdf4",
+                            color:
+                              activeWhatsAppTarget?.key === rowKey
+                                ? "#ffffff"
+                                : "#166534",
+                            fontWeight: 700,
+                            fontSize: 11.5,
+                            cursor: "pointer",
+                          }}
+                        >
+                          WA Tpl
+                        </button>
+                      )}
+
+                      {lead.phone && (
+                        <button
+                          type="button"
+                          onClick={() => {
                             onSetActiveEmailTarget?.(null);
                             onSetActiveSmsTarget?.((prev) =>
                               prev?.key === rowKey
@@ -240,6 +290,17 @@ export default function DialerQueueTable({
                         Email
                       </button>
                     </div>
+
+                    {activeWhatsAppTarget?.key === rowKey && lead.phone && (
+                      <WhatsAppComposerBox
+                        phone={activeWhatsAppTarget.phone}
+                        hidePhone={activeWhatsAppTarget.hidePhone}
+                        templates={activeWhatsAppTarget.templates || whatsappTemplates}
+                        mergeTokens={activeWhatsAppTarget.mergeTokens}
+                        onClose={() => onSetActiveWhatsAppTarget?.(null)}
+                        onNotify={onNotify}
+                      />
+                    )}
 
                     {activeSmsTarget?.key === rowKey && lead.phone && (
                       <SmsComposerBox
