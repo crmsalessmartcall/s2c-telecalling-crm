@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServiceSupabase } from "@/lib/supabaseServer";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { recordAdminActivity } from "@/lib/activityTracker";
 import {
   isUuid,
@@ -7,6 +7,8 @@ import {
   resolveTemplatePlaceholders,
   seedCampaignFromGlobalDefaults,
 } from "@/lib/channelCore";
+
+export const dynamic = "force-dynamic";
 
 const GLOBAL_DEFAULTS_KEY = "__global_campaign_defaults__";
 
@@ -77,51 +79,17 @@ const FALLBACK_GLOBAL_DEFAULTS = {
   ],
 };
 
-function getBearerToken(req) {
-  const authHeader =
-    req.headers.get("authorization") || req.headers.get("Authorization") || "";
-  if (!authHeader.toLowerCase().startsWith("bearer ")) return "";
-  return authHeader.slice(7).trim();
-}
-
-async function resolveCallerProfile(supabase, req) {
-  const token = getBearerToken(req);
-  if (token) {
-    try {
-      const { data: userData } = await supabase.auth.getUser(token);
-      const authUser = userData?.user;
-      if (authUser) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("id, tenant_id, role, full_name, email")
-          .eq("id", authUser.id)
-          .maybeSingle();
-        return (
-          profile || {
-            id: authUser.id,
-            email: authUser.email,
-            tenant_id:
-              authUser.user_metadata?.tenant_id ||
-              authUser.app_metadata?.tenant_id ||
-              null,
-            role: authUser.user_metadata?.role || null,
-          }
-        );
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  const headerTenantId = String(req.headers.get("x-tenant-id") || "").trim();
-  const headerUserId = String(req.headers.get("x-user-id") || "").trim();
-  if (headerTenantId || headerUserId) {
+async function requireAuthenticatedCaller(supabase, req) {
+  const caller = await getCallerProfile(req, supabase);
+  if (caller?.error || !caller?.profile) {
     return {
-      id: isUuid(headerUserId) ? headerUserId : null,
-      tenant_id: isUuid(headerTenantId) ? headerTenantId : null,
+      error: NextResponse.json(
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
+      ),
     };
   }
-  return null;
+  return { profile: caller.profile, user: caller.user };
 }
 
 async function resolveProjectInfo(supabase, projectId) {
@@ -147,9 +115,6 @@ async function safeRecordAdminActivity(payload) {
   }
 }
 
-// Returns the saved Super Admin defaults plus where they came from.
-// source = "saved"    -> read from the __global_campaign_defaults__ row
-// source = "fallback" -> no saved row (or unreadable), built-in defaults used
 export async function readGlobalCampaignDefaultsWithMeta(supabase) {
   const defaults = {
     dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
@@ -206,7 +171,6 @@ export async function readGlobalCampaignDefaultsWithMeta(supabase) {
   return { defaults, ...meta };
 }
 
-// Kept for existing callers (seeding, projects route): returns defaults only.
 export async function readGlobalCampaignDefaults(supabase) {
   const { defaults } = await readGlobalCampaignDefaultsWithMeta(supabase);
   return defaults;
@@ -306,7 +270,10 @@ async function writeGlobalCampaignDefaults(supabase, payload) {
 }
 
 async function resolveTenantId({ supabase, req, body, projectId, callerProfile }) {
-  const candidates = [
+  const isSuperAdmin =
+    String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+
+  const requestedCandidates = [
     body?.tenant_id,
     body?.tenantId,
     req?.headers?.get?.("x-tenant-id"),
@@ -320,7 +287,19 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
     body?.email_template?.tenant_id,
   ];
 
-  for (const cand of candidates) {
+  // Non-super-admins are locked to their own tenant or the project's tenant
+  if (!isSuperAdmin) {
+    if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
+      return String(callerProfile.tenant_id).trim();
+    }
+    const projInfo = await resolveProjectInfo(supabase, projectId);
+    if (projInfo?.tenant_id && isUuid(projInfo.tenant_id)) {
+      return String(projInfo.tenant_id).trim();
+    }
+    return null;
+  }
+
+  for (const cand of requestedCandidates) {
     const trimmed = String(cand || "").trim();
     if (isUuid(trimmed)) return trimmed;
   }
@@ -332,28 +311,6 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
 
   if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
     return String(callerProfile.tenant_id).trim();
-  }
-
-  const token = getBearerToken(req);
-  if (token) {
-    const { data: userData } = await supabase.auth.getUser(token);
-    const authUser = userData?.user;
-    if (authUser) {
-      const metaTenant =
-        authUser.user_metadata?.tenant_id || authUser.app_metadata?.tenant_id;
-      if (metaTenant && isUuid(metaTenant)) {
-        return String(metaTenant).trim();
-      }
-
-      const { data: profileById } = await supabase
-        .from("profiles")
-        .select("tenant_id")
-        .eq("id", authUser.id)
-        .maybeSingle();
-      if (profileById?.tenant_id && isUuid(profileById.tenant_id)) {
-        return String(profileById.tenant_id).trim();
-      }
-    }
   }
 
   const { data: fallbackTenant } = await supabase
@@ -551,22 +508,31 @@ async function safeUpdateSingle(supabase, table, id, initialUpdates) {
   return await supabase.from(table).update(current).eq("id", id).select().single();
 }
 
-async function queryByProjectOrCampaign(supabase, table, idVal) {
+async function queryByProjectOrCampaign(supabase, table, idVal, tenantId = "") {
+  let res;
   if (!idVal) {
-    return await supabase.from(table).select("*");
+    res = await supabase.from(table).select("*");
+  } else {
+    res = await supabase
+      .from(table)
+      .select("*")
+      .or(`project_id.eq.${idVal},campaign_id.eq.${idVal}`);
+
+    if (res.error && isMissingColumnError(res.error, "campaign_id")) {
+      res = await supabase.from(table).select("*").eq("project_id", idVal);
+    } else if (res.error && isMissingColumnError(res.error, "project_id")) {
+      res = await supabase.from(table).select("*").eq("campaign_id", idVal);
+    }
   }
 
-  let res = await supabase
-    .from(table)
-    .select("*")
-    .or(`project_id.eq.${idVal},campaign_id.eq.${idVal}`);
-
-  if (res.error && isMissingColumnError(res.error, "campaign_id")) {
-    res = await supabase.from(table).select("*").eq("project_id", idVal);
-  } else if (res.error && isMissingColumnError(res.error, "project_id")) {
-    res = await supabase.from(table).select("*").eq("campaign_id", idVal);
+  if (!res.error && tenantId && isUuid(tenantId) && Array.isArray(res.data)) {
+    return {
+      ...res,
+      data: res.data.filter(
+        (row) => !row?.tenant_id || String(row.tenant_id) === String(tenantId)
+      ),
+    };
   }
-
   return res;
 }
 
@@ -598,22 +564,35 @@ export async function GET(req) {
     const projectId = String(
       searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
+    const tenantId = String(searchParams.get("tenant_id") || "").trim();
 
     const [dispRes, fieldRes, formRes, waRes, smsRes, emailRes] =
       await Promise.all([
-        queryByProjectOrCampaign(supabase, "dispositions", projectId),
-        queryByProjectOrCampaign(supabase, "call_fields", projectId),
-        queryByProjectOrCampaign(supabase, "campaign_forms", projectId),
+        queryByProjectOrCampaign(supabase, "dispositions", projectId, tenantId),
+        queryByProjectOrCampaign(supabase, "call_fields", projectId, tenantId),
+        queryByProjectOrCampaign(
+          supabase,
+          "campaign_forms",
+          projectId,
+          tenantId
+        ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_whatsapp_templates",
-          projectId
+          projectId,
+          tenantId
         ),
-        queryByProjectOrCampaign(supabase, "campaign_sms_templates", projectId),
+        queryByProjectOrCampaign(
+          supabase,
+          "campaign_sms_templates",
+          projectId,
+          tenantId
+        ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_email_templates",
-          projectId
+          projectId,
+          tenantId
         ),
       ]);
 
@@ -664,11 +643,13 @@ export async function POST(req) {
       );
     }
 
+    const auth = await requireAuthenticatedCaller(supabase, req);
+    if (auth.error) return auth.error;
+    const callerProfile = auth.profile;
+
     const body = await req.json();
-    const callerProfile = await resolveCallerProfile(supabase, req);
 
     if (String(body?.scope || "").trim().toLowerCase() === "global_defaults") {
-      // Only Super Admin may change defaults used by every tenant.
       if (String(callerProfile?.role || "").toLowerCase() !== "super_admin") {
         return NextResponse.json(
           { error: "Only Super Admin can save global campaign defaults." },
@@ -678,7 +659,6 @@ export async function POST(req) {
 
       await writeGlobalCampaignDefaults(supabase, body);
 
-      // Read back to prove it really persisted (catches truncation / bad rows).
       const check = await readGlobalCampaignDefaultsWithMeta(supabase);
       if (check.source !== "saved") {
         return NextResponse.json(
@@ -726,6 +706,19 @@ export async function POST(req) {
     const table = tableForKind(kind);
     const projectId =
       String(body?.project_id || body?.campaign_id || "").trim() || null;
+    const projInfo = await resolveProjectInfo(supabase, projectId);
+    const isSuperAdmin =
+      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+
+    if (
+      projInfo?.tenant_id &&
+      callerProfile?.tenant_id &&
+      !isSuperAdmin &&
+      String(projInfo.tenant_id) !== String(callerProfile.tenant_id)
+    ) {
+      return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+    }
+
     const tenantId = await resolveTenantId({
       supabase,
       req,
@@ -733,7 +726,6 @@ export async function POST(req) {
       projectId,
       callerProfile,
     });
-    const projInfo = await resolveProjectInfo(supabase, projectId);
     const createdById = isUuid(callerProfile?.id) ? callerProfile.id : null;
 
     let payload = {};
@@ -904,10 +896,7 @@ export async function POST(req) {
     await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: effectiveTenantId,
-      actor: callerProfile || {
-        full_name: body?.actor_name || "Campaign User",
-        role: body?.actor_role || "supervisor/admin",
-      },
+      actor: callerProfile,
       category: kind === "disposition" ? "disposition" : "campaign",
       action:
         kind === "disposition"
@@ -968,8 +957,11 @@ export async function PATCH(req) {
       );
     }
 
+    const auth = await requireAuthenticatedCaller(supabase, req);
+    if (auth.error) return auth.error;
+    const callerProfile = auth.profile;
+
     const body = await req.json();
-    const callerProfile = await resolveCallerProfile(supabase, req);
     const kind = resolveKind(body?.kind || body?.type);
     const table = tableForKind(kind);
     const id = String(
@@ -1000,6 +992,23 @@ export async function PATCH(req) {
 
     if (!isUuid(id)) {
       return NextResponse.json({ ok: true, id, local_only: true });
+    }
+
+    const { data: existingRow } = await supabase
+      .from(table)
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    const isSuperAdmin =
+      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+    if (
+      existingRow?.tenant_id &&
+      callerProfile?.tenant_id &&
+      !isSuperAdmin &&
+      String(existingRow.tenant_id) !== String(callerProfile.tenant_id)
+    ) {
+      return NextResponse.json({ error: "Forbidden." }, { status: 403 });
     }
 
     let updates = {};
@@ -1288,10 +1297,7 @@ export async function PATCH(req) {
     await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: data?.tenant_id || projInfo?.tenant_id || tenantId,
-      actor: callerProfile || {
-        full_name: body?.actor_name || "Campaign User",
-        role: body?.actor_role || "supervisor/admin",
-      },
+      actor: callerProfile,
       category: kind === "disposition" ? "disposition" : "campaign",
       action:
         kind === "disposition"
@@ -1338,6 +1344,10 @@ export async function DELETE(req) {
       );
     }
 
+    const auth = await requireAuthenticatedCaller(supabase, req);
+    if (auth.error) return auth.error;
+    const callerProfile = auth.profile;
+
     const { searchParams } = new URL(req.url);
     let body = {};
     try {
@@ -1346,7 +1356,6 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const callerProfile = await resolveCallerProfile(supabase, req);
     const kind = resolveKind(
       body?.kind ||
         body?.type ||
@@ -1386,6 +1395,17 @@ export async function DELETE(req) {
       .eq("id", id)
       .maybeSingle();
 
+    const isSuperAdmin =
+      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+    if (
+      existingRow?.tenant_id &&
+      callerProfile?.tenant_id &&
+      !isSuperAdmin &&
+      String(existingRow.tenant_id) !== String(callerProfile.tenant_id)
+    ) {
+      return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+    }
+
     const { error } = await supabase.from(table).delete().eq("id", id);
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
@@ -1402,17 +1422,14 @@ export async function DELETE(req) {
       existingRow?.tenant_id ||
       projInfo?.tenant_id ||
       callerProfile?.tenant_id ||
-      searchParams.get("tenant_id") ||
-      body?.tenant_id ||
-      null;
+      (isSuperAdmin
+        ? searchParams.get("tenant_id") || body?.tenant_id || null
+        : null);
 
     await safeRecordAdminActivity({
       supabaseClient: supabase,
       tenantId: resolvedTenantId,
-      actor: callerProfile || {
-        full_name: body?.actor_name || "Campaign User",
-        role: body?.actor_role || "supervisor/admin",
-      },
+      actor: callerProfile,
       category: kind === "disposition" ? "disposition" : "campaign",
       action:
         kind === "disposition"
