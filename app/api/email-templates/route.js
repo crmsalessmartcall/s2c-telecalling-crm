@@ -5,7 +5,7 @@ import {
   isUuid,
   normalizeChannelTemplateRow,
   resolveTemplatePlaceholders,
-} from "@/lib/commChannelHelper";
+} from "@/lib/channelCore";
 
 function getBearerToken(req) {
   const authHeader =
