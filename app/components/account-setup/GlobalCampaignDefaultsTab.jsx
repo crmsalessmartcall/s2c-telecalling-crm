@@ -1083,8 +1083,7 @@ export default function GlobalCampaignDefaultsTab({
                                   : row
                             )
                           }
-                        />{" "}
-                        Editable in campaign later
+                        />
                       </label>
                       <button
                         type="button"
@@ -1283,8 +1282,8 @@ export default function GlobalCampaignDefaultsTab({
                   type="checkbox"
                   checked={newTplCustomerEdit}
                   onChange={(e) => setNewTplCustomerEdit(e.target.checked)}
-                />{" "}
-                Editable in campaign later
+                />
+             
               </label>
             </div>
 
@@ -1427,8 +1426,7 @@ export default function GlobalCampaignDefaultsTab({
                               )
                             )
                           }
-                        />{" "}
-                        Editable in campaign later
+                        />
                       </label>
                       <div>
                         <button
@@ -1577,8 +1575,7 @@ export default function GlobalCampaignDefaultsTab({
                 type="checkbox"
                 checked={newCfCustomerEdit}
                 onChange={(e) => setNewCfCustomerEdit(e.target.checked)}
-              />{" "}
-              Editable in campaign later
+              />
             </label>
             <button
               type="submit"
@@ -1677,8 +1674,7 @@ export default function GlobalCampaignDefaultsTab({
                               is_editable: e.target.checked,
                             })
                           }
-                        />{" "}
-                        Editable in campaign later
+                        />
                       </label>
                       <button
                         type="button"
