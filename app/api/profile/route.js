@@ -40,19 +40,17 @@ export async function PATCH(req) {
 
     const body = await req.json().catch(() => ({}));
     const targetId = caller.profile.id;
+    const lockedRole = String(caller.profile.role || "").trim().toLowerCase();
 
     const fullName =
       typeof body.full_name === "string"
         ? body.full_name.trim()
         : caller.profile.full_name;
+    const currentEmail = String(caller.profile.email || "").trim().toLowerCase();
     const nextEmail =
-      typeof body.email === "string"
+      typeof body.email === "string" && body.email.trim()
         ? body.email.trim().toLowerCase()
-        : String(caller.profile.email || "").toLowerCase();
-    const nextRole =
-      caller.profile.role === "tenant_admin" && typeof body.role === "string"
-        ? body.role.trim()
-        : caller.profile.role;
+        : currentEmail;
 
     if (!fullName || !nextEmail) {
       return NextResponse.json(
@@ -61,7 +59,7 @@ export async function PATCH(req) {
       );
     }
 
-    if (nextRole === "tenant_admin") {
+    if (lockedRole === "tenant_admin") {
       const emailCheck = isOfficialEmail(nextEmail);
       if (!emailCheck.valid) {
         return NextResponse.json({ error: emailCheck.reason }, { status: 400 });
@@ -87,11 +85,10 @@ export async function PATCH(req) {
       );
     }
 
-    // Use admin.updateUserById on the server (supabase.auth.updateUser fails with "Auth session missing!")
     const authUpdates = {};
-    if (nextEmail && nextEmail !== String(caller.profile.email || "").toLowerCase()) {
+    if (nextEmail && nextEmail !== currentEmail) {
       authUpdates.email = nextEmail;
-      authUpdates.email_confirm = true;
+      authUpdates.email_confirm = false;
     }
     if (newPassword) {
       authUpdates.password = newPassword;
@@ -117,13 +114,34 @@ export async function PATCH(req) {
       phone_number: telCheck.phone_number,
     };
 
-    if (caller.profile.role === "tenant_admin") {
-      profileUpdates.role = nextRole;
-      if ("reports_to" in body) {
-        profileUpdates.reports_to =
-          body.reports_to && String(body.reports_to) !== String(targetId)
-            ? body.reports_to
-            : null;
+    if (lockedRole === "tenant_admin" && "reports_to" in body) {
+      const requestedManagerId =
+        body.reports_to && String(body.reports_to) !== String(targetId)
+          ? String(body.reports_to).trim()
+          : null;
+
+      if (!requestedManagerId) {
+        profileUpdates.reports_to = null;
+      } else {
+        const { data: managerRow, error: mgrErr } = await supabase
+          .from("profiles")
+          .select("id, tenant_id")
+          .eq("id", requestedManagerId)
+          .maybeSingle();
+
+        if (mgrErr) {
+          return NextResponse.json({ error: mgrErr.message }, { status: 400 });
+        }
+        if (
+          !managerRow ||
+          String(managerRow.tenant_id || "") !== String(caller.profile.tenant_id || "")
+        ) {
+          return NextResponse.json(
+            { error: "Assigned manager must belong to your tenant." },
+            { status: 403 }
+          );
+        }
+        profileUpdates.reports_to = managerRow.id;
       }
     }
 
