@@ -307,6 +307,12 @@ export default function GlobalCampaignDefaultsTab({
 
   if (!isSuperAdmin) return null;
 
+  function updateCallFieldAtIndex(idx, patch) {
+    setGlobalCallFields((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
+    );
+  }
+
   function startEditingDisposition(idx) {
     const target = globalDispositions[idx];
     setEditingDispIndex(idx);
@@ -1622,11 +1628,7 @@ export default function GlobalCampaignDefaultsTab({
                       <input
                         value={cf.label}
                         onChange={(e) =>
-                          setGlobalCallFields((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, label: e.target.value } : row
-                            )
-                          )
+                          updateCallFieldAtIndex(idx, { label: e.target.value })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1638,13 +1640,9 @@ export default function GlobalCampaignDefaultsTab({
                         value={cf.field_key || ""}
                         disabled={isDefaultEmail}
                         onChange={(e) =>
-                          setGlobalCallFields((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? { ...row, field_key: e.target.value }
-                                : row
-                            )
-                          )
+                          updateCallFieldAtIndex(idx, {
+                            field_key: e.target.value,
+                          })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1655,13 +1653,9 @@ export default function GlobalCampaignDefaultsTab({
                       <select
                         value={cf.field_type || "text"}
                         onChange={(e) =>
-                          setGlobalCallFields((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? { ...row, field_type: e.target.value }
-                                : row
-                            )
-                          )
+                          updateCallFieldAtIndex(idx, {
+                            field_type: e.target.value,
+                          })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1679,17 +1673,10 @@ export default function GlobalCampaignDefaultsTab({
                           type="checkbox"
                           checked={cf.allow_customer_edit !== false}
                           onChange={(e) =>
-                            setGlobalCallFields((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? {
-                                      ...row,
-                                      allow_customer_edit: e.target.checked,
-                                      is_editable: e.target.checked,
-                                    }
-                                  : row
-                              )
-                            )
+                            updateCallFieldAtIndex(idx, {
+                              allow_customer_edit: e.target.checked,
+                              is_editable: e.target.checked,
+                            })
                           }
                         />{" "}
                         Editable in campaign later
