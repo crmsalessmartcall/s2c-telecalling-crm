@@ -4,6 +4,7 @@ import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { readGlobalCampaignDefaults } from "@/app/api/call-config/route";
 import { recordAdminActivity } from "@/lib/activityTracker";
 import { seedCampaignFromGlobalDefaults } from "@/lib/channelCore";
+import { fetchAllRows } from "@/lib/fetchAllRows";
 
 export const dynamic = "force-dynamic";
 
@@ -225,10 +226,14 @@ async function getVisibleProjectIdsForHierarchy(
         .select("id, reports_to")
         .eq("tenant_id", tenantId),
       supabase.from("campaign_members").select("*"),
-      supabase
-        .from("leads")
-        .select("project_id, assigned_to")
-        .eq("tenant_id", tenantId),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("leads")
+          .select("id, project_id, assigned_to")
+          .eq("tenant_id", tenantId)
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
     ]);
 
   const allowedUserIds = getDescendantUserIds(profiles || [], callerProfile.id);
