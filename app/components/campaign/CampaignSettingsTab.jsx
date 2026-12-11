@@ -39,20 +39,79 @@ function resolveCampaignDescription(campaignObj) {
   return typeof raw === "string" ? raw : "";
 }
 
-function mergeTemplateLists(existing = [], incoming = []) {
+function getItemKey(item, fallbackIdx = 0) {
+  if (!item || typeof item !== "object") return `idx-${fallbackIdx}`;
+  if (item.id !== undefined && item.id !== null && String(item.id).trim() !== "") {
+    return `id:${String(item.id)}`;
+  }
+  const namePart = String(item.name || item.label || item.field_key || item.key || "").trim();
+  const subjPart = String(item.subject || "").trim();
+  return `key:${namePart}::${subjPart}::${fallbackIdx}`;
+}
+
+function mergePreserveExisting(existing = [], incoming = [], projectId = "") {
   const map = new Map();
-  for (const item of Array.isArray(incoming) ? incoming : []) {
-    if (!item) continue;
-    const key = item.id || `${item.name || ""}::${item.subject || ""}`;
+  (Array.isArray(existing) ? existing : []).forEach((item, idx) => {
+    if (!item) return;
+    const key =
+      item.id !== undefined && item.id !== null && String(item.id).trim() !== ""
+        ? `id:${String(item.id)}`
+        : getItemKey(item, idx);
     map.set(key, item);
-  }
-  for (const item of Array.isArray(existing) ? existing : []) {
-    if (!item) continue;
-    const key = item.id || `${item.name || ""}::${item.subject || ""}`;
-    if (!map.has(key)) {
-      map.set(key, item);
+  });
+
+  (Array.isArray(incoming) ? incoming : []).forEach((item, idx) => {
+    if (!item) return;
+    if (projectId) {
+      const pid =
+        item.project_id || item.campaign_id || item.projectId || item.campaignId || "";
+      if (pid && String(pid) !== String(projectId)) return;
     }
-  }
+    const idKey =
+      item.id !== undefined && item.id !== null && String(item.id).trim() !== ""
+        ? `id:${String(item.id)}`
+        : null;
+    const nameKey = `name:${String(
+      item.name || item.label || item.field_key || item.key || ""
+    )
+      .trim()
+      .toLowerCase()}::${String(item.subject || "").trim().toLowerCase()}`;
+
+    if (idKey && map.has(idKey)) {
+      map.set(idKey, { ...map.get(idKey), ...item });
+      return;
+    }
+
+    let matchedExistingKey = null;
+    if (nameKey !== "name::") {
+      for (const [k, existingItem] of map.entries()) {
+        const existingNameKey = `name:${String(
+          existingItem?.name ||
+            existingItem?.label ||
+            existingItem?.field_key ||
+            existingItem?.key ||
+            ""
+        )
+          .trim()
+          .toLowerCase()}::${String(existingItem?.subject || "").trim().toLowerCase()}`;
+        if (existingNameKey === nameKey) {
+          matchedExistingKey = k;
+          break;
+        }
+      }
+    }
+
+    if (matchedExistingKey) {
+      const prevItem = map.get(matchedExistingKey);
+      const merged = { ...prevItem, ...item };
+      if (prevItem?.id && !item?.id) merged.id = prevItem.id;
+      map.delete(matchedExistingKey);
+      map.set(idKey || matchedExistingKey, merged);
+    } else {
+      map.set(idKey || `${nameKey}::${idx}`, item);
+    }
+  });
+
   return Array.from(map.values());
 }
 
@@ -135,69 +194,10 @@ export default function CampaignSettingsTab(props) {
     );
   }, [whatsappTemplatesCount, campaignId]);
 
-  const fetchedCallFieldsCampaignRef = useRef("");
+  const [fetchedDispositions, setFetchedDispositions] = useState([]);
   const [fetchedCallFields, setFetchedCallFields] = useState([]);
-
-  useEffect(() => {
-    setFetchedCallFields([]);
-    fetchedCallFieldsCampaignRef.current = "";
-  }, [campaignId]);
-
-  const resolvedCallFields = useMemo(() => {
-    if (Array.isArray(incomingFields) && incomingFields.length > 0) {
-      return incomingFields;
-    }
-    return fetchedCallFields;
-  }, [incomingFields, fetchedCallFields]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!campaignId || !session?.access_token) return;
-    if (Array.isArray(incomingFields) && incomingFields.length > 0) return;
-    if (fetchedCallFieldsCampaignRef.current === campaignId) return;
-
-    fetchedCallFieldsCampaignRef.current = campaignId;
-    async function syncMissingCallFields() {
-      const params = new URLSearchParams({
-        campaign_id: campaignId,
-        project_id: campaignId,
-      });
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
-      }
-      const res = await safeJsonFetch(
-        `/api/call-config?${params.toString()}`,
-        {
-          headers: { Authorization: `Bearer ${session.access_token}` },
-        }
-      );
-      if (cancelled || !res.ok) return;
-      const list = Array.isArray(res.data?.call_fields)
-        ? res.data.call_fields
-        : Array.isArray(res.data?.fields)
-        ? res.data.fields
-        : [];
-      setFetchedCallFields(list);
-      if (list.length > 0) {
-        onUpdateCampaignConfig?.((cur) => ({
-          ...cur,
-          fields: list,
-          call_fields: list,
-        }));
-      }
-    }
-    syncMissingCallFields();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    campaignId,
-    session?.access_token,
-    profile?.role,
-    selectedTenantScope,
-    incomingFields,
-    onUpdateCampaignConfig,
-  ]);
+  const [fetchedForms, setFetchedForms] = useState([]);
+  const [loadingCampaignData, setLoadingCampaignData] = useState(false);
 
   const [localSmsTemplates, setLocalSmsTemplates] = useState(() =>
     Array.isArray(smsTemplates) ? smsTemplates : []
@@ -206,93 +206,229 @@ export default function CampaignSettingsTab(props) {
     Array.isArray(emailTemplates) ? emailTemplates : []
   );
 
-  const prevCampaignIdRef = useRef(campaignId);
   useEffect(() => {
-    if (prevCampaignIdRef.current !== campaignId) {
-      prevCampaignIdRef.current = campaignId;
-      setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
-      setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
-    }
-  }, [campaignId, smsTemplates, emailTemplates]);
+    setFetchedDispositions([]);
+    setFetchedCallFields([]);
+    setFetchedForms([]);
+    setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
+    setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+  }, [campaignId]);
 
   useEffect(() => {
     if (Array.isArray(smsTemplates) && smsTemplates.length > 0) {
-      setLocalSmsTemplates((prev) => mergeTemplateLists(prev, smsTemplates));
+      setLocalSmsTemplates((prev) => mergePreserveExisting(prev, smsTemplates, campaignId));
     }
-  }, [smsTemplates]);
+  }, [smsTemplates, campaignId]);
 
   useEffect(() => {
     if (Array.isArray(emailTemplates) && emailTemplates.length > 0) {
-      setLocalEmailTemplates((prev) => mergeTemplateLists(prev, emailTemplates));
+      setLocalEmailTemplates((prev) => mergePreserveExisting(prev, emailTemplates, campaignId));
     }
-  }, [emailTemplates]);
+  }, [emailTemplates, campaignId]);
 
-  const syncEmailTemplatesFromApi = useCallback(
+  const syncAllCampaignConfigFromApi = useCallback(
     async ({ signal = null, force = false } = {}) => {
-      if (!campaignId && !effectiveTenantId) return;
-      const params = new URLSearchParams();
-      if (campaignId) {
-        params.set("project_id", campaignId);
-        params.set("campaign_id", campaignId);
-      }
-      if (effectiveTenantId) {
-        params.set("tenant_id", effectiveTenantId);
-      }
-
-      const headers = buildTemplateAuthHeaders({
-        session,
-        profile,
-        selectedTenantScope,
-        campaign: currentCampaign,
-      });
-
-      const res = await safeJsonFetch(
-        `/api/email-templates?${params.toString()}`,
-        {
-          method: "GET",
-          headers,
-          cache: "no-store",
-          signal: signal || undefined,
+      if (!campaignId) return;
+      setLoadingCampaignData(true);
+      try {
+        const params = new URLSearchParams({
+          project_id: campaignId,
+          campaign_id: campaignId,
+        });
+        if (effectiveTenantId) {
+          params.set("tenant_id", effectiveTenantId);
         }
-      );
-      if (signal?.aborted || !res?.ok) return;
 
-      const list = Array.isArray(res.data?.templates)
-        ? res.data.templates
-        : Array.isArray(res.data?.email_templates)
-        ? res.data.email_templates
-        : Array.isArray(res.data?.data)
-        ? res.data.data
-        : [];
+        const headers = buildTemplateAuthHeaders({
+          session,
+          profile,
+          selectedTenantScope,
+          campaign: currentCampaign,
+        });
 
-      if (list.length > 0 || force) {
-        setLocalEmailTemplates(list);
-        onEmailTemplatesChange?.(list);
+        const [cfgRes, smsRes, emailRes] = await Promise.all([
+          safeJsonFetch(`/api/call-config?${params.toString()}`, {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            signal: signal || undefined,
+          }),
+          safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            signal: signal || undefined,
+          }),
+          safeJsonFetch(`/api/email-templates?${params.toString()}`, {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            signal: signal || undefined,
+          }),
+        ]);
+
+        if (signal?.aborted) return;
+
+        if (cfgRes?.ok && cfgRes.data) {
+          const nextDisps = Array.isArray(cfgRes.data.dispositions)
+            ? cfgRes.data.dispositions
+            : [];
+          const nextFields = Array.isArray(cfgRes.data.call_fields)
+            ? cfgRes.data.call_fields
+            : Array.isArray(cfgRes.data.fields)
+            ? cfgRes.data.fields
+            : [];
+          const nextForms = Array.isArray(cfgRes.data.forms)
+            ? cfgRes.data.forms
+            : [];
+
+          if (nextDisps.length > 0 || force) {
+            setFetchedDispositions((prev) =>
+              mergePreserveExisting(prev, nextDisps, campaignId)
+            );
+          }
+          if (nextFields.length > 0 || force) {
+            setFetchedCallFields((prev) =>
+              mergePreserveExisting(prev, nextFields, campaignId)
+            );
+          }
+          if (nextForms.length > 0 || force) {
+            setFetchedForms((prev) =>
+              mergePreserveExisting(prev, nextForms, campaignId)
+            );
+          }
+
+          if (nextDisps.length > 0 || nextFields.length > 0 || nextForms.length > 0) {
+            onUpdateCampaignConfig?.((cur) => ({
+              ...cur,
+              ...(nextDisps.length > 0
+                ? {
+                    dispositions: mergePreserveExisting(
+                      cur?.dispositions || [],
+                      nextDisps,
+                      campaignId
+                    ),
+                  }
+                : {}),
+              ...(nextFields.length > 0
+                ? {
+                    fields: mergePreserveExisting(
+                      cur?.fields || cur?.call_fields || [],
+                      nextFields,
+                      campaignId
+                    ),
+                    call_fields: mergePreserveExisting(
+                      cur?.call_fields || cur?.fields || [],
+                      nextFields,
+                      campaignId
+                    ),
+                  }
+                : {}),
+              ...(nextForms.length > 0
+                ? {
+                    forms: mergePreserveExisting(
+                      cur?.forms || [],
+                      nextForms,
+                      campaignId
+                    ),
+                  }
+                : {}),
+            }));
+          }
+
+          if (Array.isArray(cfgRes.data.whatsapp_templates)) {
+            setWhatsappCount(cfgRes.data.whatsapp_templates.length);
+          }
+        }
+
+        if (smsRes?.ok && smsRes.data) {
+          const smsList = Array.isArray(smsRes.data.sms_templates)
+            ? smsRes.data.sms_templates
+            : Array.isArray(smsRes.data.templates)
+            ? smsRes.data.templates
+            : Array.isArray(smsRes.data.data)
+            ? smsRes.data.data
+            : [];
+          if (smsList.length > 0 || force) {
+            setLocalSmsTemplates((prev) => {
+              const merged = mergePreserveExisting(prev, smsList, campaignId);
+              onSmsTemplatesChange?.(merged);
+              return merged;
+            });
+          }
+        }
+
+        if (emailRes?.ok && emailRes.data) {
+          const emailList = Array.isArray(emailRes.data.email_templates)
+            ? emailRes.data.email_templates
+            : Array.isArray(emailRes.data.templates)
+            ? emailRes.data.templates
+            : Array.isArray(emailRes.data.data)
+            ? emailRes.data.data
+            : [];
+          if (emailList.length > 0 || force) {
+            setLocalEmailTemplates((prev) => {
+              const merged = mergePreserveExisting(prev, emailList, campaignId);
+              onEmailTemplatesChange?.(merged);
+              return merged;
+            });
+          }
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingCampaignData(false);
+        }
       }
     },
     [
       campaignId,
       effectiveTenantId,
-      session?.access_token,
-      profile?.id,
-      profile?.tenant_id,
-      profile?.role,
+      session,
+      profile,
       selectedTenantScope,
-      currentCampaign?.id,
-      currentCampaign?.tenant_id,
+      currentCampaign,
+      onUpdateCampaignConfig,
+      onSmsTemplatesChange,
       onEmailTemplatesChange,
     ]
   );
 
   useEffect(() => {
-    if (!campaignId) {
-      setLocalEmailTemplates([]);
-      return;
-    }
+    if (!campaignId) return;
     const controller = new AbortController();
-    syncEmailTemplatesFromApi({ signal: controller.signal });
+    syncAllCampaignConfigFromApi({ signal: controller.signal });
     return () => controller.abort();
-  }, [campaignId, effectiveTenantId, syncEmailTemplatesFromApi]);
+  }, [campaignId, syncAllCampaignConfigFromApi]);
+
+  const resolvedDispositions = useMemo(
+    () =>
+      mergePreserveExisting(
+        Array.isArray(dispositions) ? dispositions : [],
+        fetchedDispositions,
+        campaignId
+      ),
+    [dispositions, fetchedDispositions, campaignId]
+  );
+
+  const resolvedCallFields = useMemo(
+    () =>
+      mergePreserveExisting(
+        Array.isArray(incomingFields) ? incomingFields : [],
+        fetchedCallFields,
+        campaignId
+      ),
+    [incomingFields, fetchedCallFields, campaignId]
+  );
+
+  const resolvedForms = useMemo(
+    () =>
+      mergePreserveExisting(
+        Array.isArray(forms) ? forms : [],
+        fetchedForms,
+        campaignId
+      ),
+    [forms, fetchedForms, campaignId]
+  );
 
   const campaignSmsTemplates = useMemo(() => {
     const list = Array.isArray(localSmsTemplates) ? localSmsTemplates : [];
@@ -313,8 +449,8 @@ export default function CampaignSettingsTab(props) {
   }, [localEmailTemplates, campaignId]);
 
   const templateVariables = useMemo(
-    () => buildTemplateVariables({ callFields: resolvedCallFields, forms }),
-    [resolvedCallFields, forms]
+    () => buildTemplateVariables({ callFields: resolvedCallFields, forms: resolvedForms }),
+    [resolvedCallFields, resolvedForms]
   );
 
   const mergeSampleMap = useMemo(() => {
@@ -342,9 +478,9 @@ export default function CampaignSettingsTab(props) {
   ]);
 
   const sectionCounts = {
-    disposition: dispositions.length,
+    disposition: resolvedDispositions.length,
     fields: resolvedCallFields.length,
-    forms: forms.length,
+    forms: resolvedForms.length,
     whatsapp: whatsappCount,
     sms: campaignSmsTemplates.length,
     email: campaignEmailTemplates.length,
@@ -669,8 +805,8 @@ export default function CampaignSettingsTab(props) {
               aria-selected={isActive}
               onClick={() => {
                 setActiveSection(sec.id);
-                if (sec.id === "email") {
-                  syncEmailTemplatesFromApi();
+                if (campaignId) {
+                  syncAllCampaignConfigFromApi();
                 }
               }}
               style={{
@@ -708,6 +844,11 @@ export default function CampaignSettingsTab(props) {
             </button>
           );
         })}
+        {loadingCampaignData && (
+          <span style={{ fontSize: 11.5, color: "#64748b", paddingLeft: 4 }}>
+            Syncing campaign data...
+          </span>
+        )}
       </div>
 
       {(activeSection === "all" || activeSection === "disposition") &&
@@ -719,13 +860,14 @@ export default function CampaignSettingsTab(props) {
             selectedTenantScope={selectedTenantScope}
             campaign={currentCampaign}
             effectiveCanManage={effectiveCanManage}
-            dispositions={dispositions}
-            onDispositionsChange={(nextList) =>
+            dispositions={resolvedDispositions}
+            onDispositionsChange={(nextList) => {
+              setFetchedDispositions(nextList);
               onUpdateCampaignConfig?.((cur) => ({
                 ...cur,
                 dispositions: nextList,
-              }))
-            }
+              }));
+            }}
             onReloadAll={onReloadAll}
             onNotify={onNotify}
           />
@@ -761,11 +903,12 @@ export default function CampaignSettingsTab(props) {
           selectedTenantScope={selectedTenantScope}
           campaign={currentCampaign}
           effectiveCanManage={effectiveCanManage}
-          dispositions={dispositions}
-          forms={forms}
-          onFormsChange={(nextList) =>
-            onUpdateCampaignConfig?.((cur) => ({ ...cur, forms: nextList }))
-          }
+          dispositions={resolvedDispositions}
+          forms={resolvedForms}
+          onFormsChange={(nextList) => {
+            setFetchedForms(nextList);
+            onUpdateCampaignConfig?.((cur) => ({ ...cur, forms: nextList }));
+          }}
           onReloadAll={onReloadAll}
           onNotify={onNotify}
         />
