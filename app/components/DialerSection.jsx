@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import {
   MAX_PAGE_SIZE,
@@ -23,6 +23,26 @@ import {
 import DialerActiveCallCard from "./dialer-modules/DialerActiveCallCard";
 import DialerQueueTable from "./dialer-modules/DialerQueueTable";
 
+const ADMIN_PHONE_EDIT_ROLES = new Set([
+  "admin",
+  "super_admin",
+  "tenant_admin",
+  "manager",
+]);
+
+const CONNECTED_CALL_STATUSES = new Set([
+  "connected",
+  "completed",
+  "converted",
+]);
+
+function sanitizePhoneForDial(rawPhone) {
+  const cleaned = String(rawPhone || "")
+    .replace(/[^\d+\s()-]/g, "")
+    .trim();
+  return cleaned;
+}
+
 export default function DialerSection({
   session,
   profile,
@@ -40,12 +60,10 @@ export default function DialerSection({
   onReload,
   onNotify,
 }) {
-  const isAgent = profile?.role === "agent";
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const isAgent = normalizedRole === "agent";
   const canEditPrimaryPhoneBase =
-    !isAgent &&
-    ["admin", "super_admin", "tenant_admin", "manager"].includes(
-      String(profile?.role || "").toLowerCase()
-    );
+    !isAgent && ADMIN_PHONE_EDIT_ROLES.has(normalizedRole);
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [localLeadPatches, setLocalLeadPatches] = useState({});
@@ -126,6 +144,7 @@ export default function DialerSection({
   const [savingCall, setSavingCall] = useState(false);
 
   const hydratedLeadSessionRef = useRef("");
+  const inFlightConfigProjectsRef = useRef(new Set());
 
   const [form, setForm] = useState({
     lead_id: "",
@@ -157,90 +176,93 @@ export default function DialerSection({
   }, [activeProjects]);
 
   useEffect(() => {
+    if (!queueActive) return;
     const timer = setInterval(() => {
       setNowTick(Date.now());
-    }, 5000);
+    }, 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [queueActive]);
 
   useEffect(() => {
     if (!form.callStartedAt) {
       setLiveSeconds(0);
       return;
     }
+    const startedMs = new Date(form.callStartedAt).getTime();
+    if (Number.isNaN(startedMs)) {
+      setLiveSeconds(0);
+      return;
+    }
     const tick = () => {
-      const elapsed = Math.max(
-        0,
-        Math.round(
-          (Date.now() - new Date(form.callStartedAt).getTime()) / 1000
-        )
-      );
-      setLiveSeconds(elapsed);
+      setLiveSeconds(Math.max(0, Math.round((Date.now() - startedMs) / 1000)));
     };
     tick();
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [form.callStartedAt]);
 
-  function hydrateWorkspaceFromLead(lead, force = false) {
-    if (!lead) return;
-    const sessionKey = `${lead.id || ""}:${
-      lead.project_id || lead.campaign_id || ""
-    }`;
-    if (!force && sessionKey && hydratedLeadSessionRef.current === sessionKey) {
-      return;
-    }
-    hydratedLeadSessionRef.current = sessionKey;
-
-    const cf = getCustomFields(lead);
-    const nextEdits = {};
-    for (const item of callFields || []) {
-      if (item?.field_key) {
-        nextEdits[item.field_key] = getLeadFieldValue(lead, item.field_key);
+  const hydrateWorkspaceFromLead = useCallback(
+    (lead, force = false) => {
+      if (!lead) return;
+      const sessionKey = `${lead.id || ""}:${
+        lead.project_id || lead.campaign_id || ""
+      }`;
+      if (!force && sessionKey && hydratedLeadSessionRef.current === sessionKey) {
+        return;
       }
-    }
-    const altNumbers = Array.isArray(cf?.secondary_phones)
-      ? cf.secondary_phones.filter(Boolean)
-      : cf?.secondary_phone
-      ? [cf.secondary_phone]
-      : [];
+      hydratedLeadSessionRef.current = sessionKey;
 
-    setProspectDetailsOpen(false);
-    setActiveSmsTarget(null);
-    setActiveEmailTarget(null);
-    setLeadNameVal(lead.name || "");
-    setEditingName(false);
-    setPrimaryPhoneVal(lead.phone || "");
-    setExtraNumbers(altNumbers);
-    setAddingPhone(false);
-    setNewExtraPhoneVal("");
-    setEditingPrimaryPhone(false);
-    setCallPlacedLocal(false);
-    setCustomFieldEdits(nextEdits);
-    setEditingFieldKeys({});
-    setExpandedHistoryIds({});
-    setSelectedSecondaryDisposition(
-      String(lead.secondary_disposition || lead.sub_disposition || "")
-    );
-    setDynamicFormValues(
-      cf.call_form_data && typeof cf.call_form_data === "object"
-        ? { ...cf.call_form_data }
-        : {}
-    );
-    setValidationError("");
+      const cf = getCustomFields(lead);
+      const nextEdits = {};
+      for (const item of callFields || []) {
+        if (item?.field_key) {
+          nextEdits[item.field_key] = getLeadFieldValue(lead, item.field_key);
+        }
+      }
+      const altNumbers = Array.isArray(cf?.secondary_phones)
+        ? cf.secondary_phones.filter(Boolean)
+        : cf?.secondary_phone
+        ? [cf.secondary_phone]
+        : [];
 
-    setForm({
-      lead_id: lead.id || "",
-      phone: lead.phone || "",
-      status: "connected",
-      disposition: "",
-      notes: "",
-      duration_seconds: 0,
-      follow_up_at: "",
-      custom_fields: { ...cf },
-      callStartedAt: null,
-    });
-  }
+      setProspectDetailsOpen(false);
+      setActiveSmsTarget(null);
+      setActiveEmailTarget(null);
+      setLeadNameVal(lead.name || "");
+      setEditingName(false);
+      setPrimaryPhoneVal(lead.phone || "");
+      setExtraNumbers(altNumbers);
+      setAddingPhone(false);
+      setNewExtraPhoneVal("");
+      setEditingPrimaryPhone(false);
+      setCallPlacedLocal(false);
+      setCustomFieldEdits(nextEdits);
+      setEditingFieldKeys({});
+      setExpandedHistoryIds({});
+      setSelectedSecondaryDisposition(
+        String(lead.secondary_disposition || lead.sub_disposition || "")
+      );
+      setDynamicFormValues(
+        cf.call_form_data && typeof cf.call_form_data === "object"
+          ? { ...cf.call_form_data }
+          : {}
+      );
+      setValidationError("");
+
+      setForm({
+        lead_id: lead.id || "",
+        phone: lead.phone || "",
+        status: "connected",
+        disposition: "",
+        notes: "",
+        duration_seconds: 0,
+        follow_up_at: "",
+        custom_fields: { ...cf },
+        callStartedAt: null,
+      });
+    },
+    [callFields]
+  );
 
   useEffect(() => {
     if (!initialDialLead) return;
@@ -258,8 +280,13 @@ export default function DialerSection({
       }).`
     );
     onClearInitialDialLead?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialDialLead, onClearInitialDialLead, onNotify, projectById]);
+  }, [
+    initialDialLead,
+    onClearInitialDialLead,
+    onNotify,
+    projectById,
+    hydrateWorkspaceFromLead,
+  ]);
 
   const orderedCampaignIds = useMemo(() => {
     if (Array.isArray(filter.campaignIds) && filter.campaignIds.length > 0) {
@@ -338,20 +365,27 @@ export default function DialerSection({
   const hidePhone = Boolean(activeCampaign?.hide_phone_numbers);
   const canEditPrimaryPhone = canEditPrimaryPhoneBase && !hidePhone;
 
+  const targetConfigProjectId =
+    currentLead?.project_id || currentLead?.campaign_id || "";
+  const hasCachedProjectConfig = targetConfigProjectId
+    ? String(targetConfigProjectId) in fetchedConfigByProject
+    : true;
+
   useEffect(() => {
-    const targetProjectId = currentLead?.project_id || currentLead?.campaign_id;
-    if (!targetProjectId || !session?.access_token) return;
+    if (!targetConfigProjectId || !session?.access_token) return;
+    const projKey = String(targetConfigProjectId);
+    if (hasCachedProjectConfig || inFlightConfigProjectsRef.current.has(projKey)) {
+      return;
+    }
 
-    const projKey = String(targetProjectId);
-    if (projKey in fetchedConfigByProject) return;
-
+    inFlightConfigProjectsRef.current.add(projKey);
     let cancelled = false;
     setLoadingConfig(true);
 
     (async () => {
       try {
         const params = new URLSearchParams({ project_id: projKey });
-        if (profile?.role === "super_admin" && selectedTenantScope) {
+        if (normalizedRole === "super_admin" && selectedTenantScope) {
           params.set("tenant_id", selectedTenantScope);
         }
         const res = await safeJsonFetch(
@@ -373,6 +407,7 @@ export default function DialerSection({
           }));
         }
       } finally {
+        inFlightConfigProjectsRef.current.delete(projKey);
         if (!cancelled) setLoadingConfig(false);
       }
     })();
@@ -381,34 +416,38 @@ export default function DialerSection({
       cancelled = true;
     };
   }, [
-    currentLead?.project_id,
-    currentLead?.campaign_id,
+    targetConfigProjectId,
+    hasCachedProjectConfig,
     session?.access_token,
-    profile?.role,
+    normalizedRole,
     selectedTenantScope,
-    fetchedConfigByProject,
   ]);
 
+  const templateProjId =
+    currentLead?.project_id || currentLead?.campaign_id || activeCampaignId || "";
+  const templateTenantId =
+    selectedTenantScope || activeCampaign?.tenant_id || profile?.tenant_id || "";
+  const authToken = session?.access_token || "";
+
   useEffect(() => {
-    const projId =
-      currentLead?.project_id || currentLead?.campaign_id || activeCampaignId;
-    const tenantId =
-      selectedTenantScope || activeCampaign?.tenant_id || profile?.tenant_id || "";
-    if (!projId && !tenantId) return;
+    if (!templateProjId && !templateTenantId) return;
 
     let cancelled = false;
     (async () => {
       try {
         const params = new URLSearchParams();
-        if (projId) {
-          params.set("project_id", String(projId));
-          params.set("campaign_id", String(projId));
+        if (templateProjId) {
+          params.set("project_id", String(templateProjId));
+          params.set("campaign_id", String(templateProjId));
         }
-        if (tenantId) params.set("tenant_id", String(tenantId));
-        const headers = session?.access_token
-          ? { Authorization: `Bearer ${session.access_token}` }
+        if (templateTenantId) {
+          params.set("tenant_id", String(templateTenantId));
+        }
+        const headers = authToken
+          ? { Authorization: `Bearer ${authToken}` }
           : {};
         const qs = params.toString();
+
         const [waRes, smsRes, emailRes] = await Promise.all([
           safeJsonFetch(`/api/whatsapp-templates?${qs}`, {
             cache: "no-store",
@@ -434,8 +473,6 @@ export default function DialerSection({
           t?.is_active !== false &&
           String(t?.status || "active").toLowerCase() !== "inactive";
 
-        // Always replace (even with an empty list) so templates from the
-        // previous campaign never leak into the next one.
         if (waRes?.ok) {
           setWhatsappTemplates(
             pickList(waRes, "whatsapp_templates").filter(isActiveTpl)
@@ -457,15 +494,7 @@ export default function DialerSection({
     return () => {
       cancelled = true;
     };
-  }, [
-    currentLead?.project_id,
-    currentLead?.campaign_id,
-    activeCampaignId,
-    selectedTenantScope,
-    activeCampaign?.tenant_id,
-    profile?.tenant_id,
-    session?.access_token,
-  ]);
+  }, [templateProjId, templateTenantId, authToken]);
 
   const campaignDispositions = useMemo(() => {
     const targetProjectId = currentLead?.project_id || currentLead?.campaign_id;
@@ -582,23 +611,27 @@ export default function DialerSection({
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     const todayMs = startOfToday.getTime();
-    const todayCalls = (callLogs || []).filter((c) => {
+    let callsToday = 0;
+    let connectedToday = 0;
+
+    for (const c of callLogs || []) {
       const t = c.created_at ? new Date(c.created_at).getTime() : 0;
-      return !Number.isNaN(t) && t >= todayMs;
-    });
-    const connected = todayCalls.filter((c) =>
-      ["connected", "completed", "converted"].includes(
-        String(c.status || "").toLowerCase()
-      )
-    ).length;
+      if (!Number.isNaN(t) && t >= todayMs) {
+        callsToday += 1;
+        if (CONNECTED_CALL_STATUSES.has(String(c.status || "").toLowerCase())) {
+          connectedToday += 1;
+        }
+      }
+    }
+
     return {
-      callsToday: todayCalls.length,
-      connectedToday: connected,
+      callsToday,
+      connectedToday,
       queueRemaining: queueActive
         ? Math.max(0, queueLeads.length - queueIndex)
         : computedQueueLeads.length,
     };
-  }, [callLogs, queueActive, queueLeads, queueIndex, computedQueueLeads.length]);
+  }, [callLogs, queueActive, queueLeads.length, queueIndex, computedQueueLeads.length]);
 
   const enrichedCurrentLeadForWhatsApp = useMemo(() => {
     if (!currentLead) return null;
@@ -771,7 +804,9 @@ export default function DialerSection({
   function handleLocalCallClick(targetPhone, e) {
     e?.preventDefault?.();
     e?.stopPropagation?.();
-    const phoneNum = targetPhone || primaryPhoneVal || form.phone;
+    const phoneNum = sanitizePhoneForDial(
+      targetPhone || primaryPhoneVal || form.phone
+    );
     if (!phoneNum) {
       onNotify?.("No phone number available to call.");
       return;
@@ -787,29 +822,30 @@ export default function DialerSection({
   }
 
   function handleRowDirectCall(lead, rowHidePhone) {
-    if (!lead?.phone) {
+    const safePhone = sanitizePhoneForDial(lead?.phone);
+    if (!safePhone) {
       onNotify?.("No phone number available for this prospect.");
       return;
     }
-    launchTelephoneLink(lead.phone);
+    launchTelephoneLink(safePhone);
     startCallingFromLead(lead, paginatedQueueLeads);
     setCallPlacedLocal(true);
     setForm((prev) => ({
       ...prev,
       lead_id: lead.id || prev.lead_id,
-      phone: lead.phone,
+      phone: safePhone,
       status: "connected",
       callStartedAt: prev.callStartedAt || new Date().toISOString(),
     }));
     onNotify?.(
       `Dialing ${lead.name || "prospect"} (${
-        rowHidePhone ? maskPhone(lead.phone) : lead.phone
+        rowHidePhone ? maskPhone(safePhone) : safePhone
       })...`
     );
   }
 
   function handleAddExtraPhone() {
-    const trimmed = newExtraPhoneVal.trim();
+    const trimmed = sanitizePhoneForDial(newExtraPhoneVal);
     if (!trimmed) return;
     setExtraNumbers((prev) =>
       prev.includes(trimmed) ? prev : [...prev, trimmed]
@@ -855,8 +891,10 @@ export default function DialerSection({
   }
 
   async function saveCall({ moveToNext }) {
-    if (!session?.access_token) return;
-    const phoneToSave = (primaryPhoneVal || form.phone || "").trim();
+    if (!session?.access_token || savingCall) return;
+    const phoneToSave = sanitizePhoneForDial(
+      primaryPhoneVal || form.phone || ""
+    );
     if (!phoneToSave) {
       onNotify?.("Phone number is required to save call.");
       return;
@@ -886,14 +924,13 @@ export default function DialerSection({
     setSavingCall(true);
 
     try {
-      const duration = form.callStartedAt
-        ? Math.max(
-            1,
-            Math.round(
-              (Date.now() - new Date(form.callStartedAt).getTime()) / 1000
-            )
-          )
-        : Number(form.duration_seconds || 0);
+      const startedMs = form.callStartedAt
+        ? new Date(form.callStartedAt).getTime()
+        : NaN;
+      const duration =
+        form.callStartedAt && !Number.isNaN(startedMs)
+          ? Math.max(1, Math.round((Date.now() - startedMs) / 1000))
+          : Number(form.duration_seconds || 0);
 
       const effectiveFollowUpIso =
         showFollowUpInput && form.follow_up_at
@@ -984,7 +1021,7 @@ export default function DialerSection({
         },
         body: JSON.stringify({
           tenant_id:
-            profile?.role === "super_admin"
+            normalizedRole === "super_admin"
               ? selectedTenantScope || undefined
               : undefined,
           project_id: currentLead?.project_id || activeCampaignId || null,
@@ -1171,9 +1208,7 @@ export default function DialerSection({
           setValidationError("");
           setForm((prev) => ({ ...prev, follow_up_at: picked }));
         }}
-        onNotesChange={(notes) =>
-          setForm((prev) => ({ ...prev, notes }))
-        }
+        onNotesChange={(notes) => setForm((prev) => ({ ...prev, notes }))}
         validationError={validationError}
         savingCall={savingCall}
         onSaveCall={saveCall}
