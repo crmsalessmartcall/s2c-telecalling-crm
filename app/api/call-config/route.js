@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
 import { recordAdminActivity } from "@/lib/activityTracker";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+import {
+  isUuid,
+  normalizeChannelTemplateRow,
+  seedCampaignFromGlobalDefaults,
+} from "@/lib/commChannelHelper";
 
 const GLOBAL_DEFAULTS_KEY = "__global_campaign_defaults__";
 
@@ -74,10 +76,6 @@ const FALLBACK_GLOBAL_DEFAULTS = {
   ],
 };
 
-function isUuid(val) {
-  return UUID_REGEX.test(String(val || "").trim());
-}
-
 function getBearerToken(req) {
   const authHeader =
     req.headers.get("authorization") || req.headers.get("Authorization") || "";
@@ -134,28 +132,6 @@ async function safeRecordAdminActivity(payload) {
   } catch {
     // Never fail template/config mutations if activity logging encounters a non-fatal error
   }
-}
-
-function normalizeEmailTemplateRecord(row) {
-  if (!row || typeof row !== "object") return row;
-  const resolvedName = String(row.name || row.template_name || "").trim();
-  const resolvedBody = String(row.body ?? row.content ?? row.message ?? "");
-  const isActive =
-    row.is_active !== undefined
-      ? Boolean(row.is_active)
-      : String(row.status || "Active").toLowerCase() === "active";
-
-  return {
-    ...row,
-    name: resolvedName,
-    template_name: resolvedName,
-    body: resolvedBody,
-    content: row.content ?? resolvedBody,
-    project_id: row.project_id || row.campaign_id || null,
-    campaign_id: row.campaign_id || row.project_id || null,
-    is_active: isActive,
-    status: row.status || (isActive ? "Active" : "Inactive"),
-  };
 }
 
 export async function readGlobalCampaignDefaults(supabase) {
@@ -463,6 +439,23 @@ async function safeInsertSingle(supabase, table, initialPayload) {
   return await supabase.from(table).insert(current).select().single();
 }
 
+export async function seedNewCampaignDefaults({
+  supabase,
+  tenantId,
+  projectId,
+  createdBy = null,
+}) {
+  const globalDefaults = await readGlobalCampaignDefaults(supabase);
+  return await seedCampaignFromGlobalDefaults({
+    supabase,
+    globalDefaults,
+    tenantId,
+    projectId,
+    createdBy,
+    insertRowFn: (table, row) => safeInsertSingle(supabase, table, row),
+  });
+}
+
 async function safeUpdateSingle(supabase, table, id, initialUpdates) {
   let current = { ...initialUpdates };
   for (let i = 0; i <= OPTIONAL_SCHEMA_COLS.length; i += 1) {
@@ -543,10 +536,16 @@ export async function GET(req) {
     const dispositions = dispRes.error ? [] : dispRes.data || [];
     const call_fields = fieldRes.error ? [] : fieldRes.data || [];
     const forms = formRes.error ? [] : formRes.data || [];
-    const sms_templates = smsRes.error ? [] : smsRes.data || [];
+    const sms_templates = smsRes.error
+      ? []
+      : (smsRes.data || []).map((row) =>
+          normalizeChannelTemplateRow(row, "sms")
+        );
     const email_templates = emailRes.error
       ? []
-      : (emailRes.data || []).map(normalizeEmailTemplateRecord);
+      : (emailRes.data || []).map((row) =>
+          normalizeChannelTemplateRow(row, "email")
+        );
 
     return NextResponse.json({
       ok: true,
@@ -584,6 +583,29 @@ export async function POST(req) {
         ok: true,
         global_defaults: savedDefaults,
       });
+    }
+
+    if (
+      String(body?.action || "").trim().toLowerCase() === "seed_campaign" ||
+      Boolean(body?.seed_defaults)
+    ) {
+      const targetProjectId = String(
+        body?.project_id || body?.campaign_id || ""
+      ).trim();
+      const targetTenantId = await resolveTenantId({
+        supabase,
+        req,
+        body,
+        projectId: targetProjectId,
+        callerProfile,
+      });
+      const seededResult = await seedNewCampaignDefaults({
+        supabase,
+        tenantId: targetTenantId,
+        projectId: targetProjectId,
+        createdBy: callerProfile?.id || null,
+      });
+      return NextResponse.json(seededResult);
     }
 
     const kind = resolveKind(body?.kind || body?.type);
@@ -717,7 +739,11 @@ export async function POST(req) {
     }
 
     const responseItem =
-      kind === "email_template" ? normalizeEmailTemplateRecord(data) : data;
+      kind === "email_template"
+        ? normalizeChannelTemplateRow(data, "email")
+        : kind === "sms_template"
+        ? normalizeChannelTemplateRow(data, "sms")
+        : data;
     const effectiveTenantId =
       data?.tenant_id || projInfo?.tenant_id || tenantId || null;
 
@@ -761,7 +787,7 @@ export async function POST(req) {
       });
     }
 
-    return NextResponse.json({ ok: true, id: data?.id, item: data, data });
+    return NextResponse.json({ ok: true, id: data?.id, item: responseItem, data: responseItem });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to create call configuration." },
@@ -936,7 +962,11 @@ export async function PATCH(req) {
     }
 
     const responseItem =
-      kind === "email_template" ? normalizeEmailTemplateRecord(data) : data;
+      kind === "email_template"
+        ? normalizeChannelTemplateRow(data, "email")
+        : kind === "sms_template"
+        ? normalizeChannelTemplateRow(data, "sms")
+        : data;
     const rowProjId = data?.project_id || data?.campaign_id || null;
     const projInfo = await resolveProjectInfo(supabase, rowProjId);
     const tenantId = await resolveTenantId({
@@ -983,7 +1013,7 @@ export async function PATCH(req) {
       });
     }
 
-    return NextResponse.json({ ok: true, id: data?.id, item: data, data });
+    return NextResponse.json({ ok: true, id: data?.id, item: responseItem, data: responseItem });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to update call configuration." },
