@@ -163,6 +163,81 @@ export async function POST(req, context) {
   return NextResponse.json({ log: data });
 }
 
+// Update an existing import log (status / progress / final summary).
+export async function PATCH(req, context) {
+  const supabase = getAdminSupabase();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Server Supabase configuration missing" },
+      { status: 500 }
+    );
+  }
+
+  const caller = await getCallerProfile(req, supabase);
+  if (caller.error) {
+    return NextResponse.json({ error: caller.error }, { status: caller.status });
+  }
+
+  const canUpload = [
+    "super_admin",
+    "admin",
+    "tenant_admin",
+    "supervisor",
+    "manager",
+    "team_leader",
+  ].includes(caller.profile.role);
+  if (!canUpload) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const params = await context.params;
+  const campaignId = params?.id;
+  const body = await req.json().catch(() => ({}));
+  const logId = body.log_id || body.id;
+  if (!campaignId || !logId) {
+    return NextResponse.json(
+      { error: "Missing campaign id or log id" },
+      { status: 400 }
+    );
+  }
+
+  const allowed = [
+    "status",
+    "summary",
+    "rows",
+    "headers",
+    "raw_rows",
+    "column_mapping",
+    "unique_key",
+    "file_name",
+  ];
+  const updates = {};
+  for (const key of allowed) {
+    if (body[key] !== undefined) updates[key] = body[key];
+  }
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+  }
+
+  let query = supabase
+    .from("campaign_import_logs")
+    .update(updates)
+    .eq("id", logId)
+    .eq("project_id", campaignId);
+  if (caller.profile.role !== "super_admin" && caller.profile.tenant_id) {
+    query = query.eq("tenant_id", caller.profile.tenant_id);
+  }
+
+  const { data, error } = await query.select("*").maybeSingle();
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+  if (!data) {
+    return NextResponse.json({ error: "Import log not found" }, { status: 404 });
+  }
+  return NextResponse.json({ log: data });
+}
+
 export async function DELETE(req, context) {
   const supabase = getAdminSupabase();
   if (!supabase) {
