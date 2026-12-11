@@ -19,9 +19,9 @@ import {
   maskPhone,
   matchesFilter,
   sanitizePageSize,
-} from ".dialer-modules/dialerHelpers";
-import DialerActiveCallCard from ".dialer-modules/DialerActiveCallCard";
-import DialerQueueTable from ".dialer-modules/DialerQueueTable";
+} from "./dialer-modules/dialerHelpers";
+import DialerActiveCallCard from "./dialer-modules/DialerActiveCallCard";
+import DialerQueueTable from "./dialer-modules/DialerQueueTable";
 
 export default function DialerSection({
   session,
