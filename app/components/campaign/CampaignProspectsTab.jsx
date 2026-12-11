@@ -84,8 +84,18 @@ function extractComparableRecord(rowObj, uniqueKey) {
   };
 }
 
+const UPLOAD_CHUNK_SIZE = 200; // rows per request, keeps each call well under server time limits
+const STALE_PROCESSING_MS = 30 * 60 * 1000; // "Processing" with no finish after 30 min = interrupted
+
 function normalizeDbLog(row) {
+  const status = row.status || "Imported";
+  const createdAt = row.created_at || row.createdAt || new Date().toISOString();
+  const lastTouch = row.updated_at || row.summary?.last_progress_at || createdAt;
+  const isStale =
+    status === "Processing" &&
+    Date.now() - new Date(lastTouch).getTime() > STALE_PROCESSING_MS;
   return {
+    isStale,
     id: row.id,
     fileName: row.file_name || row.fileName || "upload.csv",
     uploadedByName: row.uploaded_by_name || row.uploadedByName || "Unknown",
@@ -286,6 +296,33 @@ export default function CampaignProspectsTab({
     return null;
   }
 
+  async function patchImportLog(logId, updates) {
+    if (!session?.access_token || !campaign?.id || !logId) return null;
+    if (String(logId).startsWith("staged_")) return null;
+    const res = await safeJsonFetch(
+      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ log_id: logId, ...updates }),
+      }
+    ).catch(() => null);
+    return res?.ok && res.data?.log ? normalizeDbLog(res.data.log) : null;
+  }
+
+  // While any import is Processing, refresh history every 10s.
+  const hasProcessingImport = importLogs.some(
+    (l) => l.status === "Processing" && !l.isStale
+  );
+  useEffect(() => {
+    if (!hasProcessingImport) return;
+    const t = setInterval(() => loadImportLogsFromDb(), 10000);
+    return () => clearInterval(t);
+  }, [hasProcessingImport, loadImportLogsFromDb]);
+
   function handleCsvFileChange(e) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -325,16 +362,60 @@ export default function CampaignProspectsTab({
       };
       setImportLogs((prev) => [
         pendingEntry,
-        ...prev.filter((item) => item.status !== "Pending Mapping"),
+        ...prev.filter((item) => !String(item.id).startsWith("staged_")),
       ]);
       onNotify?.(
-        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import.`
+        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import. You can leave this page — the file stays under Previous Imports as "Pending Mapping".`
       );
+
+      // Save the staged file to the database so it survives page changes.
+      saveImportLogToDb({
+        file_name: file.name,
+        status: "Pending Mapping",
+        unique_key: uniqueFieldKey,
+        summary: {
+          total: parsed.rows.length,
+          created: 0,
+          updated: 0,
+          errors: 0,
+          noChange: 0,
+        },
+        rows: [],
+        headers: parsed.headers,
+        raw_rows: parsed.rows,
+        column_mapping: nextMap,
+      })
+        .then((dbLog) => {
+          if (!dbLog) return;
+          setImportLogs((prev) =>
+            prev.map((item) => (item.id === batchId ? dbLog : item))
+          );
+          setActiveBatchId((cur) => (cur === batchId ? dbLog.id : cur));
+          setSelectedLogId((cur) => (cur === batchId ? dbLog.id : cur));
+        })
+        .catch(() => {});
     };
     reader.readAsText(file);
   }
 
   function handleCancelStagedUpload() {
+    const cancelId = activeBatchId;
+    if (
+      cancelId &&
+      !String(cancelId).startsWith("staged_") &&
+      session?.access_token &&
+      campaign?.id
+    ) {
+      safeJsonFetch(
+        `/api/campaigns/${encodeURIComponent(
+          campaign.id
+        )}/import-logs?log_id=${encodeURIComponent(cancelId)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        }
+      ).catch(() => {});
+    }
     setImportLogs((prev) => prev.filter((item) => item.id !== activeBatchId));
     setActiveFileName("");
     setActiveBatchId(null);
@@ -392,6 +473,39 @@ export default function CampaignProspectsTab({
   async function handleImportCsv(e) {
     e.preventDefault();
     if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
+    if (importingRows) return; // double-click guard
+
+    const stagedName = activeFileName || "";
+    const running = importLogs.find(
+      (l) =>
+        l.status === "Processing" &&
+        !l.isStale &&
+        l.fileName === stagedName &&
+        l.id !== activeBatchId
+    );
+    if (running) {
+      onNotify?.(
+        `"${stagedName}" is already being imported. Please wait for it to finish — check Previous Imports.`
+      );
+      return;
+    }
+    const recentSame = importLogs.find(
+      (l) =>
+        l.status === "Imported" &&
+        l.fileName === stagedName &&
+        Number(l.summary?.total || 0) === csvRawRows.length &&
+        Date.now() - new Date(l.createdAt).getTime() < 24 * 60 * 60 * 1000
+    );
+    if (
+      recentSame &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `"${stagedName}" with ${csvRawRows.length} rows was already imported in the last 24 hours. Import it again?`
+      )
+    ) {
+      return;
+    }
+
     setImportingRows(true);
     try {
       const newFields = [];
@@ -540,7 +654,65 @@ export default function CampaignProspectsTab({
       const fileName =
         activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
 
-      if (validRowsToSend.length > 0) {
+      // Mark this import as Processing in the database first, so the status is
+      // visible even if the user moves to another page.
+      let logId =
+        activeBatchId && !String(activeBatchId).startsWith("staged_")
+          ? activeBatchId
+          : null;
+      const startSummary = {
+        total: mappedRows.length,
+        created: 0,
+        updated: 0,
+        errors: errorCount,
+        noChange: noChangeCount,
+        processed: 0,
+        to_send: validRowsToSend.length,
+        last_progress_at: new Date().toISOString(),
+      };
+      if (logId) {
+        await patchImportLog(logId, {
+          status: "Processing",
+          summary: startSummary,
+          unique_key: uniqueFieldKey,
+          column_mapping: columnMapping,
+        });
+      } else {
+        const created = await saveImportLogToDb({
+          file_name: fileName,
+          status: "Processing",
+          unique_key: uniqueFieldKey,
+          summary: startSummary,
+          rows: [],
+          headers: csvHeaders,
+          raw_rows: csvRawRows,
+          column_mapping: columnMapping,
+        });
+        logId = created?.id || null;
+      }
+      setImportLogs((prev) =>
+        prev.map((item) =>
+          item.id === activeBatchId || item.id === logId
+            ? { ...item, id: logId || item.id, status: "Processing", summary: startSummary }
+            : item
+        )
+      );
+
+      if (validRowsToSend.length > UPLOAD_CHUNK_SIZE) {
+        onNotify?.(
+          `Import of "${fileName}" started (${validRowsToSend.length} rows). You can continue other work in the app — keep this browser tab open. Progress and the final result will appear under Previous Imports.`
+        );
+      }
+
+      // Send rows in small chunks; use the SERVER's counts for the summary.
+      let serverCreated = 0;
+      let serverUpdated = 0;
+      let serverErrors = 0;
+      let processed = 0;
+      let failedMessage = "";
+      const cleanRows = validRowsToSend.map(({ _raw, ...rest }) => rest);
+      for (let i = 0; i < cleanRows.length; i += UPLOAD_CHUNK_SIZE) {
+        const chunk = cleanRows.slice(i, i + UPLOAD_CHUNK_SIZE);
         const res = await safeJsonFetch("/api/leads/upload", {
           method: "POST",
           headers: {
@@ -555,25 +727,77 @@ export default function CampaignProspectsTab({
                 : campaign?.tenant_id || profile?.tenant_id || undefined,
             file_name: fileName,
             unique_field: uniqueFieldKey,
-            new_fields: newFields,
-            rows: validRowsToSend.map(({ _raw, ...rest }) => rest),
+            new_fields: i === 0 ? newFields : [],
+            rows: chunk,
           }),
-        });
-        if (!res.ok) {
-          onNotify?.(res.data?.error || "CSV import failed.");
-          return;
+        }).catch((err) => ({ ok: false, data: { error: err?.message } }));
+
+        if (!res?.ok) {
+          failedMessage =
+            res?.data?.error ||
+            `Upload stopped at row ${processed + 1} of ${cleanRows.length}.`;
+          break;
+        }
+        serverCreated += Number(res.data?.created_count || 0);
+        serverUpdated += Number(res.data?.updated_count || 0);
+        serverErrors += Number(res.data?.error_count || 0);
+        for (const er of res.data?.errors || []) {
+          rowAuditList.push({
+            rowNumber: er.row_number,
+            raw: {},
+            name: "",
+            phone: er.raw || "",
+            email: "",
+            status: "Error",
+            errorReason: er.reason || "Server rejected row",
+          });
+        }
+        processed += chunk.length;
+        if (logId && cleanRows.length > UPLOAD_CHUNK_SIZE) {
+          patchImportLog(logId, {
+            summary: {
+              ...startSummary,
+              created: serverCreated,
+              updated: serverUpdated,
+              errors: errorCount + serverErrors,
+              processed,
+              last_progress_at: new Date().toISOString(),
+            },
+          });
         }
       }
 
-      const summaryObj = {
-        total: mappedRows.length,
-        created: createdCount,
-        updated: updatedCount,
-        errors: errorCount,
-        noChange: noChangeCount,
-      };
+      if (validRowsToSend.length > 0) {
+        createdCount = serverCreated;
+        updatedCount = serverUpdated;
+        errorCount += serverErrors;
+      }
 
-      const savedDbLog = await saveImportLogToDb({
+      if (failedMessage) {
+        const partialSummary = {
+          total: mappedRows.length,
+          created: createdCount,
+          updated: updatedCount,
+          errors: errorCount,
+          noChange: noChangeCount,
+          processed,
+        };
+        if (logId) {
+          await patchImportLog(logId, {
+            status: "Partially Imported",
+            summary: partialSummary,
+            rows: rowAuditList,
+          });
+        }
+        onNotify?.(
+          `Import of "${fileName}" stopped: ${failedMessage} Imported ${processed} of ${validRowsToSend.length} rows. Re-uploading the same file is safe — existing phones are updated, not duplicated.`
+        );
+        await loadImportLogsFromDb();
+        await onReloadAll?.();
+        return;
+      }
+
+      const finalPayload = {
         file_name: fileName,
         status: "Imported",
         unique_key: uniqueFieldKey,
@@ -582,7 +806,10 @@ export default function CampaignProspectsTab({
         headers: csvHeaders,
         raw_rows: csvRawRows,
         column_mapping: columnMapping,
-      });
+      };
+      const savedDbLog = logId
+        ? await patchImportLog(logId, finalPayload)
+        : await saveImportLogToDb(finalPayload);
 
       const completedEntry = savedDbLog || {
         id: `imp_${Date.now()}`,
@@ -601,7 +828,9 @@ export default function CampaignProspectsTab({
 
       setImportLogs((prev) => [
         completedEntry,
-        ...prev.filter((item) => item.id !== activeBatchId),
+        ...prev.filter(
+          (item) => item.id !== activeBatchId && item.id !== completedEntry.id
+        ),
       ]);
       setSelectedLogId(completedEntry.id);
       setSelectedErrorRowNums(
@@ -1282,6 +1511,14 @@ export default function CampaignProspectsTab({
               <tbody>
                 {importLogs.map((entry) => {
                   const isImported = entry.status === "Imported";
+                  const isProcessing = entry.status === "Processing" && !entry.isStale;
+                  const isPartial =
+                    entry.status === "Partially Imported" ||
+                    (entry.status === "Processing" && entry.isStale);
+                  const statusLabel =
+                    entry.status === "Processing" && entry.isStale
+                      ? "Interrupted"
+                      : entry.status;
                   return (
                     <tr key={entry.id}>
                       <td>
@@ -1309,7 +1546,17 @@ export default function CampaignProspectsTab({
                       </td>
                       <td>{new Date(entry.createdAt).toLocaleString()}</td>
                       <td>
-                        {isImported
+                        {isProcessing
+                          ? `Importing… ${entry.summary?.processed ?? 0} / ${
+                              entry.summary?.to_send ?? entry.summary?.total ?? 0
+                            } rows sent`
+                          : isPartial
+                          ? `Stopped after ${entry.summary?.processed ?? 0} of ${
+                              entry.summary?.to_send ?? entry.summary?.total ?? 0
+                            } rows | Created ${entry.summary?.created ?? 0} | Updated ${
+                              entry.summary?.updated ?? 0
+                            } — re-upload is safe (no duplicates)`
+                          : isImported
                           ? `Total ${entry.summary?.total ?? 0} | Created ${
                               entry.summary?.created ?? 0
                             } | Updated ${entry.summary?.updated ?? 0} | Errors ${
@@ -1324,11 +1571,23 @@ export default function CampaignProspectsTab({
                             borderRadius: 6,
                             fontSize: 11,
                             fontWeight: 700,
-                            background: isImported ? "#dcfce7" : "#fef3c7",
-                            color: isImported ? "#166534" : "#92400e",
+                            background: isImported
+                              ? "#dcfce7"
+                              : isProcessing
+                              ? "#dbeafe"
+                              : isPartial
+                              ? "#fee2e2"
+                              : "#fef3c7",
+                            color: isImported
+                              ? "#166534"
+                              : isProcessing
+                              ? "#1e40af"
+                              : isPartial
+                              ? "#991b1b"
+                              : "#92400e",
                           }}
                         >
-                          {entry.status}
+                          {statusLabel}
                         </span>
                       </td>
                       {canDeleteImportLog && (
