@@ -12,6 +12,17 @@ export const dynamic = "force-dynamic";
 
 const GLOBAL_DEFAULTS_KEY = "__global_campaign_defaults__";
 
+const CONFIG_EDITOR_ROLES = new Set([
+  "super_admin",
+  "tenant_admin",
+  "admin",
+  "supervisor",
+  "team_lead",
+  "team_leader",
+  "tl",
+  "manager",
+]);
+
 const FALLBACK_GLOBAL_DEFAULTS = {
   dispositions: [
     {
@@ -78,6 +89,15 @@ const FALLBACK_GLOBAL_DEFAULTS = {
     },
   ],
 };
+
+function isSuperAdminProfile(profile) {
+  return String(profile?.role || "").trim().toLowerCase() === "super_admin";
+}
+
+function canEditCallConfig(profile) {
+  const role = String(profile?.role || "").trim().toLowerCase();
+  return CONFIG_EDITOR_ROLES.has(role);
+}
 
 async function requireAuthenticatedCaller(supabase, req) {
   const caller = await getCallerProfile(req, supabase);
@@ -270,8 +290,7 @@ async function writeGlobalCampaignDefaults(supabase, payload) {
 }
 
 async function resolveTenantId({ supabase, req, body, projectId, callerProfile }) {
-  const isSuperAdmin =
-    String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+  const isSuperAdmin = isSuperAdminProfile(callerProfile);
 
   const requestedCandidates = [
     body?.tenant_id,
@@ -287,14 +306,10 @@ async function resolveTenantId({ supabase, req, body, projectId, callerProfile }
     body?.email_template?.tenant_id,
   ];
 
-  // Non-super-admins are locked to their own tenant or the project's tenant
+  // Non-super-admins are locked to their own tenant
   if (!isSuperAdmin) {
     if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
       return String(callerProfile.tenant_id).trim();
-    }
-    const projInfo = await resolveProjectInfo(supabase, projectId);
-    if (projInfo?.tenant_id && isUuid(projInfo.tenant_id)) {
-      return String(projInfo.tenant_id).trim();
     }
     return null;
   }
@@ -529,7 +544,7 @@ async function queryByProjectOrCampaign(supabase, table, idVal, tenantId = "") {
     return {
       ...res,
       data: res.data.filter(
-        (row) => !row?.tenant_id || String(row.tenant_id) === String(tenantId)
+        (row) => row?.tenant_id && String(row.tenant_id) === String(tenantId)
       ),
     };
   }
@@ -546,10 +561,21 @@ export async function GET(req) {
       );
     }
 
+    const auth = await requireAuthenticatedCaller(supabase, req);
+    if (auth.error) return auth.error;
+    const callerProfile = auth.profile;
+    const isSuperAdmin = isSuperAdminProfile(callerProfile);
+
     const { searchParams } = new URL(req.url);
     const scope = String(searchParams.get("scope") || "").trim().toLowerCase();
 
     if (scope === "global_defaults") {
+      if (!isSuperAdmin) {
+        return NextResponse.json(
+          { error: "Forbidden: only Super Admin can view global defaults." },
+          { status: 403 }
+        );
+      }
       const { defaults, source, record_id, warning } =
         await readGlobalCampaignDefaultsWithMeta(supabase);
       return NextResponse.json({
@@ -564,35 +590,69 @@ export async function GET(req) {
     const projectId = String(
       searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
-    const tenantId = String(searchParams.get("tenant_id") || "").trim();
+
+    const requestedTenantId = String(searchParams.get("tenant_id") || "").trim();
+    const effectiveTenantId = isSuperAdmin
+      ? requestedTenantId
+      : String(callerProfile?.tenant_id || "").trim();
+
+    if (!isSuperAdmin && (!effectiveTenantId || !isUuid(effectiveTenantId))) {
+      return NextResponse.json(
+        { error: "No tenant assigned to user." },
+        { status: 400 }
+      );
+    }
+
+    if (projectId && isUuid(projectId) && !isSuperAdmin) {
+      const projInfo = await resolveProjectInfo(supabase, projectId);
+      if (
+        projInfo?.tenant_id &&
+        String(projInfo.tenant_id) !== String(effectiveTenantId)
+      ) {
+        return NextResponse.json(
+          { error: "Forbidden: campaign belongs to another tenant." },
+          { status: 403 }
+        );
+      }
+    }
 
     const [dispRes, fieldRes, formRes, waRes, smsRes, emailRes] =
       await Promise.all([
-        queryByProjectOrCampaign(supabase, "dispositions", projectId, tenantId),
-        queryByProjectOrCampaign(supabase, "call_fields", projectId, tenantId),
+        queryByProjectOrCampaign(
+          supabase,
+          "dispositions",
+          projectId,
+          effectiveTenantId
+        ),
+        queryByProjectOrCampaign(
+          supabase,
+          "call_fields",
+          projectId,
+          effectiveTenantId
+        ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_forms",
           projectId,
-          tenantId
+          effectiveTenantId
         ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_whatsapp_templates",
           projectId,
-          tenantId
+          effectiveTenantId
         ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_sms_templates",
           projectId,
-          tenantId
+          effectiveTenantId
         ),
         queryByProjectOrCampaign(
           supabase,
           "campaign_email_templates",
           projectId,
-          tenantId
+          effectiveTenantId
         ),
       ]);
 
@@ -646,11 +706,12 @@ export async function POST(req) {
     const auth = await requireAuthenticatedCaller(supabase, req);
     if (auth.error) return auth.error;
     const callerProfile = auth.profile;
+    const isSuperAdmin = isSuperAdminProfile(callerProfile);
 
     const body = await req.json();
 
     if (String(body?.scope || "").trim().toLowerCase() === "global_defaults") {
-      if (String(callerProfile?.role || "").toLowerCase() !== "super_admin") {
+      if (!isSuperAdmin) {
         return NextResponse.json(
           { error: "Only Super Admin can save global campaign defaults." },
           { status: 403 }
@@ -679,6 +740,13 @@ export async function POST(req) {
       });
     }
 
+    if (!canEditCallConfig(callerProfile)) {
+      return NextResponse.json(
+        { error: "Forbidden: insufficient role to modify call configuration." },
+        { status: 403 }
+      );
+    }
+
     if (
       String(body?.action || "").trim().toLowerCase() === "seed_campaign" ||
       Boolean(body?.seed_defaults)
@@ -686,6 +754,14 @@ export async function POST(req) {
       const targetProjectId = String(
         body?.project_id || body?.campaign_id || ""
       ).trim();
+      const projInfo = await resolveProjectInfo(supabase, targetProjectId);
+      if (
+        projInfo?.tenant_id &&
+        !isSuperAdmin &&
+        String(projInfo.tenant_id) !== String(callerProfile?.tenant_id || "")
+      ) {
+        return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+      }
       const targetTenantId = await resolveTenantId({
         supabase,
         req,
@@ -707,14 +783,11 @@ export async function POST(req) {
     const projectId =
       String(body?.project_id || body?.campaign_id || "").trim() || null;
     const projInfo = await resolveProjectInfo(supabase, projectId);
-    const isSuperAdmin =
-      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
 
     if (
       projInfo?.tenant_id &&
-      callerProfile?.tenant_id &&
       !isSuperAdmin &&
-      String(projInfo.tenant_id) !== String(callerProfile.tenant_id)
+      String(projInfo.tenant_id) !== String(callerProfile?.tenant_id || "")
     ) {
       return NextResponse.json({ error: "Forbidden." }, { status: 403 });
     }
@@ -726,6 +799,13 @@ export async function POST(req) {
       projectId,
       callerProfile,
     });
+    if (!tenantId && !isSuperAdmin) {
+      return NextResponse.json(
+        { error: "A valid tenant is required to create call configuration." },
+        { status: 400 }
+      );
+    }
+
     const createdById = isUuid(callerProfile?.id) ? callerProfile.id : null;
 
     let payload = {};
@@ -961,6 +1041,13 @@ export async function PATCH(req) {
     if (auth.error) return auth.error;
     const callerProfile = auth.profile;
 
+    if (!canEditCallConfig(callerProfile)) {
+      return NextResponse.json(
+        { error: "Forbidden: insufficient role to update call configuration." },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json();
     const kind = resolveKind(body?.kind || body?.type);
     const table = tableForKind(kind);
@@ -1000,13 +1087,14 @@ export async function PATCH(req) {
       .eq("id", id)
       .maybeSingle();
 
-    const isSuperAdmin =
-      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+    if (!existingRow) {
+      return NextResponse.json({ error: "Record not found." }, { status: 404 });
+    }
+
+    const isSuperAdmin = isSuperAdminProfile(callerProfile);
     if (
-      existingRow?.tenant_id &&
-      callerProfile?.tenant_id &&
       !isSuperAdmin &&
-      String(existingRow.tenant_id) !== String(callerProfile.tenant_id)
+      String(existingRow?.tenant_id || "") !== String(callerProfile?.tenant_id || "")
     ) {
       return NextResponse.json({ error: "Forbidden." }, { status: 403 });
     }
@@ -1067,6 +1155,8 @@ export async function PATCH(req) {
           tpl?.campaign_id ||
           body?.project_id ||
           body?.campaign_id ||
+          existingRow?.project_id ||
+          existingRow?.campaign_id ||
           ""
       ).trim();
       if (tpl?.is_default && isUuid(targetProjectId)) {
@@ -1134,6 +1224,8 @@ export async function PATCH(req) {
           tpl?.campaign_id ||
           body?.project_id ||
           body?.campaign_id ||
+          existingRow?.project_id ||
+          existingRow?.campaign_id ||
           ""
       ).trim();
       if (tpl?.is_default && isUuid(targetProjectId)) {
@@ -1209,6 +1301,8 @@ export async function PATCH(req) {
           tpl?.campaign_id ||
           body?.project_id ||
           body?.campaign_id ||
+          existingRow?.project_id ||
+          existingRow?.campaign_id ||
           ""
       ).trim();
       if (tpl?.is_default && isUuid(targetProjectId)) {
@@ -1348,6 +1442,13 @@ export async function DELETE(req) {
     if (auth.error) return auth.error;
     const callerProfile = auth.profile;
 
+    if (!canEditCallConfig(callerProfile)) {
+      return NextResponse.json(
+        { error: "Forbidden: insufficient role to delete call configuration." },
+        { status: 403 }
+      );
+    }
+
     const { searchParams } = new URL(req.url);
     let body = {};
     try {
@@ -1395,13 +1496,14 @@ export async function DELETE(req) {
       .eq("id", id)
       .maybeSingle();
 
-    const isSuperAdmin =
-      String(callerProfile?.role || "").trim().toLowerCase() === "super_admin";
+    if (!existingRow) {
+      return NextResponse.json({ error: "Record not found." }, { status: 404 });
+    }
+
+    const isSuperAdmin = isSuperAdminProfile(callerProfile);
     if (
-      existingRow?.tenant_id &&
-      callerProfile?.tenant_id &&
       !isSuperAdmin &&
-      String(existingRow.tenant_id) !== String(callerProfile.tenant_id)
+      String(existingRow?.tenant_id || "") !== String(callerProfile?.tenant_id || "")
     ) {
       return NextResponse.json({ error: "Forbidden." }, { status: 403 });
     }
