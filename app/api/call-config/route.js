@@ -147,7 +147,10 @@ async function safeRecordAdminActivity(payload) {
   }
 }
 
-export async function readGlobalCampaignDefaults(supabase) {
+// Returns the saved Super Admin defaults plus where they came from.
+// source = "saved"    -> read from the __global_campaign_defaults__ row
+// source = "fallback" -> no saved row (or unreadable), built-in defaults used
+export async function readGlobalCampaignDefaultsWithMeta(supabase) {
   const defaults = {
     dispositions: [...FALLBACK_GLOBAL_DEFAULTS.dispositions],
     forms: [...FALLBACK_GLOBAL_DEFAULTS.forms],
@@ -156,8 +159,12 @@ export async function readGlobalCampaignDefaults(supabase) {
     email_templates: [...FALLBACK_GLOBAL_DEFAULTS.email_templates],
     call_fields: [...FALLBACK_GLOBAL_DEFAULTS.call_fields],
   };
+  const meta = { source: "fallback", record_id: null, warning: "" };
 
-  if (!supabase) return defaults;
+  if (!supabase) {
+    meta.warning = "Supabase client not configured.";
+    return { defaults, ...meta };
+  }
 
   try {
     const { data, error } = await supabase
@@ -168,33 +175,40 @@ export async function readGlobalCampaignDefaults(supabase) {
       .limit(1)
       .maybeSingle();
 
-    if (!error && data?.description) {
-      const parsed = JSON.parse(data.description);
+    if (error) {
+      meta.warning = `Could not read global defaults: ${error.message}`;
+    } else if (!data) {
+      meta.warning =
+        "Global defaults have never been saved. New campaigns use built-in defaults.";
+    } else if (!data.description) {
+      meta.record_id = data.id;
+      meta.warning = "Global defaults record is empty.";
+    } else {
+      meta.record_id = data.id;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(data.description);
+      } catch {
+        meta.warning =
+          "Global defaults record is not valid JSON (it may have been cut off). Save again.";
+      }
       if (parsed && typeof parsed === "object") {
-        if (Array.isArray(parsed.dispositions)) {
-          defaults.dispositions = parsed.dispositions;
+        for (const key of Object.keys(defaults)) {
+          if (Array.isArray(parsed[key])) defaults[key] = parsed[key];
         }
-        if (Array.isArray(parsed.forms)) {
-          defaults.forms = parsed.forms;
-        }
-        if (Array.isArray(parsed.whatsapp_templates)) {
-          defaults.whatsapp_templates = parsed.whatsapp_templates;
-        }
-        if (Array.isArray(parsed.sms_templates)) {
-          defaults.sms_templates = parsed.sms_templates;
-        }
-        if (Array.isArray(parsed.email_templates)) {
-          defaults.email_templates = parsed.email_templates;
-        }
-        if (Array.isArray(parsed.call_fields)) {
-          defaults.call_fields = parsed.call_fields;
-        }
+        meta.source = "saved";
       }
     }
-  } catch {
-    // fallback defaults remain active
+  } catch (err) {
+    meta.warning = err?.message || "Failed to read global defaults.";
   }
 
+  return { defaults, ...meta };
+}
+
+// Kept for existing callers (seeding, projects route): returns defaults only.
+export async function readGlobalCampaignDefaults(supabase) {
+  const { defaults } = await readGlobalCampaignDefaultsWithMeta(supabase);
   return defaults;
 }
 
@@ -570,8 +584,15 @@ export async function GET(req) {
     const scope = String(searchParams.get("scope") || "").trim().toLowerCase();
 
     if (scope === "global_defaults") {
-      const global_defaults = await readGlobalCampaignDefaults(supabase);
-      return NextResponse.json({ ok: true, global_defaults });
+      const { defaults, source, record_id, warning } =
+        await readGlobalCampaignDefaultsWithMeta(supabase);
+      return NextResponse.json({
+        ok: true,
+        global_defaults: defaults,
+        source,
+        record_id,
+        warning,
+      });
     }
 
     const projectId = String(
@@ -647,10 +668,34 @@ export async function POST(req) {
     const callerProfile = await resolveCallerProfile(supabase, req);
 
     if (String(body?.scope || "").trim().toLowerCase() === "global_defaults") {
-      const savedDefaults = await writeGlobalCampaignDefaults(supabase, body);
+      // Only Super Admin may change defaults used by every tenant.
+      if (String(callerProfile?.role || "").toLowerCase() !== "super_admin") {
+        return NextResponse.json(
+          { error: "Only Super Admin can save global campaign defaults." },
+          { status: 403 }
+        );
+      }
+
+      await writeGlobalCampaignDefaults(supabase, body);
+
+      // Read back to prove it really persisted (catches truncation / bad rows).
+      const check = await readGlobalCampaignDefaultsWithMeta(supabase);
+      if (check.source !== "saved") {
+        return NextResponse.json(
+          {
+            error:
+              check.warning ||
+              "Global defaults were not stored correctly. Please try again.",
+          },
+          { status: 500 }
+        );
+      }
+
       return NextResponse.json({
         ok: true,
-        global_defaults: savedDefaults,
+        global_defaults: check.defaults,
+        source: check.source,
+        record_id: check.record_id,
       });
     }
 
