@@ -16,126 +16,123 @@ function getTemplateBody(tpl, fallback = "") {
   );
 }
 
-function getTemplateSubject(tpl, fallback = "Follow-up regarding {{campaign_name}}") {
+function getTemplateSubject(tpl, fallback = "") {
   if (!tpl) return fallback;
-  return tpl.subject || tpl.email_subject || tpl.title || fallback;
+  return (
+    tpl.subject ||
+    tpl.email_subject ||
+    tpl.title ||
+    fallback
+  );
 }
 
-function getAvailableVariables(mergeTokens = {}) {
-  const baseKeys = [
-    "customer_name",
-    "phone",
-    "email",
-    "campaign_name",
-    "agent_name",
-    "disposition",
-    "remark",
-  ];
-  const tokenKeys = Object.keys(mergeTokens || {}).filter(Boolean);
-  return Array.from(new Set([...baseKeys, ...tokenKeys]));
-}
-
-function TemplateComposerBox({
+export function UnifiedChannelComposerBox({
   channel = "whatsapp",
   phone = "",
-  initialEmail = "",
+  email = "",
   customerName = "",
   hidePhone = false,
-  templates = [],
+  waTemplates = [],
+  smsTemplates = [],
+  emailTemplates = [],
   mergeTokens = {},
   onClose,
   onNotify,
 }) {
-  const firstTpl = templates[0] || null;
+  const activeTemplates = useMemo(() => {
+    if (channel === "whatsapp") return Array.isArray(waTemplates) ? waTemplates : [];
+    if (channel === "sms") return Array.isArray(smsTemplates) ? smsTemplates : [];
+    return Array.isArray(emailTemplates) ? emailTemplates : [];
+  }, [channel, waTemplates, smsTemplates, emailTemplates]);
+
+  const firstTpl = activeTemplates[0] || null;
+
   const [selectedTplId, setSelectedTplId] = useState(
-    firstTpl
-      ? String(firstTpl.id || firstTpl.name || firstTpl.template_name || "0")
-      : "custom"
+    firstTpl ? String(firstTpl.id || firstTpl.name || "0") : ""
   );
-  const [selectedVar, setSelectedVar] = useState("");
-  const [toEmail, setToEmail] = useState(initialEmail || mergeTokens?.email || "");
+  const [recipientEmail, setRecipientEmail] = useState(email || "");
+  const [subjectText, setSubjectText] = useState(() =>
+    applyMergeTokens(
+      getTemplateSubject(
+        firstTpl,
+        "Follow-up regarding {{campaign_name}}"
+      ),
+      mergeTokens
+    )
+  );
+  const [bodyText, setBodyText] = useState(() =>
+    applyMergeTokens(
+      getTemplateBody(
+        firstTpl,
+        channel === "whatsapp"
+          ? "Hi {{customer_name}}, following up regarding {{campaign_name}}."
+          : channel === "sms"
+          ? "Hello {{customer_name}}, regarding {{campaign_name}}."
+          : "Hi {{customer_name}},\n\nSharing details regarding {{campaign_name}}.\n\nBest regards,\n{{agent_name}}"
+      ),
+      mergeTokens
+    )
+  );
+  const [bodyDirty, setBodyDirty] = useState(false);
 
-  const defaultBody = useMemo(() => {
-    if (channel === "whatsapp") {
-      return "Hi {{customer_name}}, I'm {{agent_name}} from {{campaign_name}}. Wanted to connect regarding {{phone}}.";
-    }
-    if (channel === "sms") {
-      return "Hello {{customer_name}}, regarding {{campaign_name}}.";
-    }
-    return "Hi {{customer_name}},\n\nSharing details regarding {{campaign_name}}.\n\nBest regards,\n{{agent_name}}";
-  }, [channel, mergeTokens]);
+  useEffect(() => {
+    setRecipientEmail(email || "");
+  }, [email]);
 
-  const initialBody = useMemo(() => {
-    const raw = getTemplateBody(firstTpl, defaultBody);
-    return applyMergeTokens(raw, mergeTokens);
-  }, [firstTpl, defaultBody, mergeTokens]);
+  useEffect(() => {
+    const nextFirst = activeTemplates[0] || null;
+    const nextId = nextFirst
+      ? String(nextFirst.id || nextFirst.name || "0")
+      : "";
+    setSelectedTplId(nextId);
+    setBodyDirty(false);
 
-  const initialSubject = useMemo(() => {
-    const raw = getTemplateSubject(
-      firstTpl,
-      `Update from ${mergeTokens?.campaign_name || "CRM"}`
+    const defaultFallback =
+      channel === "whatsapp"
+        ? "Hi {{customer_name}}, following up regarding {{campaign_name}}."
+        : channel === "sms"
+        ? "Hello {{customer_name}}, regarding {{campaign_name}}."
+        : "Hi {{customer_name}},\n\nSharing details regarding {{campaign_name}}.\n\nBest regards,\n{{agent_name}}";
+
+    setBodyText(
+      applyMergeTokens(getTemplateBody(nextFirst, defaultFallback), mergeTokens)
     );
-    return applyMergeTokens(raw, mergeTokens);
-  }, [firstTpl, mergeTokens]);
-
-  const [subject, setSubject] = useState(initialSubject);
-  const [messageBody, setMessageBody] = useState(initialBody);
-  const [isDirty, setIsDirty] = useState(false);
-
-  const variables = useMemo(() => getAvailableVariables(mergeTokens), [mergeTokens]);
-
-  useEffect(() => {
-    if (initialEmail !== undefined) {
-      setToEmail(initialEmail || mergeTokens?.email || "");
-    }
-  }, [initialEmail, mergeTokens]);
-
-  useEffect(() => {
-    if (!isDirty) {
-      setMessageBody(initialBody);
-      setSubject(initialSubject);
-    }
-  }, [initialBody, initialSubject, isDirty]);
+    setSubjectText(
+      applyMergeTokens(
+        getTemplateSubject(nextFirst, "Follow-up regarding {{campaign_name}}"),
+        mergeTokens
+      )
+    );
+  }, [channel, activeTemplates, mergeTokens]);
 
   function handleSelectTemplate(nextId) {
     setSelectedTplId(nextId);
-    setIsDirty(false);
-    if (nextId === "custom") {
-      setSubject(
+    setBodyDirty(false);
+    const chosen = activeTemplates.find(
+      (t, i) => String(t.id || t.name || i) === String(nextId)
+    );
+    const defaultFallback =
+      channel === "whatsapp"
+        ? "Hi {{customer_name}}, following up regarding {{campaign_name}}."
+        : channel === "sms"
+        ? "Hello {{customer_name}}, regarding {{campaign_name}}."
+        : "Hi {{customer_name}},\n\nSharing details regarding {{campaign_name}}.\n\nBest regards,\n{{agent_name}}";
+
+    setBodyText(
+      applyMergeTokens(getTemplateBody(chosen, defaultFallback), mergeTokens)
+    );
+    if (channel === "email") {
+      setSubjectText(
         applyMergeTokens(
-          `Update from ${mergeTokens?.campaign_name || "CRM"}`,
+          getTemplateSubject(chosen, "Follow-up regarding {{campaign_name}}"),
           mergeTokens
         )
       );
-      setMessageBody(applyMergeTokens(defaultBody, mergeTokens));
-      return;
     }
-    const chosen = templates.find(
-      (t, i) => String(t.id || t.name || t.template_name || i) === String(nextId)
-    );
-    if (!chosen) return;
-    setSubject(applyMergeTokens(getTemplateSubject(chosen), mergeTokens));
-    setMessageBody(applyMergeTokens(getTemplateBody(chosen, defaultBody), mergeTokens));
   }
 
-  function handleInsertVariable(varKey) {
-    setSelectedVar("");
-    if (!varKey) return;
-    const rawTokenVal = mergeTokens?.[varKey];
-    const insertText =
-      rawTokenVal !== undefined && rawTokenVal !== null && String(rawTokenVal) !== ""
-        ? String(rawTokenVal)
-        : `{{${varKey}}}`;
-    setIsDirty(true);
-    setMessageBody((prev) => {
-      const base = String(prev || "");
-      const needsSpace = base.length > 0 && !/\s$/.test(base);
-      return `${base}${needsSpace ? " " : ""}${insertText}`;
-    });
-  }
-
-  function handleOpenNativeApp() {
-    const mergedBody = applyMergeTokens(String(messageBody || "").trim(), mergeTokens);
+  function handleOpenChannelApp() {
+    const mergedBody = applyMergeTokens(bodyText.trim(), mergeTokens);
     if (!mergedBody) {
       onNotify?.("Please enter a message first.");
       return;
@@ -150,9 +147,7 @@ function TemplateComposerBox({
         window.open(waUrl, "_blank", "noopener,noreferrer");
       }
       onNotify?.(
-        `Opened WhatsApp for ${
-          hidePhone ? maskPhone(phone) : phone || customerName || "prospect"
-        }.`
+        `Opened WhatsApp for ${hidePhone ? maskPhone(phone) : phone || customerName || "prospect"}.`
       );
       onClose?.();
       return;
@@ -174,17 +169,17 @@ function TemplateComposerBox({
       return;
     }
 
-    const cleanTo = String(toEmail || "").trim();
-    const cleanSubject = applyMergeTokens(String(subject || "").trim(), mergeTokens);
+    const cleanTo = String(recipientEmail || "").trim();
+    const cleanSubject = applyMergeTokens(subjectText.trim(), mergeTokens);
     if (!cleanTo && !cleanSubject && !mergedBody) {
       onNotify?.("Enter an email address or message before opening Email.");
       return;
     }
     if (typeof window !== "undefined") {
-      const params = new URLSearchParams();
-      if (cleanSubject) params.set("subject", cleanSubject);
-      if (mergedBody) params.set("body", mergedBody);
-      const qs = params.toString();
+      const query = new URLSearchParams();
+      if (cleanSubject) query.set("subject", cleanSubject);
+      if (mergedBody) query.set("body", mergedBody);
+      const qs = query.toString();
       window.location.href = `mailto:${encodeURIComponent(cleanTo)}${qs ? `?${qs}` : ""}`;
     }
     onNotify?.(
@@ -195,35 +190,39 @@ function TemplateComposerBox({
     onClose?.();
   }
 
-  const theme =
+  const palette =
     channel === "whatsapp"
       ? {
           border: "#86efac",
           bg: "#f0fdf4",
-          titleColor: "#166534",
-          btnBorder: "#15803d",
+          title: "#166534",
           btnBg: "#16a34a",
-          title: `WhatsApp Template (${templates.length})`,
-          cta: "Open WhatsApp",
+          btnBorder: "#15803d",
+          btnLabel: "Open WhatsApp",
+          heading: `WhatsApp Template (${activeTemplates.length})`,
         }
       : channel === "sms"
       ? {
           border: "#93c5fd",
           bg: "#eff6ff",
-          titleColor: "#1e40af",
-          btnBorder: "#1d4ed8",
+          title: "#1e40af",
           btnBg: "#2563eb",
-          title: `Mobile SMS Template (${templates.length})`,
-          cta: "Open Mobile SMS",
+          btnBorder: "#1d4ed8",
+          btnLabel: "Open Mobile SMS",
+          heading: `Mobile SMS Template (${activeTemplates.length}) · ${
+            hidePhone ? maskPhone(phone) : phone
+          }`,
         }
       : {
           border: "#c4b5fd",
           bg: "#f5f3ff",
-          titleColor: "#5b21b6",
-          btnBorder: "#6d28d9",
+          title: "#5b21b6",
           btnBg: "#7c3aed",
-          title: `Email Template (${templates.length})`,
-          cta: "Open Email App",
+          btnBorder: "#6d28d9",
+          btnLabel: "Open Email App",
+          heading: `Email Template (${activeTemplates.length})${
+            customerName ? ` · ${customerName}` : ""
+          }`,
         };
 
   return (
@@ -232,11 +231,11 @@ function TemplateComposerBox({
         marginTop: 6,
         padding: 12,
         borderRadius: 8,
-        border: `1px solid ${theme.border}`,
-        background: theme.bg,
+        border: `1px solid ${palette.border}`,
+        background: palette.bg,
         display: "grid",
         gap: 8,
-        maxWidth: 480,
+        maxWidth: 500,
         textAlign: "left",
       }}
     >
@@ -248,13 +247,8 @@ function TemplateComposerBox({
           gap: 8,
         }}
       >
-        <strong style={{ fontSize: 12.5, color: theme.titleColor }}>
-          {theme.title}
-          {channel !== "email" && phone
-            ? ` · ${hidePhone ? maskPhone(phone) : phone}`
-            : customerName
-            ? ` · ${customerName}`
-            : ""}
+        <strong style={{ fontSize: 12.5, color: palette.title }}>
+          {palette.heading}
         </strong>
         <button
           type="button"
@@ -272,109 +266,77 @@ function TemplateComposerBox({
         </button>
       </div>
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
-          gap: 8,
-        }}
-      >
-        <label style={{ display: "grid", gap: 4, fontSize: 11.5, fontWeight: 600, color: "#334155" }}>
-          <span>Select Template</span>
-          <select
-            value={selectedTplId}
-            onChange={(e) => handleSelectTemplate(e.target.value)}
-            style={{
-              padding: "5px 8px",
-              borderRadius: 6,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12,
-              color: "#0f172a",
-            }}
-          >
-            {templates.map((tpl, i) => {
-              const keyStr = String(tpl.id || tpl.name || tpl.template_name || i);
+      <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
+        <span>Select Template</span>
+        <select
+          value={selectedTplId}
+          onChange={(e) => handleSelectTemplate(e.target.value)}
+          style={{
+            padding: "6px 8px",
+            borderRadius: 6,
+            border: "1px solid #cbd5e1",
+            background: "#ffffff",
+            fontSize: 12.5,
+          }}
+        >
+          {activeTemplates.length > 0 ? (
+            activeTemplates.map((tpl, i) => {
+              const keyStr = String(tpl.id || tpl.name || i);
               return (
                 <option key={keyStr} value={keyStr}>
                   {tpl.name || tpl.template_name || `Template ${i + 1}`}
                 </option>
               );
-            })}
-            <option value="custom">Custom Message</option>
-          </select>
-        </label>
-
-        <label style={{ display: "grid", gap: 4, fontSize: 11.5, fontWeight: 600, color: "#334155" }}>
-          <span>Insert Variable</span>
-          <select
-            value={selectedVar}
-            onChange={(e) => handleInsertVariable(e.target.value)}
-            style={{
-              padding: "5px 8px",
-              borderRadius: 6,
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              fontSize: 12,
-              color: "#0f172a",
-            }}
-          >
-            <option value="">-- Pick Variable --</option>
-            {variables.map((vKey) => (
-              <option key={vKey} value={vKey}>
-                {`{{${vKey}}}`}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+            })
+          ) : (
+            <option value="">Custom Message</option>
+          )}
+        </select>
+      </label>
 
       {channel === "email" && (
         <>
           <input
             type="email"
             placeholder="Recipient email address..."
-            value={toEmail}
-            onChange={(e) => setToEmail(e.target.value)}
+            value={recipientEmail}
+            onChange={(e) => setRecipientEmail(e.target.value)}
             style={{
               width: "100%",
               padding: "6px 8px",
               borderRadius: 6,
               border: "1px solid #cbd5e1",
               background: "#ffffff",
-              fontSize: 12,
+              fontSize: 12.5,
               boxSizing: "border-box",
             }}
           />
           <input
             type="text"
             placeholder="Subject..."
-            value={subject}
-            onChange={(e) => {
-              setIsDirty(true);
-              setSubject(e.target.value);
-            }}
+            value={subjectText}
+            onChange={(e) => setSubjectText(e.target.value)}
             style={{
               width: "100%",
               padding: "6px 8px",
               borderRadius: 6,
               border: "1px solid #cbd5e1",
               background: "#ffffff",
-              fontSize: 12,
+              fontSize: 12.5,
               boxSizing: "border-box",
             }}
           />
         </>
       )}
 
-      <label style={{ display: "grid", gap: 4, fontSize: 11.5, fontWeight: 600, color: "#334155" }}>
+      <label style={{ display: "grid", gap: 4, fontSize: 12, fontWeight: 600 }}>
         <span>Message Preview</span>
         <textarea
           rows={3}
-          value={messageBody}
+          value={bodyDirty ? bodyText : applyMergeTokens(bodyText, mergeTokens)}
           onChange={(e) => {
-            setIsDirty(true);
-            setMessageBody(e.target.value);
+            setBodyDirty(true);
+            setBodyText(e.target.value);
           }}
           style={{
             width: "100%",
@@ -382,7 +344,7 @@ function TemplateComposerBox({
             borderRadius: 6,
             border: "1px solid #cbd5e1",
             background: "#ffffff",
-            fontSize: 12,
+            fontSize: 12.5,
             boxSizing: "border-box",
           }}
         />
@@ -398,7 +360,7 @@ function TemplateComposerBox({
             border: "1px solid #cbd5e1",
             background: "#ffffff",
             color: "#334155",
-            fontSize: 11.5,
+            fontSize: 12,
             cursor: "pointer",
           }}
         >
@@ -406,33 +368,63 @@ function TemplateComposerBox({
         </button>
         <button
           type="button"
-          onClick={handleOpenNativeApp}
+          onClick={handleOpenChannelApp}
           style={{
-            padding: "4px 12px",
+            padding: "5px 12px",
             borderRadius: 6,
-            border: `1px solid ${theme.btnBorder}`,
-            background: theme.btnBg,
+            border: `1px solid ${palette.btnBorder}`,
+            background: palette.btnBg,
             color: "#ffffff",
             fontWeight: 700,
-            fontSize: 11.5,
+            fontSize: 12,
             cursor: "pointer",
           }}
         >
-          {theme.cta}
+          {palette.btnLabel}
         </button>
       </div>
     </div>
   );
 }
 
-export function WhatsAppComposerBox(props) {
-  return <TemplateComposerBox channel="whatsapp" {...props} />;
+export function SmsComposerBox({
+  phone,
+  hidePhone = false,
+  templates = [],
+  mergeTokens = {},
+  onClose,
+  onNotify,
+}) {
+  return (
+    <UnifiedChannelComposerBox
+      channel="sms"
+      phone={phone}
+      hidePhone={hidePhone}
+      smsTemplates={templates}
+      mergeTokens={mergeTokens}
+      onClose={onClose}
+      onNotify={onNotify}
+    />
+  );
 }
 
-export function SmsComposerBox(props) {
-  return <TemplateComposerBox channel="sms" {...props} />;
-}
-
-export function EmailComposerBox(props) {
-  return <TemplateComposerBox channel="email" {...props} />;
+export function EmailComposerBox({
+  initialEmail = "",
+  customerName = "",
+  templates = [],
+  mergeTokens = {},
+  onClose,
+  onNotify,
+}) {
+  return (
+    <UnifiedChannelComposerBox
+      channel="email"
+      email={initialEmail}
+      customerName={customerName}
+      emailTemplates={templates}
+      mergeTokens={mergeTokens}
+      onClose={onClose}
+      onNotify={onNotify}
+    />
+  );
 }
