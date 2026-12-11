@@ -6,6 +6,7 @@ import {
 } from "@/lib/ingestHelpers";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { recordAdminActivity } from "@/lib/activityTracker";
+import { fetchAllRows } from "@/lib/fetchAllRows";
 
 export const dynamic = "force-dynamic";
 
@@ -169,22 +170,18 @@ export async function GET(req) {
     const requestedTenantId = searchParams.get("tenant_id") || "";
     const tenantId = resolveTenantScope(profile, requestedTenantId, isGlobalStaff);
 
-    let query = supabase
-      .from("leads")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (tenantId) {
-      query = query.eq("tenant_id", tenantId);
-    }
-    if (projectId) {
-      query = query.eq("project_id", projectId);
-    }
-    if (assignedTo) {
-      query = query.eq("assigned_to", assignedTo);
-    }
-
-    const { data, error } = await query;
+    // Page through all rows (PostgREST caps each response at 1000).
+    const { data, error } = await fetchAllRows((from, to) => {
+      let query = supabase
+        .from("leads")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
+      if (tenantId) query = query.eq("tenant_id", tenantId);
+      if (projectId) query = query.eq("project_id", projectId);
+      if (assignedTo) query = query.eq("assigned_to", assignedTo);
+      return query.range(from, to);
+    });
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
