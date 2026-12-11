@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
-import { getServiceSupabase } from "@/lib/supabaseServer";
+import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 
 export const dynamic = "force-dynamic";
 
@@ -29,9 +29,17 @@ function getClientIp(req) {
 export async function POST(req) {
   try {
     const supabase = getServiceSupabase();
+    const caller = await getCallerProfile(req, supabase);
+    if (caller.error) {
+      return NextResponse.json(
+        { error: caller.error },
+        { status: caller.status || 401 }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const action = String(body.action || "").trim();
-    const userId = String(body.user_id || "").trim();
+    const userId = String(caller.profile.id || "").trim();
     const sessionToken = String(body.session_token || "").trim();
     const logoutReason = String(body.logout_reason || "manual").trim().toLowerCase();
     const deviceInfo = String(
@@ -41,8 +49,8 @@ export async function POST(req) {
 
     if (!userId) {
       return NextResponse.json(
-        { error: "user_id is required." },
-        { status: 400 }
+        { error: "Authenticated user profile not found." },
+        { status: 401 }
       );
     }
 
@@ -97,7 +105,9 @@ export async function POST(req) {
 
         if (profUpdateErr) {
           return NextResponse.json(
-            { error: `Failed to update active session on profile: ${profUpdateErr.message}` },
+            {
+              error: `Failed to update active session on profile: ${profUpdateErr.message}`,
+            },
             { status: 500 }
           );
         }
@@ -159,6 +169,7 @@ export async function POST(req) {
             ended_at: nowIso,
             end_reason: "Session token superseded by a newer login",
           })
+          .eq("user_id", userId)
           .eq("session_token", sessionToken)
           .eq("status", "active");
 
@@ -174,6 +185,7 @@ export async function POST(req) {
       await supabase
         .from("user_session_logs")
         .update({ last_seen_at: nowIso })
+        .eq("user_id", userId)
         .eq("session_token", sessionToken)
         .eq("status", "active");
 
@@ -187,20 +199,17 @@ export async function POST(req) {
     // 3. HEARTBEAT FOR ACTIVE / REPORTS LARGE-SCREEN SESSION
     if (action === "heartbeat") {
       const nowIso = new Date().toISOString();
+      let hbQuery = supabase
+        .from("user_session_logs")
+        .update({ last_seen_at: nowIso })
+        .eq("user_id", userId)
+        .eq("status", "active");
+
       if (sessionToken) {
-        await supabase
-          .from("user_session_logs")
-          .update({ last_seen_at: nowIso })
-          .eq("user_id", userId)
-          .eq("session_token", sessionToken)
-          .eq("status", "active");
-      } else {
-        await supabase
-          .from("user_session_logs")
-          .update({ last_seen_at: nowIso })
-          .eq("user_id", userId)
-          .eq("status", "active");
+        hbQuery = hbQuery.eq("session_token", sessionToken);
       }
+
+      await hbQuery;
       return NextResponse.json({ ok: true, last_seen_at: nowIso });
     }
 
@@ -213,29 +222,22 @@ export async function POST(req) {
         ? "Automatically logged out due to inactivity"
         : "User logged out manually";
 
+      let logQuery = supabase
+        .from("user_session_logs")
+        .update({
+          status: nextStatus,
+          ended_at: nowIso,
+          logout_reason: logoutReason,
+          end_reason: reasonText,
+        })
+        .eq("user_id", userId)
+        .eq("status", "active");
+
       if (sessionToken) {
-        await supabase
-          .from("user_session_logs")
-          .update({
-            status: nextStatus,
-            ended_at: nowIso,
-            logout_reason: logoutReason,
-            end_reason: reasonText,
-          })
-          .eq("session_token", sessionToken)
-          .eq("status", "active");
-      } else {
-        await supabase
-          .from("user_session_logs")
-          .update({
-            status: nextStatus,
-            ended_at: nowIso,
-            logout_reason: logoutReason,
-            end_reason: reasonText,
-          })
-          .eq("user_id", userId)
-          .eq("status", "active");
+        logQuery = logQuery.eq("session_token", sessionToken);
       }
+
+      await logQuery;
 
       if (!sessionToken || profile.active_session_token === sessionToken) {
         await supabase
