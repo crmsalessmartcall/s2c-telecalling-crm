@@ -1,235 +1,325 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
+import { recordAdminActivity } from "@/lib/activityTracker";
 import {
   isUuid,
   normalizeChannelTemplateRow,
   resolveTemplatePlaceholders,
 } from "@/lib/commChannelHelper";
 
-function getBearerToken(request) {
+function getBearerToken(req) {
   const authHeader =
-    request.headers.get("authorization") ||
-    request.headers.get("Authorization") ||
-    "";
+    req.headers.get("authorization") || req.headers.get("Authorization") || "";
   if (!authHeader.toLowerCase().startsWith("bearer ")) return "";
   return authHeader.slice(7).trim();
 }
 
-function extractTrailingId(request) {
-  try {
-    const { pathname } = new URL(request.url);
-    const match = pathname.match(/\/api\/whatsapp-templates\/([^/?#]+)\/?$/i);
-    if (match && match[1] && match[1].toLowerCase() !== "route.js") {
-      return decodeURIComponent(match[1]).trim();
-    }
-  } catch {
-    // ignore URL parse error
-  }
-  return "";
-}
-
-async function resolveCallerProfile(request, supabase) {
-  const token = getBearerToken(request);
-
+async function resolveCallerProfile(supabase, req) {
+  const token = getBearerToken(req);
   if (token) {
     try {
-      const { data: userData, error: userErr } =
-        await supabase.auth.getUser(token);
-      if (!userErr && userData?.user?.id) {
-        const { data: prof } = await supabase
+      const { data: userData } = await supabase.auth.getUser(token);
+      const authUser = userData?.user;
+      if (authUser) {
+        const { data: profile } = await supabase
           .from("profiles")
-          .select("id, tenant_id, role")
-          .eq("id", userData.user.id)
+          .select("id, tenant_id, role, full_name, email")
+          .eq("id", authUser.id)
           .maybeSingle();
-
         return (
-          prof || {
-            id: userData.user.id,
+          profile || {
+            id: authUser.id,
+            email: authUser.email,
             tenant_id:
-              userData.user.user_metadata?.tenant_id ||
-              userData.user.app_metadata?.tenant_id ||
+              authUser.user_metadata?.tenant_id ||
+              authUser.app_metadata?.tenant_id ||
               null,
-            role: userData.user.user_metadata?.role || null,
+            role: authUser.user_metadata?.role || null,
           }
         );
       }
     } catch {
-      // fall through to header lookup
+      // fall through
     }
   }
 
-  const headerTenantId = String(request.headers.get("x-tenant-id") || "").trim();
-  const headerUserId = String(request.headers.get("x-user-id") || "").trim();
+  const headerTenantId = String(req.headers.get("x-tenant-id") || "").trim();
+  const headerUserId = String(req.headers.get("x-user-id") || "").trim();
   if (headerTenantId || headerUserId) {
     return {
       id: isUuid(headerUserId) ? headerUserId : null,
       tenant_id: isUuid(headerTenantId) ? headerTenantId : null,
     };
   }
-
   return null;
 }
 
-async function resolveTenantId(supabase, request, profile, bodyOrQuery = {}) {
+async function resolveProjectInfo(supabase, projectId) {
+  if (!projectId || !isUuid(projectId)) return null;
+  for (const table of ["projects", "campaigns"]) {
+    const { data, error } = await supabase
+      .from(table)
+      .select("id, name, tenant_id")
+      .eq("id", projectId)
+      .maybeSingle();
+    if (!error && data) {
+      return data;
+    }
+  }
+  return null;
+}
+
+async function resolveTenantId({ supabase, req, body, projectId, callerProfile }) {
   const candidates = [
-    bodyOrQuery?.tenant_id,
-    bodyOrQuery?.tenantId,
-    profile?.tenant_id,
+    body?.tenant_id,
+    body?.tenantId,
+    req?.headers?.get?.("x-tenant-id"),
+    body?.whatsapp_template?.tenant_id,
+    body?.template?.tenant_id,
   ];
+
   for (const cand of candidates) {
     const trimmed = String(cand || "").trim();
     if (isUuid(trimmed)) return trimmed;
   }
 
-  const projectId = String(
-    bodyOrQuery?.project_id || bodyOrQuery?.campaign_id || ""
-  ).trim();
+  const projInfo = await resolveProjectInfo(supabase, projectId);
+  if (projInfo?.tenant_id && isUuid(projInfo.tenant_id)) {
+    return String(projInfo.tenant_id).trim();
+  }
 
-  if (isUuid(projectId)) {
-    for (const table of ["projects", "campaigns"]) {
-      const { data, error } = await supabase
-        .from(table)
+  if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
+    return String(callerProfile.tenant_id).trim();
+  }
+
+  const token = getBearerToken(req);
+  if (token) {
+    const { data: userData } = await supabase.auth.getUser(token);
+    const authUser = userData?.user;
+    if (authUser) {
+      const metaTenant =
+        authUser.user_metadata?.tenant_id || authUser.app_metadata?.tenant_id;
+      if (metaTenant && isUuid(metaTenant)) {
+        return String(metaTenant).trim();
+      }
+
+      const { data: profileById } = await supabase
+        .from("profiles")
         .select("tenant_id")
-        .eq("id", projectId)
+        .eq("id", authUser.id)
         .maybeSingle();
-      if (!error && data?.tenant_id && isUuid(data.tenant_id)) {
-        return String(data.tenant_id).trim();
+      if (profileById?.tenant_id && isUuid(profileById.tenant_id)) {
+        return String(profileById.tenant_id).trim();
       }
     }
+  }
+
+  const { data: fallbackTenant } = await supabase
+    .from("tenants")
+    .select("id")
+    .limit(1)
+    .maybeSingle();
+  if (fallbackTenant?.id && isUuid(fallbackTenant.id)) {
+    return String(fallbackTenant.id).trim();
   }
 
   return null;
 }
 
+function isMissingTableOrColumnError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  const code = String(err?.code || "").toUpperCase();
+  return (
+    code === "42P01" ||
+    code === "42703" ||
+    msg.includes("does not exist") ||
+    msg.includes("column") ||
+    msg.includes("schema cache") ||
+    msg.includes("relation")
+  );
+}
+
 function isMissingColumnError(err, colName) {
   const msg = String(err?.message || "").toLowerCase();
   return (
-    msg.includes(String(colName || "").toLowerCase()) &&
+    msg.includes(colName.toLowerCase()) &&
     (msg.includes("column") || msg.includes("schema cache"))
   );
 }
 
 const OPTIONAL_COLS = [
+  "campaign_id",
+  "project_id",
+  "tenant_id",
   "category",
+  "status",
   "is_active",
   "is_default",
+  "body",
+  "content",
+  "message",
   "variable_defaults",
+  "variable_fallbacks",
+  "default_placeholders",
+  "fallback_values",
+  "fallbacks",
+  "variables",
   "created_by",
+  "updated_at",
 ];
 
 async function safeInsertTemplate(supabase, payload) {
-  const current = { ...payload };
-  for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
-    const res = await supabase
-      .from("campaign_whatsapp_templates")
-      .insert(current)
-      .select("*")
-      .single();
-    if (!res.error) return res;
+  for (const table of ["campaign_whatsapp_templates", "whatsapp_templates"]) {
+    let current = { ...payload };
+    for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
+      const res = await supabase.from(table).insert(current).select().single();
+      if (!res.error) return { data: res.data, error: null, table };
 
-    const badCol = OPTIONAL_COLS.find(
-      (col) => col in current && isMissingColumnError(res.error, col)
-    );
-    if (!badCol) return res;
-    delete current[badCol];
+      if (isMissingTableOrColumnError(res.error)) {
+        const badCol = OPTIONAL_COLS.find(
+          (col) => col in current && isMissingColumnError(res.error, col)
+        );
+        if (badCol) {
+          delete current[badCol];
+          continue;
+        }
+        if (table === "campaign_whatsapp_templates") {
+          break;
+        }
+      }
+      return { data: null, error: res.error, table };
+    }
   }
-  return await supabase
-    .from("campaign_whatsapp_templates")
-    .insert(current)
-    .select("*")
-    .single();
+  return {
+    data: null,
+    error: { message: "Unable to save WhatsApp template in database." },
+    table: "campaign_whatsapp_templates",
+  };
 }
 
-async function safeUpdateTemplate(supabase, id, tenantId, updates) {
-  const current = { ...updates };
-  for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
-    let q = supabase
-      .from("campaign_whatsapp_templates")
-      .update(current)
-      .eq("id", id);
-    if (tenantId && isUuid(tenantId)) {
-      q = q.eq("tenant_id", tenantId);
-    }
-    const res = await q.select("*").single();
-    if (!res.error) return res;
+async function safeUpdateTemplate(supabase, id, updates) {
+  for (const table of ["campaign_whatsapp_templates", "whatsapp_templates"]) {
+    let current = { ...updates };
+    for (let i = 0; i <= OPTIONAL_COLS.length; i += 1) {
+      if (Object.keys(current).length === 0) {
+        const existing = await supabase
+          .from(table)
+          .select("*")
+          .eq("id", id)
+          .maybeSingle();
+        if (!existing.error && existing.data) {
+          return { data: existing.data, error: null, table };
+        }
+      }
+      const res = await supabase
+        .from(table)
+        .update(current)
+        .eq("id", id)
+        .select()
+        .single();
+      if (!res.error) return { data: res.data, error: null, table };
 
-    const badCol = OPTIONAL_COLS.find(
-      (col) => col in current && isMissingColumnError(res.error, col)
-    );
-    if (!badCol) return res;
-    delete current[badCol];
+      if (isMissingTableOrColumnError(res.error)) {
+        const badCol = OPTIONAL_COLS.find(
+          (col) => col in current && isMissingColumnError(res.error, col)
+        );
+        if (badCol) {
+          delete current[badCol];
+          continue;
+        }
+        if (table === "campaign_whatsapp_templates") {
+          break;
+        }
+      }
+      return { data: null, error: res.error, table };
+    }
   }
-  let fallbackQ = supabase
-    .from("campaign_whatsapp_templates")
-    .update(current)
-    .eq("id", id);
-  if (tenantId && isUuid(tenantId)) {
-    fallbackQ = fallbackQ.eq("tenant_id", tenantId);
-  }
-  return await fallbackQ.select("*").single();
+  return {
+    data: null,
+    error: { message: "Unable to update WhatsApp template in database." },
+    table: "campaign_whatsapp_templates",
+  };
 }
 
-export async function GET(request) {
-  try {
-    const supabase = getServiceSupabase();
-    if (!supabase) {
-      return NextResponse.json(
-        { error: "Supabase server client not configured." },
-        { status: 500 }
-      );
-    }
-
-    const { searchParams } = new URL(request.url);
-    const projectId = String(
-      searchParams.get("project_id") || searchParams.get("campaign_id") || ""
-    ).trim();
-    const queryTenantId = String(searchParams.get("tenant_id") || "").trim();
-
-    const profile = await resolveCallerProfile(request, supabase);
-    const tenantId = await resolveTenantId(supabase, request, profile, {
-      tenant_id: queryTenantId,
-      project_id: projectId,
-    });
-
-    if (!tenantId && (!projectId || projectId === "all")) {
-      return NextResponse.json({ ok: true, templates: [] });
-    }
-
+async function clearDefaultWhatsAppTemplates(supabase, projectId, tenantId) {
+  if (!supabase || !isUuid(projectId)) return;
+  for (const table of ["campaign_whatsapp_templates", "whatsapp_templates"]) {
     let query = supabase
-      .from("campaign_whatsapp_templates")
-      .select("*")
-      .order("created_at", { ascending: true });
-
+      .from(table)
+      .update({ is_default: false })
+      .or(`project_id.eq.${projectId},campaign_id.eq.${projectId}`);
     if (tenantId && isUuid(tenantId)) {
       query = query.eq("tenant_id", tenantId);
     }
-    if (projectId && projectId !== "all" && isUuid(projectId)) {
-      query = query.eq("project_id", projectId);
+    const res = await query;
+    if (!res.error) return;
+    if (isMissingColumnError(res.error, "campaign_id")) {
+      let fallback = supabase
+        .from(table)
+        .update({ is_default: false })
+        .eq("project_id", projectId);
+      if (tenantId && isUuid(tenantId)) {
+        fallback = fallback.eq("tenant_id", tenantId);
+      }
+      const fbRes = await fallback;
+      if (!fbRes.error) return;
     }
-
-    const { data, error } = await query;
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-
-    const normalized = Array.isArray(data)
-      ? data.map((row) => normalizeChannelTemplateRow(row, "whatsapp"))
-      : [];
-
-    const sorted = [...normalized].sort(
-      (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
-    );
-
-    return NextResponse.json({ ok: true, templates: sorted });
-  } catch (err) {
-    return NextResponse.json(
-      { error: err?.message || "Failed to load templates" },
-      { status: 500 }
-    );
   }
 }
 
-export async function POST(request) {
+async function queryWhatsAppTemplatesByProject(supabase, projectId) {
+  for (const table of ["campaign_whatsapp_templates", "whatsapp_templates"]) {
+    if (!projectId) {
+      const res = await supabase.from(table).select("*");
+      if (!res.error) return res.data || [];
+      if (!isMissingTableOrColumnError(res.error)) return [];
+      continue;
+    }
+
+    let res = await supabase
+      .from(table)
+      .select("*")
+      .or(`project_id.eq.${projectId},campaign_id.eq.${projectId}`);
+
+    if (res.error && isMissingColumnError(res.error, "campaign_id")) {
+      res = await supabase.from(table).select("*").eq("project_id", projectId);
+    } else if (res.error && isMissingColumnError(res.error, "project_id")) {
+      res = await supabase.from(table).select("*").eq("campaign_id", projectId);
+    }
+
+    if (!res.error) {
+      return res.data || [];
+    }
+    if (!isMissingTableOrColumnError(res.error)) {
+      return [];
+    }
+  }
+  return [];
+}
+
+async function safeRecordAdminActivity(payload) {
+  try {
+    await recordAdminActivity(payload);
+  } catch {
+    // Do not block template CRUD if audit logging fails
+  }
+}
+
+function extractIdFromUrl(req) {
+  try {
+    const pathname = new URL(req.url).pathname || "";
+    const parts = pathname.split("/").filter(Boolean);
+    const idx = parts.findIndex((p) => p === "whatsapp-templates");
+    if (idx >= 0 && parts[idx + 1]) {
+      return decodeURIComponent(parts[idx + 1]).trim();
+    }
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
+export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
     if (!supabase) {
@@ -239,77 +329,156 @@ export async function POST(request) {
       );
     }
 
-    const body = await request.json();
-    const profile = await resolveCallerProfile(request, supabase);
-
+    const { searchParams } = new URL(req.url);
     const projectId = String(
-      body?.project_id || body?.campaign_id || ""
+      searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
-    const tenantId = await resolveTenantId(supabase, request, profile, body);
-    const name = String(body?.name || "").trim();
-    const templateBody = String(body?.body || body?.message || "").trim();
-    const category = String(body?.category || "general").trim() || "general";
-    const isDefault = Boolean(body?.is_default);
-    const isActive = body?.is_active !== false;
-    const variableDefaults = resolveTemplatePlaceholders(body);
 
-    if (!tenantId || !projectId || !name || !templateBody) {
+    const rows = await queryWhatsAppTemplatesByProject(supabase, projectId);
+    const normalized = rows.map((row) =>
+      normalizeChannelTemplateRow(row, "whatsapp")
+    );
+
+    return NextResponse.json({
+      ok: true,
+      whatsapp_templates: normalized,
+      templates: normalized,
+      items: normalized,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to load WhatsApp templates." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req) {
+  try {
+    const supabase = getServiceSupabase();
+    if (!supabase) {
       return NextResponse.json(
-        { error: "tenant_id, project_id, name, and body are required" },
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const callerProfile = await resolveCallerProfile(supabase, req);
+    const tpl = body?.whatsapp_template || body?.template || body;
+
+    const projectId =
+      String(
+        body?.project_id ||
+          body?.campaign_id ||
+          tpl?.project_id ||
+          tpl?.campaign_id ||
+          ""
+      ).trim() || null;
+
+    const tenantId = await resolveTenantId({
+      supabase,
+      req,
+      body,
+      projectId,
+      callerProfile,
+    });
+    const projInfo = await resolveProjectInfo(supabase, projectId);
+
+    const name = String(tpl?.name || tpl?.template_name || "").trim();
+    const templateBody = String(
+      tpl?.body ?? tpl?.content ?? tpl?.message ?? ""
+    ).trim();
+
+    if (!name) {
+      return NextResponse.json(
+        { error: "WhatsApp template name is required." },
+        { status: 400 }
+      );
+    }
+    if (!templateBody) {
+      return NextResponse.json(
+        { error: "WhatsApp template body is required." },
         { status: 400 }
       );
     }
 
-    if (!isUuid(tenantId) || !isUuid(projectId)) {
-      return NextResponse.json(
-        { error: "tenant_id and project_id must be valid UUIDs" },
-        { status: 400 }
-      );
+    const fallbacks = resolveTemplatePlaceholders(tpl);
+    const createdById = isUuid(callerProfile?.id) ? callerProfile.id : null;
+    const isDefault = Boolean(tpl?.is_default);
+    const isActive = tpl?.is_active !== false;
+
+    if (isDefault && projectId && isUuid(projectId)) {
+      await clearDefaultWhatsAppTemplates(supabase, projectId, tenantId);
     }
 
-    if (isDefault) {
-      await supabase
-        .from("campaign_whatsapp_templates")
-        .update({ is_default: false })
-        .eq("tenant_id", tenantId)
-        .eq("project_id", projectId);
-    }
-
-    const createdByCandidate = String(
-      profile?.id || body?.created_by || ""
-    ).trim();
-
-    const { data, error } = await safeInsertTemplate(supabase, {
-      tenant_id: tenantId,
-      project_id: projectId,
+    const payload = {
       name,
-      category,
-      body: templateBody,
+      category: String(tpl?.category || "general").trim() || "general",
       is_default: isDefault,
       is_active: isActive,
-      variable_defaults: variableDefaults,
-      created_by: isUuid(createdByCandidate) ? createdByCandidate : null,
-    });
+      status: String(
+        tpl?.status || (isActive ? "active" : "inactive")
+      ).trim(),
+      body: templateBody,
+      content: templateBody,
+      variable_defaults: fallbacks,
+      variable_fallbacks: fallbacks,
+      default_placeholders: fallbacks,
+      fallback_values: fallbacks,
+      fallbacks,
+      ...(projectId && isUuid(projectId)
+        ? { project_id: projectId, campaign_id: projectId }
+        : {}),
+      ...(tenantId && isUuid(tenantId) ? { tenant_id: tenantId } : {}),
+      ...(createdById ? { created_by: createdById } : {}),
+    };
+    if (isUuid(tpl?.id)) {
+      payload.id = tpl.id;
+    }
 
+    const { data, error } = await safeInsertTemplate(supabase, payload);
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
     const normalized = normalizeChannelTemplateRow(data, "whatsapp");
+    const effectiveTenantId =
+      data?.tenant_id || projInfo?.tenant_id || tenantId || null;
 
-    return NextResponse.json(
-      { ok: true, id: normalized?.id, template: normalized, item: normalized },
-      { status: 201 }
-    );
+    await safeRecordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: effectiveTenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
+      category: "campaign",
+      action: "whatsapp_template_added",
+      entityType: "whatsapp_template",
+      entityId: data?.id || null,
+      entityName: normalized?.name || name,
+      details: {
+        campaign: projInfo?.name || projectId || "global",
+      },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      id: data?.id,
+      template: normalized,
+      item: normalized,
+      data: normalized,
+    });
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to save template" },
+      { error: err?.message || "Failed to create WhatsApp template." },
       { status: 500 }
     );
   }
 }
 
-export async function PATCH(request) {
+export async function PATCH(req) {
   try {
     const supabase = getServiceSupabase();
     if (!supabase) {
@@ -319,121 +488,231 @@ export async function PATCH(request) {
       );
     }
 
-    const body = await request.json().catch(() => ({}));
-    const profile = await resolveCallerProfile(request, supabase);
-    const tenantId = await resolveTenantId(supabase, request, profile, body);
+    const { searchParams } = new URL(req.url);
+    const body = await req.json();
+    const callerProfile = await resolveCallerProfile(supabase, req);
+    const tpl = body?.whatsapp_template || body?.template || body;
 
-    const id = String(body?.id || extractTrailingId(request) || "").trim();
+    const id = String(
+      extractIdFromUrl(req) ||
+        body?.id ||
+        body?.template_id ||
+        body?.whatsapp_template_id ||
+        tpl?.id ||
+        searchParams.get("id") ||
+        searchParams.get("template_id") ||
+        ""
+    ).trim();
+
     if (!id) {
       return NextResponse.json(
-        { error: "Template id is required" },
+        { error: "WhatsApp template id is required to update." },
         { status: 400 }
       );
     }
 
-    const updates = { updated_at: new Date().toISOString() };
-    if (body?.name !== undefined) updates.name = String(body.name).trim();
-    if (body?.category !== undefined) {
-      updates.category = String(body.category || "general").trim() || "general";
+    if (!isUuid(id)) {
+      return NextResponse.json({ ok: true, id, local_only: true });
     }
-    if (body?.body !== undefined || body?.message !== undefined) {
-      updates.body = String(body?.body ?? body?.message ?? "").trim();
+
+    const nextName = tpl?.name ?? tpl?.template_name;
+    const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
+    const hasFallbacks =
+      tpl?.variable_defaults !== undefined ||
+      tpl?.variable_fallbacks !== undefined ||
+      tpl?.default_placeholders !== undefined ||
+      tpl?.fallback_values !== undefined ||
+      tpl?.fallbacks !== undefined;
+    const nextFallbacks = hasFallbacks
+      ? resolveTemplatePlaceholders(tpl)
+      : undefined;
+
+    const targetProjectId = String(
+      tpl?.project_id ||
+        tpl?.campaign_id ||
+        body?.project_id ||
+        body?.campaign_id ||
+        ""
+    ).trim();
+    const tenantId = await resolveTenantId({
+      supabase,
+      req,
+      body,
+      projectId: targetProjectId || null,
+      callerProfile,
+    });
+
+    if (tpl?.is_default && isUuid(targetProjectId)) {
+      await clearDefaultWhatsAppTemplates(supabase, targetProjectId, tenantId);
     }
-    if (body?.is_active !== undefined) {
-      updates.is_active = Boolean(body.is_active);
+
+    const updates = {
+      updated_at: new Date().toISOString(),
+      ...(nextName !== undefined ? { name: String(nextName).trim() } : {}),
+      ...(tpl?.category !== undefined
+        ? { category: String(tpl.category || "general").trim() || "general" }
+        : {}),
+      ...(tpl?.is_default !== undefined
+        ? { is_default: Boolean(tpl.is_default) }
+        : {}),
+      ...(tpl?.is_active !== undefined
+        ? { is_active: Boolean(tpl.is_active) }
+        : {}),
+      ...(tpl?.status !== undefined ? { status: String(tpl.status).trim() } : {}),
+      ...(nextBody !== undefined
+        ? {
+            body: String(nextBody).trim(),
+            content: String(nextBody).trim(),
+          }
+        : {}),
+      ...(nextFallbacks !== undefined
+        ? {
+            variable_defaults: nextFallbacks,
+            variable_fallbacks: nextFallbacks,
+            default_placeholders: nextFallbacks,
+            fallback_values: nextFallbacks,
+            fallbacks: nextFallbacks,
+          }
+        : {}),
+    };
+
+    const { data, error } = await safeUpdateTemplate(supabase, id, updates);
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
-    if (body?.variable_defaults && typeof body.variable_defaults === "object") {
-      updates.variable_defaults = resolveTemplatePlaceholders(body);
+
+    const normalized = normalizeChannelTemplateRow(data, "whatsapp");
+    const rowProjId =
+      data?.project_id || data?.campaign_id || targetProjectId || null;
+    const projInfo = await resolveProjectInfo(supabase, rowProjId);
+
+    await safeRecordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: data?.tenant_id || projInfo?.tenant_id || tenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
+      category: "campaign",
+      action: "whatsapp_template_updated",
+      entityType: "whatsapp_template",
+      entityId: data?.id || id,
+      entityName: normalized?.name || id,
+      details: {
+        campaign: projInfo?.name || rowProjId || "global",
+      },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      id: data?.id || id,
+      template: normalized,
+      item: normalized,
+      data: normalized,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to update WhatsApp template." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(req) {
+  try {
+    const supabase = getServiceSupabase();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
     }
-    if (body?.is_default !== undefined) {
-      updates.is_default = Boolean(body.is_default);
-      const targetProjectId = String(
-        body?.project_id || body?.campaign_id || ""
-      ).trim();
-      if (updates.is_default && isUuid(targetProjectId)) {
-        let resetQuery = supabase
-          .from("campaign_whatsapp_templates")
-          .update({ is_default: false })
-          .eq("project_id", targetProjectId);
-        if (tenantId && isUuid(tenantId)) {
-          resetQuery = resetQuery.eq("tenant_id", tenantId);
-        }
-        await resetQuery;
+
+    const { searchParams } = new URL(req.url);
+    let body = {};
+    try {
+      body = await req.json();
+    } catch {
+      body = {};
+    }
+
+    const callerProfile = await resolveCallerProfile(supabase, req);
+    const id = String(
+      extractIdFromUrl(req) ||
+        body?.id ||
+        body?.template_id ||
+        body?.whatsapp_template_id ||
+        searchParams.get("id") ||
+        searchParams.get("template_id") ||
+        ""
+    ).trim();
+
+    if (!id) {
+      return NextResponse.json(
+        { error: "WhatsApp template id is required to delete." },
+        { status: 400 }
+      );
+    }
+
+    if (!isUuid(id)) {
+      return NextResponse.json({ ok: true, deleted_id: id, local_only: true });
+    }
+
+    let existingRow = null;
+    for (const table of ["campaign_whatsapp_templates", "whatsapp_templates"]) {
+      const found = await supabase
+        .from(table)
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+      if (!found.error && found.data) {
+        existingRow = found.data;
+      }
+      const delRes = await supabase.from(table).delete().eq("id", id);
+      if (delRes.error && !isMissingTableOrColumnError(delRes.error)) {
+        return NextResponse.json(
+          { error: delRes.error.message },
+          { status: 400 }
+        );
       }
     }
 
-    const { data, error } = await safeUpdateTemplate(
-      supabase,
-      id,
-      tenantId,
-      updates
-    );
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
+    const rowProjId =
+      existingRow?.project_id ||
+      existingRow?.campaign_id ||
+      searchParams.get("project_id") ||
+      searchParams.get("campaign_id") ||
+      null;
+    const projInfo = await resolveProjectInfo(supabase, rowProjId);
+    const resolvedTenantId =
+      existingRow?.tenant_id ||
+      projInfo?.tenant_id ||
+      callerProfile?.tenant_id ||
+      searchParams.get("tenant_id") ||
+      body?.tenant_id ||
+      null;
 
-    const normalized = normalizeChannelTemplateRow(data, "whatsapp");
-
-    return NextResponse.json({ ok: true, template: normalized, item: normalized });
-  } catch (err) {
-    return NextResponse.json(
-      { error: err?.message || "Failed to update template" },
-      { status: 500 }
-    );
-  }
-}
-
-export async function DELETE(request) {
-  try {
-    const supabase = getServiceSupabase();
-    if (!supabase) {
-      return NextResponse.json(
-        { error: "Supabase server client not configured." },
-        { status: 500 }
-      );
-    }
-
-    const profile = await resolveCallerProfile(request, supabase);
-    const { searchParams } = new URL(request.url);
-    const body = await request.json().catch(() => ({}));
-    const tenantId = await resolveTenantId(supabase, request, profile, {
-      tenant_id: searchParams.get("tenant_id") || body?.tenant_id,
-      project_id:
-        searchParams.get("project_id") ||
-        searchParams.get("campaign_id") ||
-        body?.project_id ||
-        body?.campaign_id,
+    await safeRecordAdminActivity({
+      supabaseClient: supabase,
+      tenantId: resolvedTenantId,
+      actor: callerProfile || {
+        full_name: body?.actor_name || "Campaign User",
+        role: body?.actor_role || "supervisor/admin",
+      },
+      category: "campaign",
+      action: "whatsapp_template_deleted",
+      entityType: "whatsapp_template",
+      entityId: id,
+      entityName: existingRow?.name || id,
+      details: {
+        campaign: projInfo?.name || rowProjId || "global",
+      },
     });
 
-    const id = String(
-      searchParams.get("id") || body?.id || extractTrailingId(request) || ""
-    ).trim();
-
-    if (!id) {
-      return NextResponse.json(
-        { error: "Template id is required" },
-        { status: 400 }
-      );
-    }
-
-    let deleteQuery = supabase
-      .from("campaign_whatsapp_templates")
-      .delete()
-      .eq("id", id);
-
-    if (tenantId && isUuid(tenantId)) {
-      deleteQuery = deleteQuery.eq("tenant_id", tenantId);
-    }
-
-    const { error } = await deleteQuery;
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
-
-    return NextResponse.json({ ok: true, deleted: true, deleted_id: id });
+    return NextResponse.json({ ok: true, deleted_id: id });
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to delete template" },
+      { error: err?.message || "Failed to delete WhatsApp template." },
       { status: 500 }
     );
   }
