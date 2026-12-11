@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-function isUuid(val) {
-  return UUID_REGEX.test(String(val || "").trim());
-}
+import {
+  isUuid,
+  normalizeChannelTemplateRow,
+  resolveTemplatePlaceholders,
+} from "@/lib/commChannelHelper";
 
 function getBearerToken(request) {
   const authHeader =
@@ -111,7 +109,13 @@ function isMissingColumnError(err, colName) {
   );
 }
 
-const OPTIONAL_COLS = ["category", "is_active", "is_default", "variable_defaults", "created_by"];
+const OPTIONAL_COLS = [
+  "category",
+  "is_active",
+  "is_default",
+  "variable_defaults",
+  "created_by",
+];
 
 async function safeInsertTemplate(supabase, payload) {
   const current = { ...payload };
@@ -208,9 +212,13 @@ export async function GET(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    const sorted = Array.isArray(data)
-      ? [...data].sort((a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default)))
+    const normalized = Array.isArray(data)
+      ? data.map((row) => normalizeChannelTemplateRow(row, "whatsapp"))
       : [];
+
+    const sorted = [...normalized].sort(
+      (a, b) => Number(Boolean(b?.is_default)) - Number(Boolean(a?.is_default))
+    );
 
     return NextResponse.json({ ok: true, templates: sorted });
   } catch (err) {
@@ -243,10 +251,7 @@ export async function POST(request) {
     const category = String(body?.category || "general").trim() || "general";
     const isDefault = Boolean(body?.is_default);
     const isActive = body?.is_active !== false;
-    const variableDefaults =
-      body?.variable_defaults && typeof body.variable_defaults === "object"
-        ? body.variable_defaults
-        : {};
+    const variableDefaults = resolveTemplatePlaceholders(body);
 
     if (!tenantId || !projectId || !name || !templateBody) {
       return NextResponse.json(
@@ -290,8 +295,10 @@ export async function POST(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
+    const normalized = normalizeChannelTemplateRow(data, "whatsapp");
+
     return NextResponse.json(
-      { ok: true, id: data?.id, template: data, item: data },
+      { ok: true, id: normalized?.id, template: normalized, item: normalized },
       { status: 201 }
     );
   } catch (err) {
@@ -336,7 +343,7 @@ export async function PATCH(request) {
       updates.is_active = Boolean(body.is_active);
     }
     if (body?.variable_defaults && typeof body.variable_defaults === "object") {
-      updates.variable_defaults = body.variable_defaults;
+      updates.variable_defaults = resolveTemplatePlaceholders(body);
     }
     if (body?.is_default !== undefined) {
       updates.is_default = Boolean(body.is_default);
@@ -365,7 +372,9 @@ export async function PATCH(request) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    return NextResponse.json({ ok: true, template: data, item: data });
+    const normalized = normalizeChannelTemplateRow(data, "whatsapp");
+
+    return NextResponse.json({ ok: true, template: normalized, item: normalized });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to update template" },
