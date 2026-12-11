@@ -1,17 +1,14 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
-import {
-  extractCustomFieldsFromRow,
-  normalizeAndValidatePhone,
-} from "@/lib/ingestHelpers";
-import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
 import { recordAdminActivity } from "@/lib/activityTracker";
+import {
+  normalizeAndValidatePhone,
+  normalizeAndValidateEmail,
+  splitFullName,
+} from "@/lib/ingestHelpers";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 
 export const dynamic = "force-dynamic";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const GLOBAL_STAFF_ROLES = new Set([
   "billing",
@@ -21,124 +18,155 @@ const GLOBAL_STAFF_ROLES = new Set([
   "platform_ops",
 ]);
 
-const STD_KEYS = new Set([
-  "name",
-  "customer_name",
-  "phone",
-  "customer_number",
-  "email",
-  "notes",
-  "follow_up_at",
-  "last_called_at",
-  "assigned_to",
-  "user_id",
-  "status",
-  "disposition",
-  "secondary_disposition",
-  "sub_disposition",
-  "source",
-  "project_id",
-  "campaign_id",
-  "tenant_id",
-  "custom_fields",
-]);
-
-const ID_CHUNK_SIZE = 100;
-
-function chunkArray(items, size = ID_CHUNK_SIZE) {
-  const list = Array.isArray(items) ? items : [];
-  const chunks = [];
-  for (let i = 0; i < list.length; i += size) {
-    chunks.push(list.slice(i, i + size));
-  }
-  return chunks;
-}
-
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
 
-function resolveTenantScope(profile, requestedTenantId, isGlobalStaff = false) {
-  const role = normalizeRole(profile?.role);
-  if (role === "super_admin" || isGlobalStaff) {
+function isSuperAdminRole(role) {
+  return normalizeRole(role) === "super_admin";
+}
+
+function isGlobalStaffRole(role) {
+  return GLOBAL_STAFF_ROLES.has(normalizeRole(role));
+}
+
+function isAdminRole(role) {
+  const r = normalizeRole(role);
+  return r === "super_admin" || r === "tenant_admin" || r === "admin";
+}
+
+function isManagerRole(role) {
+  const r = normalizeRole(role);
+  return (
+    r === "supervisor" ||
+    r === "team_leader" ||
+    r === "team_lead" ||
+    r === "tl"
+  );
+}
+
+function resolveTenantScope(profile, requestedTenantId) {
+  if (isSuperAdminRole(profile?.role) || isGlobalStaffRole(profile?.role)) {
     return requestedTenantId || profile?.tenant_id || null;
   }
   return profile?.tenant_id || null;
 }
 
-async function resolveAssigneeProfileId(
-  supabase,
-  tenantId,
-  rawValue,
-  actorProfileId = null
-) {
-  if (rawValue === undefined || rawValue === null) {
-    return { profileId: null, role: null, error: null };
-  }
+async function getDescendantUserIds(supabase, rootUserId, tenantId) {
+  const descendants = new Set();
+  let frontier = [rootUserId];
+  const visited = new Set([rootUserId]);
 
-  const trimmed = String(rawValue).trim();
-  if (!trimmed) {
-    return { profileId: null, role: null, error: null };
-  }
+  while (frontier.length > 0) {
+    let query = supabase
+      .from("profiles")
+      .select("id")
+      .in("reporting_manager_id", frontier);
 
-  let profileQuery = supabase.from("profiles").select("id, user_id, email, role");
-  if (tenantId) {
-    profileQuery = profileQuery.eq("tenant_id", tenantId);
-  }
-  const { data: profiles = [] } = await profileQuery;
-
-  const byUserId = {};
-  const byEmail = {};
-  const byId = new Map();
-
-  for (const p of profiles || []) {
-    if (p?.id) byId.set(String(p.id), p);
-    if (p?.user_id) {
-      byUserId[String(p.user_id).trim().toLowerCase()] = p;
+    if (tenantId) {
+      query = query.eq("tenant_id", tenantId);
     }
-    if (p?.email) {
-      byEmail[String(p.email).trim().toLowerCase()] = p;
-    }
-  }
 
-  const lower = trimmed.toLowerCase();
-  if (byUserId[lower]) {
-    const match = byUserId[lower];
-    return { profileId: match.id, role: match.role || null, error: null };
-  }
-  if (byEmail[lower]) {
-    const match = byEmail[lower];
-    return { profileId: match.id, role: match.role || null, error: null };
-  }
-  if (UUID_REGEX.test(trimmed)) {
-    const match = byId.get(trimmed);
-    if (match) {
-      return { profileId: match.id, role: match.role || null, error: null };
-    }
-    if (actorProfileId && trimmed === String(actorProfileId)) {
-      const { data: selfRow } = await supabase
-        .from("profiles")
-        .select("id, role")
-        .eq("id", trimmed)
-        .maybeSingle();
-      if (selfRow?.id) {
-        return {
-          profileId: selfRow.id,
-          role: selfRow.role || null,
-          error: null,
-        };
+    const { data, error } = await query;
+    if (error || !Array.isArray(data) || data.length === 0) break;
+
+    const nextFrontier = [];
+    for (const row of data) {
+      if (row?.id && !visited.has(row.id)) {
+        visited.add(row.id);
+        descendants.add(row.id);
+        nextFrontier.push(row.id);
       }
     }
+    frontier = nextFrontier;
   }
 
-  const available = Object.keys(byUserId);
-  return {
-    profileId: null,
-    role: null,
-    error: `Unknown user_id "${trimmed}" in this tenant. Available user_ids: ${
-      available.length ? available.join(", ") : "none"
-    }`,
+  return Array.from(descendants);
+}
+
+function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
+  const nameSplit = splitFullName(rawLead?.full_name || rawLead?.name || "");
+  const firstName =
+    String(rawLead?.first_name ?? nameSplit.first_name ?? "").trim() || null;
+  const lastName =
+    String(rawLead?.last_name ?? nameSplit.last_name ?? "").trim() || null;
+  const fullName =
+    String(
+      rawLead?.full_name ||
+        rawLead?.name ||
+        [firstName, lastName].filter(Boolean).join(" ") ||
+        ""
+    ).trim() || null;
+
+  const phoneCheck = normalizeAndValidatePhone(rawLead?.phone ?? "");
+  const emailCheck = normalizeAndValidateEmail(rawLead?.email ?? "");
+  const rawAssignedTo = String(rawLead?.assigned_to || "").trim();
+  const assignedTo = rawAssignedTo || createdBy || null;
+  const rawProjectId = String(
+    rawLead?.project_id || rawLead?.campaign_id || projectId || ""
+  ).trim();
+  const resolvedProjectId = rawProjectId || null;
+
+  const customFields =
+    rawLead?.custom_fields && typeof rawLead.custom_fields === "object"
+      ? { ...rawLead.custom_fields }
+      : {};
+
+  if (
+    rawLead?.prospect_type !== undefined &&
+    rawLead?.prospect_type !== null &&
+    String(rawLead.prospect_type).trim() !== ""
+  ) {
+    customFields.prospect_type = String(rawLead.prospect_type).trim();
+  }
+
+  const basePayload = {
+    first_name: firstName,
+    last_name: lastName,
+    full_name: fullName,
+    name: fullName,
+    phone: phoneCheck.normalized,
+    email: emailCheck.normalized,
+    company: String(rawLead?.company || "").trim() || null,
+    source: String(rawLead?.source || "manual").trim() || "manual",
+    status: String(rawLead?.status || "new").trim() || "new",
+    disposition: rawLead?.disposition || null,
+    notes: rawLead?.notes ?? null,
+    follow_up_at: rawLead?.follow_up_at || null,
+    last_called_at: rawLead?.last_called_at || null,
+    assigned_to: assignedTo,
+    custom_fields: customFields,
+    ...(resolvedProjectId
+      ? { project_id: resolvedProjectId, campaign_id: resolvedProjectId }
+      : {}),
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+    ...(createdBy ? { created_by: createdBy } : {}),
   };
+
+  return {
+    payload: basePayload,
+    phoneCheck,
+    emailCheck,
+  };
+}
+
+function canUserAccessLead(lead, { userId, role, tenantId, allowedUserIds }) {
+  if (!lead) return false;
+  if (!isSuperAdminRole(role) && !isGlobalStaffRole(role)) {
+    if (tenantId && lead.tenant_id && String(lead.tenant_id) !== String(tenantId)) {
+      return false;
+    }
+  }
+  if (isAdminRole(role) || isGlobalStaffRole(role)) {
+    return true;
+  }
+  if (Array.isArray(allowedUserIds)) {
+    return (
+      allowedUserIds.includes(lead.assigned_to) ||
+      allowedUserIds.includes(lead.created_by)
+    );
+  }
+  return lead.assigned_to === userId || lead.created_by === userId;
 }
 
 export async function GET(req) {
@@ -152,94 +180,109 @@ export async function GET(req) {
     }
 
     const caller = await getCallerProfile(req, supabase);
-    if (caller?.error) {
+    if (caller?.error || !caller?.profile) {
       return NextResponse.json(
-        { error: caller.error },
-        { status: caller.status || 401 }
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
       );
     }
 
-    const { profile } = caller;
+    const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
-
     const { searchParams } = new URL(req.url);
     const projectId =
       searchParams.get("project_id") || searchParams.get("campaign_id") || "";
-    const assignedTo = searchParams.get("assigned_to") || "";
     const requestedTenantId = searchParams.get("tenant_id") || "";
-    const tenantId = resolveTenantScope(profile, requestedTenantId, isGlobalStaff);
+    const tenantId = resolveTenantScope(profile, requestedTenantId);
+    const statusFilter = String(searchParams.get("status") || "").trim();
+    const dispositionFilter = String(
+      searchParams.get("disposition") || ""
+    ).trim();
+    const searchQuery = String(searchParams.get("search") || "")
+      .trim()
+      .toLowerCase();
+    const rawLimit = searchParams.get("limit");
+    const rawOffset = searchParams.get("offset");
+    const fetchAll = searchParams.get("all") === "1";
 
-    // Page through all rows (PostgREST caps each response at 1000).
-    const { data, error } = await fetchAllRows((from, to) => {
+    let allowedUserIds = null;
+    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
+      if (isManagerRole(role)) {
+        const descendants = await getDescendantUserIds(
+          supabase,
+          user.id,
+          tenantId
+        );
+        allowedUserIds = [user.id, ...descendants];
+      } else {
+        allowedUserIds = [user.id];
+      }
+    }
+
+    const buildQuery = () => {
       let query = supabase
         .from("leads")
         .select("*")
         .order("created_at", { ascending: false })
         .order("id", { ascending: true });
+
       if (tenantId) query = query.eq("tenant_id", tenantId);
       if (projectId) query = query.eq("project_id", projectId);
-      if (assignedTo) query = query.eq("assigned_to", assignedTo);
-      return query.range(from, to);
-    });
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+      if (statusFilter && statusFilter !== "all") {
+        query = query.eq("status", statusFilter);
+      }
+      if (dispositionFilter && dispositionFilter !== "all") {
+        query = query.eq("disposition", dispositionFilter);
+      }
+      if (allowedUserIds) {
+        query = query.in("assigned_to", allowedUserIds);
+      }
+      return query;
+    };
+
+    let rows = [];
+    if (!fetchAll && rawLimit !== null) {
+      const limit = Math.min(1000, Math.max(1, Number(rawLimit) || 100));
+      const offset = Math.max(0, Number(rawOffset) || 0);
+      const { data, error } = await buildQuery().range(offset, offset + limit - 1);
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+      rows = data || [];
+    } else {
+      const { data, error } = await fetchAllRows((from, to) =>
+        buildQuery().range(from, to)
+      );
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
+      rows = data || [];
     }
 
-    const allLeads = data || [];
-    if (!tenantId || HIERARCHY_ADMIN_ROLES.has(role) || isGlobalStaff) {
-      return NextResponse.json({ ok: true, leads: allLeads });
+    if (searchQuery) {
+      rows = rows.filter((lead) => {
+        const hay = [
+          lead?.full_name,
+          lead?.name,
+          lead?.first_name,
+          lead?.last_name,
+          lead?.phone,
+          lead?.email,
+          lead?.company,
+          lead?.status,
+          lead?.disposition,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(searchQuery);
+      });
     }
 
-    const [{ data: profiles }, { data: members }] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("id, reports_to")
-        .eq("tenant_id", tenantId),
-      supabase.from("campaign_members").select("project_id, user_id"),
-    ]);
-
-    const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
-
-    const allowedProjectIds = new Set(
-      (members || [])
-        .filter(
-          (m) =>
-            m?.project_id &&
-            m?.user_id &&
-            allowedUserIds.has(String(m.user_id))
-        )
-        .map((m) => String(m.project_id))
-    );
-
-    for (const l of allLeads) {
-      if (
-        l?.project_id &&
-        l?.assigned_to &&
-        allowedUserIds.has(String(l.assigned_to))
-      ) {
-        allowedProjectIds.add(String(l.project_id));
-      }
-    }
-
-    const scopedLeads = allLeads.filter((l) => {
-      if (l?.assigned_to && allowedUserIds.has(String(l.assigned_to))) {
-        return true;
-      }
-      if (
-        !l?.assigned_to &&
-        l?.project_id &&
-        allowedProjectIds.has(String(l.project_id))
-      ) {
-        return true;
-      }
-      return false;
-    });
-
-    return NextResponse.json({ ok: true, leads: scopedLeads });
+    return NextResponse.json({ ok: true, leads: rows });
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to fetch leads." },
+      { error: err?.message || "Failed to load leads." },
       { status: 500 }
     );
   }
@@ -256,162 +299,129 @@ export async function POST(req) {
     }
 
     const caller = await getCallerProfile(req, supabase);
-    if (caller?.error) {
+    if (caller?.error || !caller?.profile) {
       return NextResponse.json(
-        { error: caller.error },
-        { status: caller.status || 401 }
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
       );
     }
 
-    const { profile } = caller;
+    const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
-
     const body = await req.json().catch(() => ({}));
-    let tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
-    const projectId = body?.project_id || body?.campaign_id || null;
-    let campaignName = null;
+    const tenantId = resolveTenantScope(profile, body?.tenant_id);
+    const defaultProjectId = body?.project_id || body?.campaign_id || null;
 
-    if (projectId) {
-      const { data: proj, error: projErr } = await supabase
-        .from("projects")
-        .select("id, name, tenant_id")
-        .eq("id", projectId)
-        .maybeSingle();
+    const rawItems = Array.isArray(body?.leads)
+      ? body.leads
+      : Array.isArray(body?.rows)
+      ? body.rows
+      : [body];
 
-      if (projErr || !proj) {
-        return NextResponse.json(
-          { error: "Campaign not found." },
-          { status: 404 }
-        );
+    const validPayloads = [];
+    const rejected = [];
+
+    for (let idx = 0; idx < rawItems.length; idx += 1) {
+      const item = rawItems[idx] || {};
+      const { payload, phoneCheck, emailCheck } = buildLeadPayload(item, {
+        tenantId,
+        projectId: defaultProjectId,
+        createdBy: user.id,
+      });
+
+      if (!phoneCheck.valid) {
+        rejected.push({
+          row: idx + 1,
+          name: payload.full_name || "",
+          phone: item?.phone || "",
+          reason: phoneCheck.reason,
+        });
+        continue;
       }
-      if (
-        role !== "super_admin" &&
-        !isGlobalStaff &&
-        proj.tenant_id &&
-        profile.tenant_id &&
-        proj.tenant_id !== profile.tenant_id
-      ) {
-        return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+
+      if (!emailCheck.valid) {
+        rejected.push({
+          row: idx + 1,
+          name: payload.full_name || "",
+          email: item?.email || "",
+          reason: emailCheck.reason,
+        });
+        continue;
       }
-      campaignName = proj?.name || null;
-      if (!tenantId && proj?.tenant_id) {
-        tenantId = proj.tenant_id;
+
+      if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
+        if (isManagerRole(role)) {
+          const descendants = await getDescendantUserIds(
+            supabase,
+            user.id,
+            tenantId
+          );
+          const allowed = new Set([user.id, ...descendants]);
+          if (payload.assigned_to && !allowed.has(payload.assigned_to)) {
+            payload.assigned_to = user.id;
+          }
+        } else {
+          payload.assigned_to = user.id;
+        }
       }
+
+      validPayloads.push(payload);
     }
 
-    const rawPhone = body?.phone ?? body?.customer_number ?? body?.mobile ?? "";
-    const phoneCheck = normalizeAndValidatePhone(rawPhone);
-    if (!phoneCheck.valid) {
-      return NextResponse.json({ error: phoneCheck.reason }, { status: 400 });
-    }
-
-    const rawAssigneeInput =
-      body?.user_id !== undefined &&
-      body?.user_id !== null &&
-      String(body.user_id).trim() !== ""
-        ? body.user_id
-        : body?.assigned_to;
-
-    const assigneeCheck = await resolveAssigneeProfileId(
-      supabase,
-      tenantId,
-      rawAssigneeInput,
-      profile.id
-    );
-    if (assigneeCheck.error) {
-      return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
-    }
-
-    if (
-      assigneeCheck.profileId &&
-      normalizeRole(assigneeCheck.role) === "tenant_admin"
-    ) {
+    if (validPayloads.length === 0) {
       return NextResponse.json(
-        { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+        {
+          error:
+            rejected[0]?.reason || "No valid leads to create.",
+          rejected,
+          inserted_count: 0,
+        },
         { status: 400 }
       );
     }
 
-    if (
-      assigneeCheck.profileId &&
-      tenantId &&
-      !HIERARCHY_ADMIN_ROLES.has(role) &&
-      !isGlobalStaff
-    ) {
-      const { data: profiles } = await supabase
-        .from("profiles")
-        .select("id, reports_to")
-        .eq("tenant_id", tenantId);
-      const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
-      if (!allowedUserIds.has(String(assigneeCheck.profileId))) {
-        return NextResponse.json(
-          {
-            error:
-              "You can only assign leads to yourself or users in your reporting team.",
-          },
-          { status: 403 }
-        );
-      }
-    }
-
-    const cleanPhone = phoneCheck.normalized;
-    const cleanName =
-      String(body?.name ?? body?.customer_name ?? "").trim() ||
-      `Lead ${cleanPhone.slice(-4)}`;
-    const cleanEmail = String(body?.email ?? "").trim() || null;
-    const cleanNotes = String(body?.notes ?? "").trim() || null;
-
-    const providedCustom =
-      body?.custom_fields && typeof body.custom_fields === "object"
-        ? body.custom_fields
-        : {};
-    const extraCustom = extractCustomFieldsFromRow(body, STD_KEYS);
-    const customFields = { ...extraCustom, ...providedCustom };
-
-    const insertPayload = {
-      name: cleanName,
-      phone: cleanPhone,
-      email: cleanEmail,
-      notes: cleanNotes,
-      status: body?.status || "new",
-      disposition: body?.disposition || null,
-      source: body?.source || "manual",
-      assigned_to: assigneeCheck.profileId,
-      follow_up_at: body?.follow_up_at || null,
-      ...(body?.last_called_at ? { last_called_at: body.last_called_at } : {}),
-      custom_fields: customFields,
-      ...(projectId ? { project_id: projectId } : {}),
-      ...(tenantId ? { tenant_id: tenantId } : {}),
-    };
-
-    const { data: lead, error } = await supabase
+    const { data: insertedRows, error: insErr } = await supabase
       .from("leads")
-      .insert(insertPayload)
-      .select("*")
-      .single();
+      .insert(validPayloads)
+      .select("*");
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+    if (insErr) {
+      return NextResponse.json({ error: insErr.message }, { status: 400 });
     }
+
+    const insertedList = insertedRows || [];
+    const firstLead = insertedList[0] || null;
+    const isBulk = rawItems.length > 1 || insertedList.length > 1;
+    const logTenantId = firstLead?.tenant_id || tenantId || null;
 
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId: lead?.tenant_id || tenantId || null,
+      tenantId: logTenantId,
       actor: profile,
       category: "leads",
-      action: "leads_uploaded",
+      action: isBulk ? "leads_uploaded" : "lead_created",
       entityType: "lead",
-      entityId: lead?.id || null,
-      entityName: lead?.name || cleanName,
+      entityId: firstLead?.id || null,
+      entityName: isBulk
+        ? `${insertedList.length} leads`
+        : firstLead?.full_name || firstLead?.phone || "Lead",
       details: {
-        uploaded_count: 1,
-        source: insertPayload.source,
-        ...(campaignName ? { campaign: campaignName } : {}),
+        inserted_count: insertedList.length,
+        rejected_count: rejected.length,
+        campaign_id: defaultProjectId || firstLead?.project_id || null,
       },
     });
 
-    return NextResponse.json({ ok: true, lead }, { status: 201 });
+    return NextResponse.json(
+      {
+        ok: true,
+        lead: firstLead,
+        leads: insertedList,
+        inserted_count: insertedList.length,
+        rejected,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Failed to create lead." },
@@ -431,182 +441,178 @@ export async function PATCH(req) {
     }
 
     const caller = await getCallerProfile(req, supabase);
-    if (caller?.error) {
+    if (caller?.error || !caller?.profile) {
       return NextResponse.json(
-        { error: caller.error },
-        { status: caller.status || 401 }
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
       );
     }
 
-    const { profile } = caller;
+    const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
-    const isTenantAdminUser = role === "tenant_admin";
-
     const body = await req.json().catch(() => ({}));
-    let tenantId = resolveTenantScope(profile, body?.tenant_id, isGlobalStaff);
+    const tenantId = resolveTenantScope(profile, body?.tenant_id);
 
-    const targetIds =
-      Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
-        ? body.lead_ids.filter(Boolean)
-        : body?.lead_id
-        ? [body.lead_id]
-        : body?.id
-        ? [body.id]
-        : [];
+    const rawIds = Array.isArray(body?.lead_ids)
+      ? body.lead_ids
+      : Array.isArray(body?.ids)
+      ? body.ids
+      : body?.id
+      ? [body.id]
+      : [];
+
+    const targetIds = Array.from(
+      new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean))
+    );
 
     if (targetIds.length === 0) {
       return NextResponse.json(
-        { error: "lead_id or lead_ids is required." },
+        { error: "Lead id or lead_ids array is required." },
         { status: 400 }
       );
     }
 
-    const patch = {};
-    if ("user_id" in body || "assigned_to" in body) {
-      if (isTenantAdminUser) {
-        return NextResponse.json(
-          { error: "Tenant Admin cannot transfer or assign leads." },
-          { status: 403 }
+    let allowedUserIds = null;
+    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
+      if (isManagerRole(role)) {
+        const descendants = await getDescendantUserIds(
+          supabase,
+          user.id,
+          tenantId
         );
+        allowedUserIds = [user.id, ...descendants];
+      } else {
+        allowedUserIds = [user.id];
       }
+    }
 
-      const rawAssigneeInput =
-        body?.user_id !== undefined &&
-        body?.user_id !== null &&
-        String(body.user_id).trim() !== ""
-          ? body.user_id
-          : body?.assigned_to;
+    // Verify every targeted lead exists and belongs to the caller's tenant/hierarchy
+    const { data: existingLeads, error: fetchErr } = await supabase
+      .from("leads")
+      .select("id, tenant_id, assigned_to, created_by, full_name, phone")
+      .in("id", targetIds);
 
-      const assigneeCheck = await resolveAssigneeProfileId(
-        supabase,
-        tenantId,
-        rawAssigneeInput,
-        profile.id
+    if (fetchErr) {
+      return NextResponse.json({ error: fetchErr.message }, { status: 400 });
+    }
+
+    const authorizedIds = (existingLeads || [])
+      .filter((lead) =>
+        canUserAccessLead(lead, {
+          userId: user.id,
+          role,
+          tenantId,
+          allowedUserIds,
+        })
+      )
+      .map((lead) => lead.id);
+
+    if (authorizedIds.length === 0) {
+      return NextResponse.json(
+        { error: "No authorized leads found to update." },
+        { status: 403 }
       );
-      if (assigneeCheck.error) {
-        return NextResponse.json({ error: assigneeCheck.error }, { status: 400 });
-      }
+    }
 
-      if (
-        assigneeCheck.profileId &&
-        normalizeRole(assigneeCheck.role) === "tenant_admin"
-      ) {
+    const patch = body?.updates && typeof body.updates === "object"
+      ? body.updates
+      : body;
+
+    const updateFields = {};
+    if (patch?.status !== undefined) updateFields.status = patch.status;
+    if (patch?.disposition !== undefined)
+      updateFields.disposition = patch.disposition;
+    if (patch?.notes !== undefined) updateFields.notes = patch.notes;
+    if (patch?.follow_up_at !== undefined)
+      updateFields.follow_up_at = patch.follow_up_at;
+    if (patch?.last_called_at !== undefined)
+      updateFields.last_called_at = patch.last_called_at;
+    if (patch?.company !== undefined) updateFields.company = patch.company;
+    if (patch?.email !== undefined) {
+      const emailCheck = normalizeAndValidateEmail(patch.email);
+      if (!emailCheck.valid) {
         return NextResponse.json(
-          { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+          { error: emailCheck.reason },
           { status: 400 }
         );
       }
-
-      if (
-        assigneeCheck.profileId &&
-        tenantId &&
-        !HIERARCHY_ADMIN_ROLES.has(role) &&
-        !isGlobalStaff
-      ) {
-        const { data: profiles } = await supabase
-          .from("profiles")
-          .select("id, reports_to")
-          .eq("tenant_id", tenantId);
-        const allowedUserIds = getDescendantUserIds(profiles || [], profile.id);
-        if (!allowedUserIds.has(String(assigneeCheck.profileId))) {
-          return NextResponse.json(
-            {
-              error:
-                "You can only distribute leads to yourself or agents mapped under your hierarchy.",
-            },
-            { status: 403 }
-          );
-        }
-      }
-
-      patch.assigned_to = assigneeCheck.profileId;
+      updateFields.email = emailCheck.normalized;
     }
-
-    if ("status" in body) patch.status = body.status;
-    if ("disposition" in body) patch.disposition = body.disposition || null;
-    if ("follow_up_at" in body) patch.follow_up_at = body.follow_up_at || null;
-    if ("last_called_at" in body)
-      patch.last_called_at = body.last_called_at || null;
-    if ("notes" in body) patch.notes = body.notes;
-    if ("name" in body && body.name) patch.name = String(body.name).trim();
-    if ("phone" in body && body.phone) {
-      const phoneCheck = normalizeAndValidatePhone(body.phone);
+    if (patch?.phone !== undefined) {
+      const phoneCheck = normalizeAndValidatePhone(patch.phone);
       if (!phoneCheck.valid) {
-        return NextResponse.json({ error: phoneCheck.reason }, { status: 400 });
+        return NextResponse.json(
+          { error: phoneCheck.reason },
+          { status: 400 }
+        );
       }
-      patch.phone = phoneCheck.normalized;
+      updateFields.phone = phoneCheck.normalized;
     }
-    if ("email" in body)
-      patch.email = body.email ? String(body.email).trim() : null;
-    if ("project_id" in body || "campaign_id" in body) {
-      patch.project_id = body.project_id ?? body.campaign_id ?? null;
+    if (patch?.full_name !== undefined || patch?.name !== undefined) {
+      const nextName = String(patch.full_name ?? patch.name ?? "").trim();
+      const split = splitFullName(nextName);
+      updateFields.full_name = nextName || null;
+      updateFields.name = nextName || null;
+      updateFields.first_name = split.first_name;
+      updateFields.last_name = split.last_name;
     }
-    if ("is_closed" in body) patch.is_closed = Boolean(body.is_closed);
-    if (body?.custom_fields && typeof body.custom_fields === "object") {
-      patch.custom_fields = body.custom_fields;
+    if (patch?.custom_fields && typeof patch.custom_fields === "object") {
+      updateFields.custom_fields = patch.custom_fields;
     }
 
-    if (Object.keys(patch).length === 0) {
+    if (patch?.assigned_to !== undefined) {
+      const nextAssignee = patch.assigned_to
+        ? String(patch.assigned_to).trim()
+        : null;
+      if (
+        nextAssignee &&
+        !isAdminRole(role) &&
+        !isGlobalStaffRole(role) &&
+        allowedUserIds &&
+        !allowedUserIds.includes(nextAssignee)
+      ) {
+        return NextResponse.json(
+          { error: "Cannot assign lead outside your team hierarchy." },
+          { status: 403 }
+        );
+      }
+      updateFields.assigned_to = nextAssignee;
+    }
+
+    if (patch?.project_id !== undefined || patch?.campaign_id !== undefined) {
+      const nextProj =
+        String(patch.project_id ?? patch.campaign_id ?? "").trim() || null;
+      updateFields.project_id = nextProj;
+      updateFields.campaign_id = nextProj;
+    }
+
+    if (Object.keys(updateFields).length === 0) {
       return NextResponse.json(
-        { error: "No valid update fields provided." },
+        { error: "No valid fields provided to update." },
         { status: 400 }
       );
     }
 
-    const updatedRows = [];
-    for (const idChunk of chunkArray(targetIds)) {
-      let query = supabase.from("leads").update(patch).in("id", idChunk);
-      if (tenantId) {
-        query = query.eq("tenant_id", tenantId);
-      }
-      const { data, error } = await query.select("*");
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
-      if (Array.isArray(data)) {
-        updatedRows.push(...data);
-      }
+    const { data: updatedRows, error: updErr } = await supabase
+      .from("leads")
+      .update(updateFields)
+      .in("id", authorizedIds)
+      .select("*");
+
+    if (updErr) {
+      return NextResponse.json({ error: updErr.message }, { status: 400 });
     }
 
-    if (updatedRows.length > 0) {
-      const effectiveTenantId =
-        tenantId || updatedRows[0]?.tenant_id || profile?.tenant_id || null;
-      const updatedCount = updatedRows.length;
-      const sampleNames = updatedRows
-        .slice(0, 3)
-        .map((r) => r?.name || r?.phone || r?.id)
-        .filter(Boolean);
-
-      await recordAdminActivity({
-        supabaseClient: supabase,
-        tenantId: effectiveTenantId,
-        actor: profile,
-        category: "leads",
-        action: "lead_updated",
-        entityType: updatedCount === 1 ? "lead" : "leads",
-        entityId: updatedCount === 1 ? String(updatedRows[0].id) : null,
-        entityName:
-          sampleNames.length > 0
-            ? `${updatedCount} lead(s): ${sampleNames.join(", ")}`
-            : `${updatedCount} lead(s)`,
-        details: {
-          updated_count: updatedCount,
-          updated_fields: Object.keys(patch),
-          lead_ids: updatedRows.slice(0, 20).map((r) => r.id),
-        },
-      });
-    }
-
+    const list = updatedRows || [];
     return NextResponse.json({
       ok: true,
-      updated_count: updatedRows.length,
-      leads: updatedRows,
-      lead: updatedRows.length === 1 ? updatedRows[0] : undefined,
+      lead: list[0] || null,
+      leads: list,
+      updated_count: list.length,
     });
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to update leads." },
+      { error: err?.message || "Failed to update lead." },
       { status: 500 }
     );
   }
@@ -623,112 +629,118 @@ export async function DELETE(req) {
     }
 
     const caller = await getCallerProfile(req, supabase);
-    if (caller?.error) {
+    if (caller?.error || !caller?.profile) {
       return NextResponse.json(
-        { error: caller.error },
-        { status: caller.status || 401 }
+        { error: caller?.error || "Unauthorized" },
+        { status: caller?.status || 401 }
       );
     }
 
-    const { profile } = caller;
+    const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isGlobalStaff = GLOBAL_STAFF_ROLES.has(role);
-
     const { searchParams } = new URL(req.url);
-    let body = {};
-    try {
-      body = await req.json();
-    } catch {
-      body = {};
-    }
-
-    let tenantId = resolveTenantScope(
+    const body = await req.json().catch(() => ({}));
+    const tenantId = resolveTenantScope(
       profile,
-      body?.tenant_id || searchParams.get("tenant_id") || "",
-      isGlobalStaff
+      body?.tenant_id || searchParams.get("tenant_id") || ""
     );
-    const singleId =
-      body?.lead_id ||
-      body?.id ||
-      searchParams.get("lead_id") ||
-      searchParams.get("id") ||
-      "";
-    const targetIds =
-      Array.isArray(body?.lead_ids) && body.lead_ids.length > 0
-        ? body.lead_ids.filter(Boolean)
-        : singleId
-        ? [singleId]
-        : [];
+
+    const rawIds = Array.isArray(body?.lead_ids)
+      ? body.lead_ids
+      : Array.isArray(body?.ids)
+      ? body.ids
+      : body?.id
+      ? [body.id]
+      : searchParams.get("id")
+      ? [searchParams.get("id")]
+      : [];
+
+    const targetIds = Array.from(
+      new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean))
+    );
 
     if (targetIds.length === 0) {
       return NextResponse.json(
-        { error: "lead_id or lead_ids is required." },
+        { error: "Lead id or lead_ids array is required." },
         { status: 400 }
       );
     }
 
-    const toDeleteRows = [];
-    for (const idChunk of chunkArray(targetIds)) {
-      let previewQuery = supabase
-        .from("leads")
-        .select("id, name, phone, project_id, tenant_id")
-        .in("id", idChunk);
-      if (tenantId) {
-        previewQuery = previewQuery.eq("tenant_id", tenantId);
-      }
-      const { data: chunkRows = [], error: previewErr } = await previewQuery;
-      if (previewErr) {
-        return NextResponse.json({ error: previewErr.message }, { status: 400 });
-      }
-      if (Array.isArray(chunkRows)) {
-        toDeleteRows.push(...chunkRows);
+    let allowedUserIds = null;
+    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
+      if (isManagerRole(role)) {
+        const descendants = await getDescendantUserIds(
+          supabase,
+          user.id,
+          tenantId
+        );
+        allowedUserIds = [user.id, ...descendants];
+      } else {
+        allowedUserIds = [user.id];
       }
     }
 
-    if (!tenantId && toDeleteRows[0]?.tenant_id) {
-      tenantId = toDeleteRows[0].tenant_id;
+    const { data: existingLeads, error: fetchErr } = await supabase
+      .from("leads")
+      .select("id, tenant_id, assigned_to, created_by, full_name, phone")
+      .in("id", targetIds);
+
+    if (fetchErr) {
+      return NextResponse.json({ error: fetchErr.message }, { status: 400 });
     }
 
-    for (const idChunk of chunkArray(targetIds)) {
-      let query = supabase.from("leads").delete().in("id", idChunk);
-      if (tenantId) {
-        query = query.eq("tenant_id", tenantId);
-      }
-      const { error } = await query;
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
+    const authorizedLeads = (existingLeads || []).filter((lead) =>
+      canUserAccessLead(lead, {
+        userId: user.id,
+        role,
+        tenantId,
+        allowedUserIds,
+      })
+    );
+
+    const authorizedIds = authorizedLeads.map((l) => l.id);
+    if (authorizedIds.length === 0) {
+      return NextResponse.json(
+        { error: "No authorized leads found to delete." },
+        { status: 403 }
+      );
     }
 
-    const deletedCount =
-      toDeleteRows.length > 0 ? toDeleteRows.length : targetIds.length;
-    const sampleNames = toDeleteRows
-      .slice(0, 3)
-      .map((r) => r?.name || r?.phone || r?.id)
-      .filter(Boolean);
+    const { error: delErr } = await supabase
+      .from("leads")
+      .delete()
+      .in("id", authorizedIds);
 
+    if (delErr) {
+      return NextResponse.json({ error: delErr.message }, { status: 400 });
+    }
+
+    const firstLead = authorizedLeads[0] || null;
     await recordAdminActivity({
       supabaseClient: supabase,
-      tenantId,
+      tenantId: firstLead?.tenant_id || tenantId || null,
       actor: profile,
       category: "leads",
-      action: "leads_deleted",
-      entityType: "leads",
-      entityId: targetIds.length === 1 ? String(targetIds[0]) : null,
+      action: authorizedIds.length > 1 ? "leads_deleted" : "lead_deleted",
+      entityType: "lead",
+      entityId: firstLead?.id || null,
       entityName:
-        sampleNames.length > 0
-          ? `${deletedCount} lead(s): ${sampleNames.join(", ")}`
-          : `${deletedCount} lead(s)`,
+        authorizedIds.length > 1
+          ? `${authorizedIds.length} leads`
+          : firstLead?.full_name || firstLead?.phone || "Lead",
       details: {
-        deleted_count: deletedCount,
-        lead_ids: targetIds.slice(0, 20),
+        deleted_count: authorizedIds.length,
       },
     });
 
-    return NextResponse.json({ ok: true, deleted_count: deletedCount });
+    return NextResponse.json({
+      ok: true,
+      deleted_ids: authorizedIds,
+      deleted_count: authorizedIds.length,
+    });
   } catch (err) {
     return NextResponse.json(
-      { error: err?.message || "Failed to delete leads." },
+      { error: err?.message || "Failed to delete lead." },
       { status: 500 }
     );
   }
