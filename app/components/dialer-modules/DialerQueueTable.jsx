@@ -1,18 +1,13 @@
 "use client";
 
 import { Fragment } from "react";
-import { WhatsAppActionButton } from "@/lib/whatsappHelper";
 import {
   getCustomFields,
   getLeadEmail,
   isOverdueOrDueFollowUp,
   maskPhone,
 } from "./dialerHelpers";
-import {
-  EmailComposerBox,
-  SmsComposerBox,
-  WhatsAppComposerBox,
-} from "./DialerTemplateComposers";
+import { UnifiedChannelComposerBox } from "./DialerTemplateComposers";
 
 export default function DialerQueueTable({
   paginatedQueueLeads = [],
@@ -20,20 +15,52 @@ export default function DialerQueueTable({
   nowTick,
   isAgent = false,
   agentDisplayName = "",
+  whatsappTemplates = [],
   smsTemplates = [],
   emailTemplates = [],
   callFields = [],
   forms = [],
+  activeChannelTarget = null,
   activeSmsTarget = null,
   activeEmailTarget = null,
-  activeWhatsAppTarget = null,
+  onSetActiveChannelTarget,
   onSetActiveSmsTarget,
   onSetActiveEmailTarget,
-  onSetActiveWhatsAppTarget,
-  whatsappTemplates = [],
   onRowDirectCall,
   onNotify,
 }) {
+  function resolveTarget(rowKey, fallbackPhone, fallbackEmail, fallbackName, fallbackHidePhone, fallbackTokens) {
+    if (activeChannelTarget?.key === rowKey) return activeChannelTarget;
+    if (activeSmsTarget?.key === rowKey && activeSmsTarget?.channel === "whatsapp") {
+      return { ...activeSmsTarget, channel: "whatsapp" };
+    }
+    if (activeSmsTarget?.key === rowKey) {
+      return { ...activeSmsTarget, channel: "sms" };
+    }
+    if (activeEmailTarget?.key === rowKey) {
+      return { ...activeEmailTarget, channel: "email" };
+    }
+    return {
+      key: rowKey,
+      channel: "whatsapp",
+      phone: fallbackPhone,
+      email: fallbackEmail,
+      customerName: fallbackName,
+      hidePhone: fallbackHidePhone,
+      mergeTokens: fallbackTokens,
+    };
+  }
+
+  function handleToggleChannel(rowKey, channel, payload) {
+    onSetActiveSmsTarget?.(null);
+    onSetActiveEmailTarget?.(null);
+    onSetActiveChannelTarget?.((prev) =>
+      prev?.key === rowKey && prev?.channel === channel
+        ? null
+        : { ...payload, key: rowKey, channel }
+    );
+  }
+
   return (
     <div
       style={{
@@ -69,6 +96,13 @@ export default function DialerQueueTable({
             const rowKey = `row-${lead.id || idx}`;
             const emailAddr = getLeadEmail(lead);
             const displayName = lead?.name || "Customer";
+            const cf = getCustomFields(lead);
+            const rowWaTemplates =
+              Array.isArray(rowProj?.whatsapp_templates) &&
+              rowProj.whatsapp_templates.length > 0
+                ? rowProj.whatsapp_templates
+                : whatsappTemplates;
+
             const rowTokens = {
               customer_name: displayName,
               customer: displayName,
@@ -80,8 +114,32 @@ export default function DialerQueueTable({
               campaign_name: projName,
               campaign: projName,
               agent_name: agentDisplayName || "Agent",
-              ...getCustomFields(lead),
+              disposition: lead?.disposition || "",
+              secondary_disposition:
+                lead?.secondary_disposition || lead?.sub_disposition || "",
+              follow_up_at: lead?.follow_up_at || "",
+              remark: lead?.notes || "",
+              ...(typeof cf === "object"
+                ? Object.fromEntries(
+                    Object.entries(cf).filter(
+                      ([, v]) => typeof v === "string" || typeof v === "number"
+                    )
+                  )
+                : {}),
             };
+
+            const currentOpen = resolveTarget(
+              rowKey,
+              lead.phone,
+              emailAddr,
+              displayName,
+              rowHidePhone,
+              rowTokens
+            );
+            const isComposerOpen =
+              activeChannelTarget?.key === rowKey ||
+              activeSmsTarget?.key === rowKey ||
+              activeEmailTarget?.key === rowKey;
 
             return (
               <Fragment key={lead.id || idx}>
@@ -160,96 +218,62 @@ export default function DialerQueueTable({
                       </button>
 
                       {lead.phone && (
-                        <WhatsAppActionButton
-                          phone={lead.phone}
-                          lead={lead}
-                          campaign={rowProj}
-                          agentName={agentDisplayName}
-                          disposition={lead.disposition || ""}
-                          secondaryDisposition={
-                            lead.secondary_disposition || lead.sub_disposition || ""
-                          }
-                          followUpAt={lead.follow_up_at || ""}
-                          remark={lead.notes || ""}
-                          templates={rowProj?.whatsapp_templates || []}
-                          callFields={callFields}
-                          forms={forms}
-                          variableDefaults={
-                            rowProj?.whatsapp_variable_defaults || {}
-                          }
-                          hidePhoneNumbers={rowHidePhone}
-                          onNotify={onNotify}
-                          compact
-                        />
-                      )}
-
-                      {lead.phone && (
                         <button
                           type="button"
-                          onClick={() => {
-                            onSetActiveSmsTarget?.(null);
-                            onSetActiveEmailTarget?.(null);
-                            onSetActiveWhatsAppTarget?.((prev) =>
-                              prev?.key === rowKey
-                                ? null
-                                : {
-                                    key: rowKey,
-                                    phone: lead.phone,
-                                    hidePhone: rowHidePhone,
-                                    mergeTokens: rowTokens,
-                                    templates:
-                                      Array.isArray(rowProj?.whatsapp_templates) &&
-                                      rowProj.whatsapp_templates.length > 0
-                                        ? rowProj.whatsapp_templates
-                                        : whatsappTemplates,
-                                  }
-                            );
-                          }}
+                          onClick={() =>
+                            handleToggleChannel(rowKey, "whatsapp", {
+                              phone: lead.phone,
+                              email: emailAddr,
+                              customerName: displayName,
+                              hidePhone: rowHidePhone,
+                              mergeTokens: rowTokens,
+                            })
+                          }
                           style={{
-                            padding: "5px 8px",
+                            padding: "5px 10px",
                             borderRadius: 6,
                             border: "1px solid #86efac",
                             background:
-                              activeWhatsAppTarget?.key === rowKey
-                                ? "#15803d"
+                              isComposerOpen && currentOpen.channel === "whatsapp"
+                                ? "#16a34a"
                                 : "#f0fdf4",
                             color:
-                              activeWhatsAppTarget?.key === rowKey
+                              isComposerOpen && currentOpen.channel === "whatsapp"
                                 ? "#ffffff"
                                 : "#166534",
                             fontWeight: 700,
-                            fontSize: 11.5,
+                            fontSize: 12,
                             cursor: "pointer",
                           }}
                         >
-                          WA Tpl
+                          WhatsApp
                         </button>
                       )}
 
                       {lead.phone && (
                         <button
                           type="button"
-                          onClick={() => {
-                            onSetActiveEmailTarget?.(null);
-                            onSetActiveSmsTarget?.((prev) =>
-                              prev?.key === rowKey
-                                ? null
-                                : {
-                                    key: rowKey,
-                                    phone: lead.phone,
-                                    hidePhone: rowHidePhone,
-                                    mergeTokens: rowTokens,
-                                  }
-                            );
-                          }}
+                          onClick={() =>
+                            handleToggleChannel(rowKey, "sms", {
+                              phone: lead.phone,
+                              email: emailAddr,
+                              customerName: displayName,
+                              hidePhone: rowHidePhone,
+                              mergeTokens: rowTokens,
+                            })
+                          }
                           style={{
                             padding: "5px 10px",
                             borderRadius: 6,
                             border: "1px solid #93c5fd",
                             background:
-                              activeSmsTarget?.key === rowKey ? "#2563eb" : "#eff6ff",
+                              isComposerOpen && currentOpen.channel === "sms"
+                                ? "#2563eb"
+                                : "#eff6ff",
                             color:
-                              activeSmsTarget?.key === rowKey ? "#ffffff" : "#1e40af",
+                              isComposerOpen && currentOpen.channel === "sms"
+                                ? "#ffffff"
+                                : "#1e40af",
                             fontWeight: 700,
                             fontSize: 12,
                             cursor: "pointer",
@@ -261,27 +285,27 @@ export default function DialerQueueTable({
 
                       <button
                         type="button"
-                        onClick={() => {
-                          onSetActiveSmsTarget?.(null);
-                          onSetActiveEmailTarget?.((prev) =>
-                            prev?.key === rowKey
-                              ? null
-                              : {
-                                  key: rowKey,
-                                  email: emailAddr,
-                                  customerName: displayName,
-                                  mergeTokens: rowTokens,
-                                }
-                          );
-                        }}
+                        onClick={() =>
+                          handleToggleChannel(rowKey, "email", {
+                            phone: lead.phone || "",
+                            email: emailAddr,
+                            customerName: displayName,
+                            hidePhone: rowHidePhone,
+                            mergeTokens: rowTokens,
+                          })
+                        }
                         style={{
                           padding: "5px 10px",
                           borderRadius: 6,
                           border: "1px solid #c4b5fd",
                           background:
-                            activeEmailTarget?.key === rowKey ? "#7c3aed" : "#f5f3ff",
+                            isComposerOpen && currentOpen.channel === "email"
+                              ? "#7c3aed"
+                              : "#f5f3ff",
                           color:
-                            activeEmailTarget?.key === rowKey ? "#ffffff" : "#5b21b6",
+                            isComposerOpen && currentOpen.channel === "email"
+                              ? "#ffffff"
+                              : "#5b21b6",
                           fontWeight: 700,
                           fontSize: 12,
                           cursor: "pointer",
@@ -291,35 +315,22 @@ export default function DialerQueueTable({
                       </button>
                     </div>
 
-                    {activeWhatsAppTarget?.key === rowKey && lead.phone && (
-                      <WhatsAppComposerBox
-                        phone={activeWhatsAppTarget.phone}
-                        hidePhone={activeWhatsAppTarget.hidePhone}
-                        templates={activeWhatsAppTarget.templates || whatsappTemplates}
-                        mergeTokens={activeWhatsAppTarget.mergeTokens}
-                        onClose={() => onSetActiveWhatsAppTarget?.(null)}
-                        onNotify={onNotify}
-                      />
-                    )}
-
-                    {activeSmsTarget?.key === rowKey && lead.phone && (
-                      <SmsComposerBox
-                        phone={activeSmsTarget.phone}
-                        hidePhone={activeSmsTarget.hidePhone}
-                        templates={smsTemplates}
-                        mergeTokens={activeSmsTarget.mergeTokens}
-                        onClose={() => onSetActiveSmsTarget?.(null)}
-                        onNotify={onNotify}
-                      />
-                    )}
-
-                    {activeEmailTarget?.key === rowKey && (
-                      <EmailComposerBox
-                        initialEmail={activeEmailTarget.email}
-                        customerName={activeEmailTarget.customerName}
-                        templates={emailTemplates}
-                        mergeTokens={activeEmailTarget.mergeTokens}
-                        onClose={() => onSetActiveEmailTarget?.(null)}
+                    {isComposerOpen && (
+                      <UnifiedChannelComposerBox
+                        channel={currentOpen.channel}
+                        phone={currentOpen.phone}
+                        email={currentOpen.email}
+                        customerName={currentOpen.customerName}
+                        hidePhone={currentOpen.hidePhone}
+                        waTemplates={rowWaTemplates}
+                        smsTemplates={smsTemplates}
+                        emailTemplates={emailTemplates}
+                        mergeTokens={currentOpen.mergeTokens}
+                        onClose={() => {
+                          onSetActiveChannelTarget?.(null);
+                          onSetActiveSmsTarget?.(null);
+                          onSetActiveEmailTarget?.(null);
+                        }}
                         onNotify={onNotify}
                       />
                     )}
