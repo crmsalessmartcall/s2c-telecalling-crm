@@ -307,6 +307,18 @@ export default function GlobalCampaignDefaultsTab({
 
   if (!isSuperAdmin) return null;
 
+  function updateDispositionAtIndex(idx, patch) {
+    setGlobalDispositions((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
+    );
+  }
+
+  function updateFormAtIndex(idx, patch) {
+    setGlobalForms((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
+    );
+  }
+
   function updateCallFieldAtIndex(idx, patch) {
     setGlobalCallFields((prev) =>
       prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
@@ -321,11 +333,7 @@ export default function GlobalCampaignDefaultsTab({
 
   function finishEditingDisposition(idx) {
     const parsedSecondary = parseCommaList(editingDispSecondaryText);
-    setGlobalDispositions((prev) =>
-      prev.map((row, i) =>
-        i === idx ? { ...row, secondary_options: parsedSecondary } : row
-      )
-    );
+    updateDispositionAtIndex(idx, { secondary_options: parsedSecondary });
     setEditingDispIndex(null);
     setEditingDispSecondaryText("");
   }
@@ -338,11 +346,7 @@ export default function GlobalCampaignDefaultsTab({
 
   function finishEditingForm(idx) {
     const parsedLinked = parseCommaList(editingFormReasonsText);
-    setGlobalForms((prev) =>
-      prev.map((row, i) =>
-        i === idx ? { ...row, linked_dispositions: parsedLinked } : row
-      )
-    );
+    updateFormAtIndex(idx, { linked_dispositions: parsedLinked });
     setEditingFormIndex(null);
     setEditingFormReasonsText("");
   }
@@ -563,6 +567,12 @@ export default function GlobalCampaignDefaultsTab({
       ? setGlobalSmsTemplates
       : setGlobalEmailTemplates;
 
+  function updateTemplateAtIndex(idx, patch) {
+    setActiveTemplatesList((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
+    );
+  }
+
   const totalTemplatesCount =
     globalWaTemplates.length +
     globalSmsTemplates.length +
@@ -745,11 +755,7 @@ export default function GlobalCampaignDefaultsTab({
                       <input
                         value={d.name}
                         onChange={(e) =>
-                          setGlobalDispositions((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, name: e.target.value } : row
-                            )
-                          )
+                          updateDispositionAtIndex(idx, { name: e.target.value })
                         }
                         style={{
                           padding: "6px 8px",
@@ -775,13 +781,9 @@ export default function GlobalCampaignDefaultsTab({
                           type="checkbox"
                           checked={Boolean(d.requires_followup)}
                           onChange={(e) =>
-                            setGlobalDispositions((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? { ...row, requires_followup: e.target.checked }
-                                  : row
-                              )
-                            )
+                            updateDispositionAtIndex(idx, {
+                              requires_followup: e.target.checked,
+                            })
                           }
                         />{" "}
                         Requires Follow-Up
@@ -928,7 +930,8 @@ export default function GlobalCampaignDefaultsTab({
                 type="checkbox"
                 checked={newFormCustomerEdit}
                 onChange={(e) => setNewFormCustomerEdit(e.target.checked)}
-              />
+              />{" "}
+              Editable in campaign later
             </label>
             <button
               type="submit"
@@ -982,11 +985,7 @@ export default function GlobalCampaignDefaultsTab({
                       <input
                         value={fm.name}
                         onChange={(e) =>
-                          setGlobalForms((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, name: e.target.value } : row
-                            )
-                          )
+                          updateFormAtIndex(idx, { name: e.target.value })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1010,19 +1009,12 @@ export default function GlobalCampaignDefaultsTab({
                       <input
                         value={firstField.label}
                         onChange={(e) =>
-                          setGlobalForms((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? {
-                                    ...row,
-                                    fields: [
-                                      { ...firstField, label: e.target.value },
-                                      ...(row.fields || []).slice(1),
-                                    ],
-                                  }
-                                : row
-                            )
-                          )
+                          updateFormAtIndex(idx, {
+                            fields: [
+                              { ...firstField, label: e.target.value },
+                              ...(fm.fields || []).slice(1),
+                            ],
+                          })
                         }
                         placeholder="Field label"
                         style={{
@@ -1034,22 +1026,12 @@ export default function GlobalCampaignDefaultsTab({
                       <select
                         value={firstField.field_type || "text"}
                         onChange={(e) =>
-                          setGlobalForms((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? {
-                                    ...row,
-                                    fields: [
-                                      {
-                                        ...firstField,
-                                        field_type: e.target.value,
-                                      },
-                                      ...(row.fields || []).slice(1),
-                                    ],
-                                  }
-                                : row
-                            )
-                          )
+                          updateFormAtIndex(idx, {
+                            fields: [
+                              { ...firstField, field_type: e.target.value },
+                              ...(fm.fields || []).slice(1),
+                            ],
+                          })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1067,23 +1049,18 @@ export default function GlobalCampaignDefaultsTab({
                           type="checkbox"
                           checked={firstField.allow_customer_edit !== false}
                           onChange={(e) =>
-                            setGlobalForms((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? {
-                                      ...row,
-                                      fields: [
-                                        {
-                                          ...firstField,
-                                          allow_customer_edit: e.target.checked,
-                                        },
-                                        ...(row.fields || []).slice(1),
-                                      ],
-                                    }
-                                  : row
-                            )
+                            updateFormAtIndex(idx, {
+                              fields: [
+                                {
+                                  ...firstField,
+                                  allow_customer_edit: e.target.checked,
+                                },
+                                ...(fm.fields || []).slice(1),
+                              ],
+                            })
                           }
-                        />
+                        />{" "}
+                        Editable in campaign later
                       </label>
                       <button
                         type="button"
@@ -1282,8 +1259,8 @@ export default function GlobalCampaignDefaultsTab({
                   type="checkbox"
                   checked={newTplCustomerEdit}
                   onChange={(e) => setNewTplCustomerEdit(e.target.checked)}
-                />
-             
+                />{" "}
+                Editable in campaign later
               </label>
             </div>
 
@@ -1362,11 +1339,7 @@ export default function GlobalCampaignDefaultsTab({
                       <input
                         value={tpl.name}
                         onChange={(e) =>
-                          setActiveTemplatesList((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, name: e.target.value } : row
-                            )
-                          )
+                          updateTemplateAtIndex(idx, { name: e.target.value })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1379,13 +1352,9 @@ export default function GlobalCampaignDefaultsTab({
                           value={tpl.subject || ""}
                           placeholder="Subject"
                           onChange={(e) =>
-                            setActiveTemplatesList((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? { ...row, subject: e.target.value }
-                                  : row
-                              )
-                            )
+                            updateTemplateAtIndex(idx, {
+                              subject: e.target.value,
+                            })
                           }
                           style={{
                             padding: "6px 8px",
@@ -1398,11 +1367,7 @@ export default function GlobalCampaignDefaultsTab({
                         rows={3}
                         value={tpl.body}
                         onChange={(e) =>
-                          setActiveTemplatesList((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, body: e.target.value } : row
-                            )
-                          )
+                          updateTemplateAtIndex(idx, { body: e.target.value })
                         }
                         style={{
                           padding: "6px 8px",
@@ -1415,18 +1380,12 @@ export default function GlobalCampaignDefaultsTab({
                           type="checkbox"
                           checked={tpl.allow_customer_edit !== false}
                           onChange={(e) =>
-                            setActiveTemplatesList((prev) =>
-                              prev.map((row, i) =>
-                                i === idx
-                                  ? {
-                                      ...row,
-                                      allow_customer_edit: e.target.checked,
-                                    }
-                                  : row
-                              )
-                            )
+                            updateTemplateAtIndex(idx, {
+                              allow_customer_edit: e.target.checked,
+                            })
                           }
-                        />
+                        />{" "}
+                        Editable in campaign later
                       </label>
                       <div>
                         <button
@@ -1575,7 +1534,8 @@ export default function GlobalCampaignDefaultsTab({
                 type="checkbox"
                 checked={newCfCustomerEdit}
                 onChange={(e) => setNewCfCustomerEdit(e.target.checked)}
-              />
+              />{" "}
+              Editable in campaign later
             </label>
             <button
               type="submit"
@@ -1674,7 +1634,8 @@ export default function GlobalCampaignDefaultsTab({
                               is_editable: e.target.checked,
                             })
                           }
-                        />
+                        />{" "}
+                        Editable in campaign later
                       </label>
                       <button
                         type="button"
