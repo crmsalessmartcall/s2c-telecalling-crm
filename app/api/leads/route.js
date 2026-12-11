@@ -4,11 +4,13 @@ import { recordAdminActivity } from "@/lib/activityTracker";
 import {
   normalizeAndValidatePhone,
   normalizeAndValidateEmail,
-  splitFullName,
+  splitFullName as importedSplitFullName,
 } from "@/lib/ingestHelpers";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 
 export const dynamic = "force-dynamic";
+
+const MAX_BATCH_SIZE = 500;
 
 const GLOBAL_STAFF_ROLES = new Set([
   "billing",
@@ -17,6 +19,46 @@ const GLOBAL_STAFF_ROLES = new Set([
   "provisioning",
   "platform_ops",
 ]);
+
+function splitFullNameSafe(fullName = "") {
+  if (typeof importedSplitFullName === "function") {
+    return importedSplitFullName(fullName);
+  }
+  const cleaned = String(fullName || "").trim();
+  if (!cleaned) {
+    return { first_name: "", last_name: "" };
+  }
+  const parts = cleaned.split(/\s+/);
+  return {
+    first_name: parts[0] || "",
+    last_name: parts.slice(1).join(" ") || "",
+  };
+}
+
+function isMissingCreatedByError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  const code = String(err?.code || "").toUpperCase();
+  return (
+    msg.includes("created_by") &&
+    (code === "42703" ||
+      code === "PGRST204" ||
+      msg.includes("does not exist") ||
+      msg.includes("schema cache"))
+  );
+}
+
+function stripCreatedBy(payload) {
+  if (Array.isArray(payload)) {
+    return payload.map((row) => {
+      const copy = { ...row };
+      delete copy.created_by;
+      return copy;
+    });
+  }
+  const copy = { ...payload };
+  delete copy.created_by;
+  return copy;
+}
 
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
@@ -84,8 +126,19 @@ async function getDescendantUserIds(supabase, rootUserId, tenantId) {
   return Array.from(descendants);
 }
 
+async function resolveAllowedUserIds(supabase, userId, role, tenantId) {
+  if (isAdminRole(role) || isGlobalStaffRole(role)) {
+    return null;
+  }
+  if (isManagerRole(role)) {
+    const descendants = await getDescendantUserIds(supabase, userId, tenantId);
+    return [userId, ...descendants];
+  }
+  return [userId];
+}
+
 function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
-  const nameSplit = splitFullName(rawLead?.full_name || rawLead?.name || "");
+  const nameSplit = splitFullNameSafe(rawLead?.full_name || rawLead?.name || "");
   const firstName =
     String(rawLead?.first_name ?? nameSplit.first_name ?? "").trim() || null;
   const lastName =
@@ -153,20 +206,56 @@ function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
 function canUserAccessLead(lead, { userId, role, tenantId, allowedUserIds }) {
   if (!lead) return false;
   if (!isSuperAdminRole(role) && !isGlobalStaffRole(role)) {
-    if (tenantId && lead.tenant_id && String(lead.tenant_id) !== String(tenantId)) {
+    if (tenantId && String(lead.tenant_id || "") !== String(tenantId)) {
       return false;
     }
   }
   if (isAdminRole(role) || isGlobalStaffRole(role)) {
     return true;
   }
+  const createdByVal = lead.created_by ?? null;
   if (Array.isArray(allowedUserIds)) {
     return (
       allowedUserIds.includes(lead.assigned_to) ||
-      allowedUserIds.includes(lead.created_by)
+      (createdByVal !== null && allowedUserIds.includes(createdByVal))
     );
   }
-  return lead.assigned_to === userId || lead.created_by === userId;
+  return (
+    lead.assigned_to === userId ||
+    (createdByVal !== null && createdByVal === userId)
+  );
+}
+
+async function fetchExistingLeadsForIds(supabase, targetIds) {
+  const primary = await supabase
+    .from("leads")
+    .select("id, tenant_id, assigned_to, created_by, full_name, phone")
+    .in("id", targetIds);
+
+  if (!primary.error) {
+    return { data: primary.data || [], error: null };
+  }
+
+  if (isMissingCreatedByError(primary.error)) {
+    const fallback = await supabase
+      .from("leads")
+      .select("id, tenant_id, assigned_to, full_name, phone")
+      .in("id", targetIds);
+    return {
+      data: (fallback.data || []).map((row) => ({ ...row, created_by: null })),
+      error: fallback.error,
+    };
+  }
+
+  return { data: null, error: primary.error };
+}
+
+async function safeRecordActivity(entry) {
+  try {
+    await recordAdminActivity(entry);
+  } catch {
+    // Non-blocking audit log guard
+  }
 }
 
 export async function GET(req) {
@@ -205,19 +294,12 @@ export async function GET(req) {
     const rawOffset = searchParams.get("offset");
     const fetchAll = searchParams.get("all") === "1";
 
-    let allowedUserIds = null;
-    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
-      if (isManagerRole(role)) {
-        const descendants = await getDescendantUserIds(
-          supabase,
-          user.id,
-          tenantId
-        );
-        allowedUserIds = [user.id, ...descendants];
-      } else {
-        allowedUserIds = [user.id];
-      }
-    }
+    const allowedUserIds = await resolveAllowedUserIds(
+      supabase,
+      user.id,
+      role,
+      tenantId
+    );
 
     const buildQuery = () => {
       let query = supabase
@@ -244,7 +326,10 @@ export async function GET(req) {
     if (!fetchAll && rawLimit !== null) {
       const limit = Math.min(1000, Math.max(1, Number(rawLimit) || 100));
       const offset = Math.max(0, Number(rawOffset) || 0);
-      const { data, error } = await buildQuery().range(offset, offset + limit - 1);
+      const { data, error } = await buildQuery().range(
+        offset,
+        offset + limit - 1
+      );
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
@@ -312,17 +397,34 @@ export async function POST(req) {
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
     const defaultProjectId = body?.project_id || body?.campaign_id || null;
 
-    const rawItems = Array.isArray(body?.leads)
+    const rawList = Array.isArray(body?.leads)
       ? body.leads
       : Array.isArray(body?.rows)
       ? body.rows
       : [body];
 
+    if (rawList.length > MAX_BATCH_SIZE) {
+      return NextResponse.json(
+        {
+          error: `Batch limit exceeded. Maximum ${MAX_BATCH_SIZE} leads per request.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const allowedUserIds = await resolveAllowedUserIds(
+      supabase,
+      user.id,
+      role,
+      tenantId
+    );
+    const allowedSet = allowedUserIds ? new Set(allowedUserIds) : null;
+
     const validPayloads = [];
     const rejected = [];
 
-    for (let idx = 0; idx < rawItems.length; idx += 1) {
-      const item = rawItems[idx] || {};
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const item = rawList[idx] || {};
       const { payload, phoneCheck, emailCheck } = buildLeadPayload(item, {
         tenantId,
         projectId: defaultProjectId,
@@ -350,14 +452,8 @@ export async function POST(req) {
       }
 
       if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
-        if (isManagerRole(role)) {
-          const descendants = await getDescendantUserIds(
-            supabase,
-            user.id,
-            tenantId
-          );
-          const allowed = new Set([user.id, ...descendants]);
-          if (payload.assigned_to && !allowed.has(payload.assigned_to)) {
+        if (allowedSet) {
+          if (payload.assigned_to && !allowedSet.has(payload.assigned_to)) {
             payload.assigned_to = user.id;
           }
         } else {
@@ -371,8 +467,7 @@ export async function POST(req) {
     if (validPayloads.length === 0) {
       return NextResponse.json(
         {
-          error:
-            rejected[0]?.reason || "No valid leads to create.",
+          error: rejected[0]?.reason || "No valid leads to create.",
           rejected,
           inserted_count: 0,
         },
@@ -380,21 +475,29 @@ export async function POST(req) {
       );
     }
 
-    const { data: insertedRows, error: insErr } = await supabase
+    let insertResult = await supabase
       .from("leads")
       .insert(validPayloads)
       .select("*");
 
+    if (insertResult.error && isMissingCreatedByError(insertResult.error)) {
+      insertResult = await supabase
+        .from("leads")
+        .insert(stripCreatedBy(validPayloads))
+        .select("*");
+    }
+
+    const { data: insertedRows, error: insErr } = insertResult;
     if (insErr) {
       return NextResponse.json({ error: insErr.message }, { status: 400 });
     }
 
     const insertedList = insertedRows || [];
     const firstLead = insertedList[0] || null;
-    const isBulk = rawItems.length > 1 || insertedList.length > 1;
+    const isBulk = rawList.length > 1 || insertedList.length > 1;
     const logTenantId = firstLead?.tenant_id || tenantId || null;
 
-    await recordAdminActivity({
+    await safeRecordActivity({
       supabaseClient: supabase,
       tenantId: logTenantId,
       actor: profile,
@@ -472,25 +575,26 @@ export async function PATCH(req) {
       );
     }
 
-    let allowedUserIds = null;
-    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
-      if (isManagerRole(role)) {
-        const descendants = await getDescendantUserIds(
-          supabase,
-          user.id,
-          tenantId
-        );
-        allowedUserIds = [user.id, ...descendants];
-      } else {
-        allowedUserIds = [user.id];
-      }
+    if (targetIds.length > MAX_BATCH_SIZE) {
+      return NextResponse.json(
+        {
+          error: `Batch limit exceeded. Maximum ${MAX_BATCH_SIZE} leads per request.`,
+        },
+        { status: 400 }
+      );
     }
 
-    // Verify every targeted lead exists and belongs to the caller's tenant/hierarchy
-    const { data: existingLeads, error: fetchErr } = await supabase
-      .from("leads")
-      .select("id, tenant_id, assigned_to, created_by, full_name, phone")
-      .in("id", targetIds);
+    const allowedUserIds = await resolveAllowedUserIds(
+      supabase,
+      user.id,
+      role,
+      tenantId
+    );
+
+    const { data: existingLeads, error: fetchErr } = await fetchExistingLeadsForIds(
+      supabase,
+      targetIds
+    );
 
     if (fetchErr) {
       return NextResponse.json({ error: fetchErr.message }, { status: 400 });
@@ -514,9 +618,8 @@ export async function PATCH(req) {
       );
     }
 
-    const patch = body?.updates && typeof body.updates === "object"
-      ? body.updates
-      : body;
+    const patch =
+      body?.updates && typeof body.updates === "object" ? body.updates : body;
 
     const updateFields = {};
     if (patch?.status !== undefined) updateFields.status = patch.status;
@@ -528,6 +631,7 @@ export async function PATCH(req) {
     if (patch?.last_called_at !== undefined)
       updateFields.last_called_at = patch.last_called_at;
     if (patch?.company !== undefined) updateFields.company = patch.company;
+
     if (patch?.email !== undefined) {
       const emailCheck = normalizeAndValidateEmail(patch.email);
       if (!emailCheck.valid) {
@@ -538,6 +642,7 @@ export async function PATCH(req) {
       }
       updateFields.email = emailCheck.normalized;
     }
+
     if (patch?.phone !== undefined) {
       const phoneCheck = normalizeAndValidatePhone(patch.phone);
       if (!phoneCheck.valid) {
@@ -548,14 +653,16 @@ export async function PATCH(req) {
       }
       updateFields.phone = phoneCheck.normalized;
     }
+
     if (patch?.full_name !== undefined || patch?.name !== undefined) {
       const nextName = String(patch.full_name ?? patch.name ?? "").trim();
-      const split = splitFullName(nextName);
+      const split = splitFullNameSafe(nextName);
       updateFields.full_name = nextName || null;
       updateFields.name = nextName || null;
       updateFields.first_name = split.first_name;
       updateFields.last_name = split.last_name;
     }
+
     if (patch?.custom_fields && typeof patch.custom_fields === "object") {
       updateFields.custom_fields = patch.custom_fields;
     }
@@ -666,24 +773,26 @@ export async function DELETE(req) {
       );
     }
 
-    let allowedUserIds = null;
-    if (!isAdminRole(role) && !isGlobalStaffRole(role)) {
-      if (isManagerRole(role)) {
-        const descendants = await getDescendantUserIds(
-          supabase,
-          user.id,
-          tenantId
-        );
-        allowedUserIds = [user.id, ...descendants];
-      } else {
-        allowedUserIds = [user.id];
-      }
+    if (targetIds.length > MAX_BATCH_SIZE) {
+      return NextResponse.json(
+        {
+          error: `Batch limit exceeded. Maximum ${MAX_BATCH_SIZE} leads per request.`,
+        },
+        { status: 400 }
+      );
     }
 
-    const { data: existingLeads, error: fetchErr } = await supabase
-      .from("leads")
-      .select("id, tenant_id, assigned_to, created_by, full_name, phone")
-      .in("id", targetIds);
+    const allowedUserIds = await resolveAllowedUserIds(
+      supabase,
+      user.id,
+      role,
+      tenantId
+    );
+
+    const { data: existingLeads, error: fetchErr } = await fetchExistingLeadsForIds(
+      supabase,
+      targetIds
+    );
 
     if (fetchErr) {
       return NextResponse.json({ error: fetchErr.message }, { status: 400 });
@@ -716,7 +825,7 @@ export async function DELETE(req) {
     }
 
     const firstLead = authorizedLeads[0] || null;
-    await recordAdminActivity({
+    await safeRecordActivity({
       supabaseClient: supabase,
       tenantId: firstLead?.tenant_id || tenantId || null,
       actor: profile,
