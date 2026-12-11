@@ -8,7 +8,11 @@ import {
   getStatusBadgeStyle,
   maskPhone,
 } from "./dialerHelpers";
-import { EmailComposerBox, SmsComposerBox } from "./DialerTemplateComposers";
+import {
+  EmailComposerBox,
+  SmsComposerBox,
+  WhatsAppComposerBox,
+} from "./DialerTemplateComposers";
 
 export default function DialerActiveCallCard({
   currentLead,
@@ -57,6 +61,9 @@ export default function DialerActiveCallCard({
   activeEmailTarget = null,
   onSetActiveSmsTarget,
   onSetActiveEmailTarget,
+  activeWhatsAppTarget = null,
+  onSetActiveWhatsAppTarget,
+  whatsappTemplates = [],
   onLocalCallClick,
   campaignDispositions = [],
   secondaryDispositionOptions = [],
@@ -83,6 +90,12 @@ export default function DialerActiveCallCard({
   const badge = getStatusBadgeStyle(currentLead?.status || form.status);
   const currentEmail =
     activeMergeTokens?.email || currentLead?.email || "";
+  const effectiveWaTemplates =
+    Array.isArray(whatsappTemplates) && whatsappTemplates.length > 0
+      ? whatsappTemplates
+      : Array.isArray(campaignObjForLead?.whatsapp_templates)
+      ? campaignObjForLead.whatsapp_templates
+      : [];
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
@@ -681,6 +694,46 @@ export default function DialerActiveCallCard({
                     <button
                       type="button"
                       onClick={() => {
+                        onSetActiveSmsTarget?.(null);
+                        onSetActiveEmailTarget?.(null);
+                        onSetActiveWhatsAppTarget?.((prev) =>
+                          prev?.key === "primary"
+                            ? null
+                            : {
+                                key: "primary",
+                                phone: primaryPhoneVal,
+                                hidePhone,
+                                mergeTokens: {
+                                  ...activeMergeTokens,
+                                  phone: primaryPhoneVal,
+                                  mobile: primaryPhoneVal,
+                                  phone_number: primaryPhoneVal,
+                                },
+                              }
+                        );
+                      }}
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: 7,
+                        border: "1px solid #86efac",
+                        background:
+                          activeWhatsAppTarget?.key === "primary"
+                            ? "#15803d"
+                            : "#f0fdf4",
+                        color:
+                          activeWhatsAppTarget?.key === "primary"
+                            ? "#ffffff"
+                            : "#166534",
+                        fontWeight: 700,
+                        fontSize: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      WA Template
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         onSetActiveEmailTarget?.(null);
                         onSetActiveSmsTarget?.((prev) =>
                           prev?.key === "primary"
@@ -776,6 +829,17 @@ export default function DialerActiveCallCard({
               </>
             )}
           </div>
+
+          {activeWhatsAppTarget?.key === "primary" && primaryPhoneVal && (
+            <WhatsAppComposerBox
+              phone={activeWhatsAppTarget.phone}
+              hidePhone={activeWhatsAppTarget.hidePhone}
+              templates={effectiveWaTemplates}
+              mergeTokens={activeWhatsAppTarget.mergeTokens}
+              onClose={() => onSetActiveWhatsAppTarget?.(null)}
+              onNotify={onNotify}
+            />
+          )}
 
           {activeSmsTarget?.key === "primary" && primaryPhoneVal && (
             <SmsComposerBox
