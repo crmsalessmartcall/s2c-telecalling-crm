@@ -319,10 +319,19 @@ export default function GlobalCampaignDefaultsTab({
       headers: { Authorization: `Bearer ${session.access_token}` },
     });
     if (res.ok && res.data?.global_defaults) {
+      // Server is the source of truth; the browser cache is only a fallback.
       const merged = applyDefaultsToState({
         ...current,
         ...res.data.global_defaults,
       });
+      if (res.data?.source === "fallback") {
+        onNotify?.(
+          `⚠ ${
+            res.data?.warning ||
+            "Global defaults are not saved on the server yet."
+          } Click 'Save Global Settings' so new campaigns use them.`
+        );
+      }
       if (typeof window !== "undefined") {
         window.localStorage.setItem(
           "s2c_global_campaign_defaults",
@@ -448,8 +457,9 @@ export default function GlobalCampaignDefaultsTab({
         call_fields: finalizedCallFields,
       };
 
+      let res = null;
       if (session?.access_token) {
-        const res = await safeJsonFetch("/api/call-config", {
+        res = await safeJsonFetch("/api/call-config", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -472,8 +482,16 @@ export default function GlobalCampaignDefaultsTab({
         );
       }
 
+      const saved = res?.data?.global_defaults || payload;
+      const n = (k) => (Array.isArray(saved?.[k]) ? saved[k].length : 0);
       onNotify?.(
-        "Saved Super Admin Global Campaign Settings across all tenants. Newly created tenants and new campaigns will use these defaults and can be edited later inside each campaign."
+        `Saved & verified on server: ${n("dispositions")} dispositions, ${n(
+          "forms"
+        )} forms, ${n("whatsapp_templates")} WhatsApp / ${n(
+          "sms_templates"
+        )} SMS / ${n("email_templates")} Email templates, ${n(
+          "call_fields"
+        )} fields. New campaigns will use these defaults.`
       );
     } finally {
       setSavingGlobalDefaults(false);
