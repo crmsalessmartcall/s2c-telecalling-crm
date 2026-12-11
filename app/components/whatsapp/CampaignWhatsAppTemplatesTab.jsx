@@ -6,8 +6,7 @@ import {
   WhatsAppTemplateVariableConfigurator,
   getAllowedTemplateVariables,
   renderTemplateText,
-} from "@/lib/whatsappHelper";
-
+} from "@/lib/commChannelHelper";
 const EMPTY_FORM = {
   id: null,
   name: "",
