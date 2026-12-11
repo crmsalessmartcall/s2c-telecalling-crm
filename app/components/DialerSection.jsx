@@ -53,6 +53,7 @@ export default function DialerSection({
   const [loadingConfig, setLoadingConfig] = useState(false);
 
   const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+  const [whatsappTemplates, setWhatsappTemplates] = useState([]);
   const [smsTemplates, setSmsTemplates] = useState([]);
   const [emailTemplates, setEmailTemplates] = useState([]);
   const [activeSmsTarget, setActiveSmsTarget] = useState(null);
@@ -408,7 +409,11 @@ export default function DialerSection({
           ? { Authorization: `Bearer ${session.access_token}` }
           : {};
         const qs = params.toString();
-        const [smsRes, emailRes] = await Promise.all([
+        const [waRes, smsRes, emailRes] = await Promise.all([
+          safeJsonFetch(`/api/whatsapp-templates?${qs}`, {
+            cache: "no-store",
+            headers,
+          }).catch(() => null),
           safeJsonFetch(`/api/sms-templates?${qs}`, {
             cache: "no-store",
             headers,
@@ -420,22 +425,29 @@ export default function DialerSection({
         ]);
         if (cancelled) return;
 
-        const smsList =
-          smsRes?.data?.templates ||
-          smsRes?.data?.sms_templates ||
-          smsRes?.data?.data ||
-          [];
-        const emailList =
-          emailRes?.data?.templates ||
-          emailRes?.data?.email_templates ||
-          emailRes?.data?.data ||
-          [];
+        const pickList = (res, key) => {
+          const list =
+            res?.data?.[key] || res?.data?.templates || res?.data?.data || [];
+          return Array.isArray(list) ? list : [];
+        };
+        const isActiveTpl = (t) =>
+          t?.is_active !== false &&
+          String(t?.status || "active").toLowerCase() !== "inactive";
 
-        if (Array.isArray(smsList) && smsList.length > 0) {
-          setSmsTemplates(smsList);
+        // Always replace (even with an empty list) so templates from the
+        // previous campaign never leak into the next one.
+        if (waRes?.ok) {
+          setWhatsappTemplates(
+            pickList(waRes, "whatsapp_templates").filter(isActiveTpl)
+          );
         }
-        if (Array.isArray(emailList) && emailList.length > 0) {
-          setEmailTemplates(emailList);
+        if (smsRes?.ok) {
+          setSmsTemplates(pickList(smsRes, "sms_templates").filter(isActiveTpl));
+        }
+        if (emailRes?.ok) {
+          setEmailTemplates(
+            pickList(emailRes, "email_templates").filter(isActiveTpl)
+          );
         }
       } catch {
         // non-blocking
@@ -1123,6 +1135,7 @@ export default function DialerSection({
         enrichedCurrentLeadForWhatsApp={enrichedCurrentLeadForWhatsApp}
         agentDisplayName={agentDisplayName}
         activeMergeTokens={activeMergeTokens}
+        whatsappTemplates={whatsappTemplates}
         smsTemplates={smsTemplates}
         emailTemplates={emailTemplates}
         callFields={callFields}
@@ -1495,6 +1508,7 @@ export default function DialerSection({
         nowTick={nowTick}
         isAgent={isAgent}
         agentDisplayName={agentDisplayName}
+        whatsappTemplates={whatsappTemplates}
         smsTemplates={smsTemplates}
         emailTemplates={emailTemplates}
         callFields={callFields}
