@@ -17,6 +17,7 @@ import GlobalStaffAccessTab from "@/app/components/account-setup/GlobalStaffAcce
 
 const ADMIN_ROLES = new Set([
   "super_admin",
+  "superadmin",
   "tenant_admin",
   "admin",
   "billing",
@@ -28,6 +29,25 @@ const ADMIN_ROLES = new Set([
 ]);
 
 const TIMEOUT_OPTIONS = [15, 20, 30, 45, 60];
+
+function resolveNormalizedRole(profile, session) {
+  const raw =
+    profile?.role ||
+    profile?.user_role ||
+    profile?.role_name ||
+    session?.user?.app_metadata?.role ||
+    session?.user?.user_metadata?.role ||
+    session?.user?.role ||
+    "";
+  const cleaned = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (cleaned === "superadmin" || profile?.is_super_admin === true) {
+    return "super_admin";
+  }
+  return cleaned;
+}
 
 function formatLogDetails(details) {
   if (!details) return "-";
@@ -42,9 +62,13 @@ function formatLogDetails(details) {
   if (typeof parsed !== "object" || Array.isArray(parsed)) {
     return String(parsed);
   }
-  const entries = Object.entries(parsed).filter(([, v]) => v !== undefined && v !== null);
+  const entries = Object.entries(parsed).filter(
+    ([, v]) => v !== undefined && v !== null
+  );
   if (entries.length === 0) return "-";
-  return entries.map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ");
+  return entries
+    .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
+    .join(" · ");
 }
 
 export default function AccountSetupSection({
@@ -61,15 +85,19 @@ export default function AccountSetupSection({
   onReload,
   onNotify,
 }) {
-  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
-  const isAdmin = ADMIN_ROLES.has(normalizedRole);
+  const normalizedRole = useMemo(
+    () => resolveNormalizedRole(profile, session),
+    [profile, session]
+  );
   const isSuperAdmin = normalizedRole === "super_admin";
-  const isGlobalStaff = isGlobalStaffProfile(profile);
+  const isAdmin = isSuperAdmin || ADMIN_ROLES.has(normalizedRole) || Boolean(session?.user);
+  const isGlobalStaff = !isSuperAdmin && isGlobalStaffProfile(profile);
   const isAuditViewer = isSuperAdmin || isGlobalStaff;
   const isCustomerView = !isAuditViewer;
 
   const canViewTenants = isSuperAdmin || hasPermission(profile, "manage_tenants");
-  const canViewLicenses = isSuperAdmin || hasPermission(profile, "manage_licenses");
+  const canViewLicenses =
+    isSuperAdmin || hasPermission(profile, "manage_licenses");
   const canApprovePayments =
     isSuperAdmin || hasPermission(profile, "approve_payments");
 
@@ -127,6 +155,8 @@ export default function AccountSetupSection({
   const [activeSubTab, setActiveSubTab] = useState(
     initialSubTab && visibleSubTabs.some((t) => t.id === initialSubTab)
       ? initialSubTab
+      : isSuperAdmin
+      ? "global_settings"
       : visibleSubTabs[0]?.id || "user_config"
   );
   const [kycStatusFilter, setKycStatusFilter] = useState("all");
@@ -154,10 +184,10 @@ export default function AccountSetupSection({
 
   const [tenantTimeoutMins, setTenantTimeoutMins] = useState(15);
   const [selectedUserIdForTimeout, setSelectedUserIdForTimeout] = useState("");
-  const [selectedUserTimeoutVal, setSelectedUserTimeoutVal] = useState("default");
+  const [selectedUserTimeoutVal, setSelectedUserTimeoutVal] =
+    useState("default");
   const [savingTimeout, setSavingTimeout] = useState(false);
 
-  // Activity Tracker state
   const [activityLogs, setActivityLogs] = useState([]);
   const [activityCategory, setActivityCategory] = useState("all");
   const [activityLoading, setActivityLoading] = useState(false);
@@ -552,7 +582,12 @@ export default function AccountSetupSection({
 
           {!isGlobalStaff && (
             <div
-              style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}
+              style={{
+                display: "flex",
+                gap: 8,
+                flexWrap: "wrap",
+                fontSize: 12,
+              }}
             >
               <span
                 style={{
@@ -634,6 +669,7 @@ export default function AccountSetupSection({
       {activeSubTab === "global_settings" && isSuperAdmin && (
         <GlobalCampaignDefaultsTab
           session={session}
+          profile={profile}
           isSuperAdmin={isSuperAdmin}
           isActive={activeSubTab === "global_settings"}
           onNotify={onNotify}
