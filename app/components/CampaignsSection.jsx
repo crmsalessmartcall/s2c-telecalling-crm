@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { normalizeChannelTemplateRow } from "@/lib/commChannelHelper";
 import CampaignSettingsTab from "@/app/components/campaign/CampaignSettingsTab";
@@ -198,6 +198,19 @@ export default function CampaignsSection({
   const [localLeadPatches, setLocalLeadPatches] = useState({});
   const [localDeletedLeadIds, setLocalDeletedLeadIds] = useState([]);
 
+  const latestConfigPropsRef = useRef({
+    session,
+    callFields,
+    dispositions,
+    forms,
+  });
+  latestConfigPropsRef.current = {
+    session,
+    callFields,
+    dispositions,
+    forms,
+  };
+
   useEffect(() => {
     setLocalWhatsappTemplates((prev) =>
       mergeByIdPreservingExisting(prev, whatsappTemplates)
@@ -261,112 +274,104 @@ export default function CampaignsSection({
     }));
   }, []);
 
-  const fetchCampaignExistingData = useCallback(
-    async (projectId) => {
-      if (!projectId) return;
-      const token = getAuthToken(session);
-      const headers = token ? { Authorization: `Bearer ${token}` } : {};
-      const qs = `project_id=${encodeURIComponent(projectId)}&campaign_id=${encodeURIComponent(projectId)}`;
+  const fetchCampaignExistingData = useCallback(async (projectId) => {
+    if (!projectId) return;
+    const snap = latestConfigPropsRef.current;
+    const token = getAuthToken(snap.session);
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const qs = `project_id=${encodeURIComponent(projectId)}&campaign_id=${encodeURIComponent(projectId)}`;
 
-      try {
-        const [cfgRes, waRes, smsRes, emailRes] = await Promise.all([
-          safeJsonFetch(`/api/call-config?${qs}`, { headers }),
-          safeJsonFetch(`/api/whatsapp-templates?${qs}`, { headers }),
-          safeJsonFetch(`/api/sms-templates?${qs}`, { headers }),
-          safeJsonFetch(`/api/email-templates?${qs}`, { headers }),
-        ]);
+    try {
+      const [cfgRes, waRes, smsRes, emailRes] = await Promise.all([
+        safeJsonFetch(`/api/call-config?${qs}`, { headers }),
+        safeJsonFetch(`/api/whatsapp-templates?${qs}`, { headers }),
+        safeJsonFetch(`/api/sms-templates?${qs}`, { headers }),
+        safeJsonFetch(`/api/email-templates?${qs}`, { headers }),
+      ]);
 
-        const cfgData = cfgRes?.ok ? cfgRes.data || {} : {};
-        const fetchedFields = Array.isArray(cfgData.call_fields)
-          ? cfgData.call_fields
-          : Array.isArray(cfgData.fields)
-          ? cfgData.fields
-          : [];
-        const fetchedDisps = Array.isArray(cfgData.dispositions)
-          ? cfgData.dispositions
-          : [];
-        const fetchedForms = Array.isArray(cfgData.forms) ? cfgData.forms : [];
+      const cfgData = cfgRes?.ok ? cfgRes.data || {} : {};
+      const fetchedFields = Array.isArray(cfgData.call_fields)
+        ? cfgData.call_fields
+        : Array.isArray(cfgData.fields)
+        ? cfgData.fields
+        : [];
+      const fetchedDisps = Array.isArray(cfgData.dispositions)
+        ? cfgData.dispositions
+        : [];
+      const fetchedForms = Array.isArray(cfgData.forms) ? cfgData.forms : [];
 
-        setCampaignConfigsById((prev) => {
-          const existing = prev[projectId] || {
-            fields: (callFields || []).filter(
-              (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(projectId)
+      setCampaignConfigsById((prev) => {
+        const existing = prev[projectId] || {
+          fields: (snap.callFields || []).filter(
+            (f) => !getItemProjectId(f) || String(getItemProjectId(f)) === String(projectId)
+          ),
+          dispositions: (snap.dispositions || []).filter(
+            (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(projectId)
+          ),
+          forms: (snap.forms || []).filter(
+            (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(projectId)
+          ),
+        };
+        return {
+          ...prev,
+          [projectId]: {
+            fields: mergeByIdPreservingExisting(existing.fields, fetchedFields, projectId),
+            dispositions: mergeByIdPreservingExisting(
+              existing.dispositions,
+              fetchedDisps,
+              projectId
             ),
-            dispositions: (dispositions || []).filter(
-              (d) => !getItemProjectId(d) || String(getItemProjectId(d)) === String(projectId)
-            ),
-            forms: (forms || []).filter(
-              (fm) => !getItemProjectId(fm) || String(getItemProjectId(fm)) === String(projectId)
-            ),
-          };
-          return {
-            ...prev,
-            [projectId]: {
-              fields: mergeByIdPreservingExisting(existing.fields, fetchedFields, projectId),
-              dispositions: mergeByIdPreservingExisting(
-                existing.dispositions,
-                fetchedDisps,
-                projectId
-              ),
-              forms: mergeByIdPreservingExisting(existing.forms, fetchedForms, projectId),
-            },
-          };
-        });
+            forms: mergeByIdPreservingExisting(existing.forms, fetchedForms, projectId),
+          },
+        };
+      });
 
-        const rawWa = [
-          ...(Array.isArray(cfgData.whatsapp_templates) ? cfgData.whatsapp_templates : []),
-          ...(waRes?.ok && Array.isArray(waRes.data?.whatsapp_templates)
-            ? waRes.data.whatsapp_templates
-            : waRes?.ok && Array.isArray(waRes.data?.templates)
-            ? waRes.data.templates
-            : []),
-        ].map((r) => normalizeChannelTemplateRow(r, "whatsapp"));
+      const rawWa = [
+        ...(Array.isArray(cfgData.whatsapp_templates) ? cfgData.whatsapp_templates : []),
+        ...(waRes?.ok && Array.isArray(waRes.data?.whatsapp_templates)
+          ? waRes.data.whatsapp_templates
+          : waRes?.ok && Array.isArray(waRes.data?.templates)
+          ? waRes.data.templates
+          : []),
+      ].map((r) => normalizeChannelTemplateRow(r, "whatsapp"));
 
-        const rawSms = [
-          ...(Array.isArray(cfgData.sms_templates) ? cfgData.sms_templates : []),
-          ...(smsRes?.ok && Array.isArray(smsRes.data?.sms_templates)
-            ? smsRes.data.sms_templates
-            : smsRes?.ok && Array.isArray(smsRes.data?.templates)
-            ? smsRes.data.templates
-            : []),
-        ].map((r) => normalizeChannelTemplateRow(r, "sms"));
+      const rawSms = [
+        ...(Array.isArray(cfgData.sms_templates) ? cfgData.sms_templates : []),
+        ...(smsRes?.ok && Array.isArray(smsRes.data?.sms_templates)
+          ? smsRes.data.sms_templates
+          : smsRes?.ok && Array.isArray(smsRes.data?.templates)
+          ? smsRes.data.templates
+          : []),
+      ].map((r) => normalizeChannelTemplateRow(r, "sms"));
 
-        const rawEmail = [
-          ...(Array.isArray(cfgData.email_templates) ? cfgData.email_templates : []),
-          ...(emailRes?.ok && Array.isArray(emailRes.data?.email_templates)
-            ? emailRes.data.email_templates
-            : emailRes?.ok && Array.isArray(emailRes.data?.templates)
-            ? emailRes.data.templates
-            : []),
-        ].map((r) => normalizeChannelTemplateRow(r, "email"));
+      const rawEmail = [
+        ...(Array.isArray(cfgData.email_templates) ? cfgData.email_templates : []),
+        ...(emailRes?.ok && Array.isArray(emailRes.data?.email_templates)
+          ? emailRes.data.email_templates
+          : emailRes?.ok && Array.isArray(emailRes.data?.templates)
+          ? emailRes.data.templates
+          : []),
+      ].map((r) => normalizeChannelTemplateRow(r, "email"));
 
-        if (rawWa.length > 0) {
-          setLocalWhatsappTemplates((prev) =>
-            mergeByIdPreservingExisting(prev, rawWa, projectId)
-          );
-        }
-        if (rawSms.length > 0) {
-          setLocalSmsTemplates((prev) =>
-            mergeByIdPreservingExisting(prev, rawSms, projectId)
-          );
-        }
-        if (rawEmail.length > 0) {
-          setLocalEmailTemplates((prev) =>
-            mergeByIdPreservingExisting(prev, rawEmail, projectId)
-          );
-        }
-      } catch {
-        // Keep any existing loaded items intact if background refresh fails
+      if (rawWa.length > 0) {
+        setLocalWhatsappTemplates((prev) =>
+          mergeByIdPreservingExisting(prev, rawWa, projectId)
+        );
       }
-    },
-    [session, callFields, dispositions, forms]
-  );
-
-  useEffect(() => {
-    if (isWorkspaceOpen && selectedProjectId) {
-      fetchCampaignExistingData(selectedProjectId);
+      if (rawSms.length > 0) {
+        setLocalSmsTemplates((prev) =>
+          mergeByIdPreservingExisting(prev, rawSms, projectId)
+        );
+      }
+      if (rawEmail.length > 0) {
+        setLocalEmailTemplates((prev) =>
+          mergeByIdPreservingExisting(prev, rawEmail, projectId)
+        );
+      }
+    } catch {
+      // Keep any existing loaded items intact if background refresh fails
     }
-  }, [isWorkspaceOpen, selectedProjectId, fetchCampaignExistingData]);
+  }, []);
 
   useEffect(() => {
     const serverById = new Map();
@@ -1728,3 +1733,6 @@ export default function CampaignsSection({
     </section>
   );
 }
+```[cite: 35]
+
+If `"Loading workspace..."` still lingers after applying this, share the file that renders `"Loading workspace..."` (such as `app/page.js` or your main workspace wrapper) so we can check its initial auth/profile loading state next.
