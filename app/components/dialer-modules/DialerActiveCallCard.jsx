@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import {
   formatDurationClock,
   getLeadFieldValue,
@@ -45,20 +45,10 @@ export default function DialerActiveCallCard({
   leadHistory = [],
   expandedHistoryIds = {},
   onToggleHistoryItem,
-  enrichedCurrentLeadForWhatsApp,
-  agentDisplayName = "",
   activeMergeTokens = {},
   whatsappTemplates = [],
   smsTemplates = [],
   emailTemplates = [],
-  callFields = [],
-  forms = [],
-  activeChannelTarget = null,
-  activeSmsTarget = null,
-  activeEmailTarget = null,
-  onSetActiveChannelTarget,
-  onSetActiveSmsTarget,
-  onSetActiveEmailTarget,
   onLocalCallClick,
   campaignDispositions = [],
   secondaryDispositionOptions = [],
@@ -80,54 +70,29 @@ export default function DialerActiveCallCard({
   onCancelWorkspace,
   onNotify,
 }) {
+  const [openComposer, setOpenComposer] = useState(null);
+
   if (!currentLead) return null;
 
   const badge = getStatusBadgeStyle(currentLead?.status || form.status);
   const currentEmail = activeMergeTokens?.email || currentLead?.email || "";
+  const customerDisplay = leadNameVal || currentLead?.name || "Customer";
   const waTemplates =
     Array.isArray(campaignObjForLead?.whatsapp_templates) &&
     campaignObjForLead.whatsapp_templates.length > 0
       ? campaignObjForLead.whatsapp_templates
       : whatsappTemplates;
 
-  function resolveRowTarget(rowKey, fallbackPhone, fallbackTokens) {
-    if (activeChannelTarget?.key === rowKey) return activeChannelTarget;
-    if (activeSmsTarget?.key === rowKey && activeSmsTarget?.channel === "whatsapp") {
-      return { ...activeSmsTarget, channel: "whatsapp" };
-    }
-    if (activeSmsTarget?.key === rowKey) {
-      return { ...activeSmsTarget, channel: "sms" };
-    }
-    if (activeEmailTarget?.key === rowKey) {
-      return { ...activeEmailTarget, channel: "email" };
-    }
-    return {
-      key: rowKey,
-      channel: "whatsapp",
-      phone: fallbackPhone,
-      email: currentEmail,
-      customerName: leadNameVal || currentLead?.name || "Customer",
-      hidePhone,
-      mergeTokens: fallbackTokens,
-    };
-  }
-
-  function handleToggleRowChannel(rowKey, channel, payload) {
-    onSetActiveSmsTarget?.(null);
-    onSetActiveEmailTarget?.(null);
-    onSetActiveChannelTarget?.((prev) =>
-      prev?.key === rowKey && prev?.channel === channel
+  function toggleRowComposer(targetKey, channel, targetPhone, tokensForRow) {
+    setOpenComposer((prev) =>
+      prev?.targetKey === targetKey && prev?.channel === channel
         ? null
-        : { ...payload, key: rowKey, channel }
+        : { targetKey, channel, phone: targetPhone, mergeTokens: tokensForRow }
     );
   }
 
-  function renderChannelRowButtons(rowKey, targetPhone, tokensForRow, compact = false) {
-    const isRowOpen =
-      activeChannelTarget?.key === rowKey ||
-      activeSmsTarget?.key === rowKey ||
-      activeEmailTarget?.key === rowKey;
-    const currentRowState = resolveRowTarget(rowKey, targetPhone, tokensForRow);
+  function renderChannelButtons(targetKey, targetPhone, tokensForRow, compact = false) {
+    const isThisOpen = openComposer?.targetKey === targetKey;
     const pad = compact ? "5px 10px" : "6px 12px";
     const fontSize = compact ? 12 : 12.5;
 
@@ -137,24 +102,18 @@ export default function DialerActiveCallCard({
           <button
             type="button"
             onClick={() =>
-              handleToggleRowChannel(rowKey, "whatsapp", {
-                phone: targetPhone,
-                email: currentEmail,
-                customerName: leadNameVal || currentLead?.name || "Customer",
-                hidePhone,
-                mergeTokens: tokensForRow,
-              })
+              toggleRowComposer(targetKey, "whatsapp", targetPhone, tokensForRow)
             }
             style={{
               padding: pad,
               borderRadius: 7,
               border: "1px solid #86efac",
               background:
-                isRowOpen && currentRowState.channel === "whatsapp"
+                isThisOpen && openComposer.channel === "whatsapp"
                   ? "#16a34a"
                   : "#f0fdf4",
               color:
-                isRowOpen && currentRowState.channel === "whatsapp"
+                isThisOpen && openComposer.channel === "whatsapp"
                   ? "#ffffff"
                   : "#166534",
               fontWeight: 700,
@@ -170,24 +129,18 @@ export default function DialerActiveCallCard({
           <button
             type="button"
             onClick={() =>
-              handleToggleRowChannel(rowKey, "sms", {
-                phone: targetPhone,
-                email: currentEmail,
-                customerName: leadNameVal || currentLead?.name || "Customer",
-                hidePhone,
-                mergeTokens: tokensForRow,
-              })
+              toggleRowComposer(targetKey, "sms", targetPhone, tokensForRow)
             }
             style={{
               padding: pad,
               borderRadius: 7,
               border: "1px solid #93c5fd",
               background:
-                isRowOpen && currentRowState.channel === "sms"
+                isThisOpen && openComposer.channel === "sms"
                   ? "#2563eb"
                   : "#eff6ff",
               color:
-                isRowOpen && currentRowState.channel === "sms"
+                isThisOpen && openComposer.channel === "sms"
                   ? "#ffffff"
                   : "#1e40af",
               fontWeight: 700,
@@ -202,24 +155,23 @@ export default function DialerActiveCallCard({
         <button
           type="button"
           onClick={() =>
-            handleToggleRowChannel(rowKey, "email", {
-              phone: targetPhone || "",
-              email: currentEmail,
-              customerName: leadNameVal || currentLead?.name || "Customer",
-              hidePhone,
-              mergeTokens: tokensForRow,
-            })
+            toggleRowComposer(
+              targetKey,
+              "email",
+              targetPhone || "",
+              tokensForRow
+            )
           }
           style={{
             padding: pad,
             borderRadius: 7,
             border: "1px solid #c4b5fd",
             background:
-              isRowOpen && currentRowState.channel === "email"
+              isThisOpen && openComposer.channel === "email"
                 ? "#7c3aed"
                 : "#f5f3ff",
             color:
-              isRowOpen && currentRowState.channel === "email"
+              isThisOpen && openComposer.channel === "email"
                 ? "#ffffff"
                 : "#5b21b6",
             fontWeight: 700,
@@ -235,19 +187,12 @@ export default function DialerActiveCallCard({
 
   const primaryTokens = {
     ...activeMergeTokens,
+    customer_name: customerDisplay,
+    first_name: customerDisplay.split(" ")[0] || customerDisplay,
     phone: primaryPhoneVal,
     mobile: primaryPhoneVal,
     phone_number: primaryPhoneVal,
   };
-  const isPrimaryOpen =
-    activeChannelTarget?.key === "primary" ||
-    activeSmsTarget?.key === "primary" ||
-    activeEmailTarget?.key === "primary";
-  const primaryOpenState = resolveRowTarget(
-    "primary",
-    primaryPhoneVal,
-    primaryTokens
-  );
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
@@ -363,7 +308,7 @@ export default function DialerActiveCallCard({
           }}
         >
           <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
-            {leadNameVal || currentLead.name || "Prospect"}
+            {customerDisplay}
           </h3>
 
           <button
@@ -461,7 +406,7 @@ export default function DialerActiveCallCard({
                       flexWrap: "wrap",
                     }}
                   >
-                    <span>{leadNameVal || currentLead.name || "—"}</span>
+                    <span>{customerDisplay || "—"}</span>
                     <button
                       type="button"
                       onClick={() => onSetEditingName?.(true)}
@@ -825,7 +770,7 @@ export default function DialerActiveCallCard({
                   </button>
                 )}
 
-                {renderChannelRowButtons("primary", primaryPhoneVal, primaryTokens, false)}
+                {renderChannelButtons("primary", primaryPhoneVal, primaryTokens, false)}
 
                 {canEditPrimaryPhone && (
                   <button
@@ -848,22 +793,18 @@ export default function DialerActiveCallCard({
             )}
           </div>
 
-          {isPrimaryOpen && (
+          {openComposer?.targetKey === "primary" && (
             <UnifiedChannelComposerBox
-              channel={primaryOpenState.channel}
-              phone={primaryOpenState.phone}
-              email={primaryOpenState.email}
-              customerName={primaryOpenState.customerName}
-              hidePhone={primaryOpenState.hidePhone}
+              channel={openComposer.channel}
+              phone={openComposer.phone}
+              email={currentEmail}
+              customerName={customerDisplay}
+              hidePhone={hidePhone}
               waTemplates={waTemplates}
               smsTemplates={smsTemplates}
               emailTemplates={emailTemplates}
-              mergeTokens={primaryOpenState.mergeTokens}
-              onClose={() => {
-                onSetActiveChannelTarget?.(null);
-                onSetActiveSmsTarget?.(null);
-                onSetActiveEmailTarget?.(null);
-              }}
+              mergeTokens={openComposer.mergeTokens}
+              onClose={() => setOpenComposer(null)}
               onNotify={onNotify}
             />
           )}
@@ -871,16 +812,11 @@ export default function DialerActiveCallCard({
           {extraNumbers.map((altPhone, altIdx) => {
             const altKey = `alt-${altIdx}`;
             const altTokens = {
-              ...activeMergeTokens,
+              ...primaryTokens,
               phone: altPhone,
               mobile: altPhone,
               phone_number: altPhone,
             };
-            const isAltOpen =
-              activeChannelTarget?.key === altKey ||
-              activeSmsTarget?.key === altKey ||
-              activeEmailTarget?.key === altKey;
-            const altOpenState = resolveRowTarget(altKey, altPhone, altTokens);
 
             return (
               <Fragment key={altPhone}>
@@ -911,25 +847,21 @@ export default function DialerActiveCallCard({
                   >
                     Call {hidePhone ? maskPhone(altPhone) : altPhone}
                   </button>
-                  {renderChannelRowButtons(altKey, altPhone, altTokens, true)}
+                  {renderChannelButtons(altKey, altPhone, altTokens, true)}
                 </div>
 
-                {isAltOpen && (
+                {openComposer?.targetKey === altKey && (
                   <UnifiedChannelComposerBox
-                    channel={altOpenState.channel}
-                    phone={altOpenState.phone}
-                    email={altOpenState.email}
-                    customerName={altOpenState.customerName}
-                    hidePhone={altOpenState.hidePhone}
+                    channel={openComposer.channel}
+                    phone={openComposer.phone}
+                    email={currentEmail}
+                    customerName={customerDisplay}
+                    hidePhone={hidePhone}
                     waTemplates={waTemplates}
                     smsTemplates={smsTemplates}
                     emailTemplates={emailTemplates}
-                    mergeTokens={altOpenState.mergeTokens}
-                    onClose={() => {
-                      onSetActiveChannelTarget?.(null);
-                      onSetActiveSmsTarget?.(null);
-                      onSetActiveEmailTarget?.(null);
-                    }}
+                    mergeTokens={openComposer.mergeTokens}
+                    onClose={() => setOpenComposer(null)}
                     onNotify={onNotify}
                   />
                 )}
