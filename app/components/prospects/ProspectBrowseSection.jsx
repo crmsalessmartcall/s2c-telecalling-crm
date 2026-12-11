@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import ProspectFilterDrawer from "./ProspectFilterDrawer";
 import ProspectCallWorkspace from "./ProspectCallWorkspace";
@@ -37,6 +37,30 @@ const stickyThStyle = {
   borderBottom: "2px solid #cbd5e1",
   whiteSpace: "nowrap",
 };
+
+const ALLOCATABLE_ROLES = new Set([
+  "agent",
+  "telecaller",
+  "executive",
+  "supervisor",
+  "team_lead",
+]);
+
+const BASE_CSV_EXCLUDE_KEYS = new Set([
+  "name",
+  "phone",
+  "email",
+  "source",
+  "status",
+  "disposition",
+  "secondary_disposition",
+  "sub_disposition",
+  "follow_up_at",
+  "last_called_at",
+  "amount",
+  "remark",
+  "serial_number",
+]);
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -110,22 +134,37 @@ function isTenantAdminRole(role) {
 }
 
 function canRoleBeAllocatedLeads(role) {
-  const r = String(role || "").toLowerCase();
-  return ["agent", "telecaller", "executive", "supervisor", "team_lead"].includes(r);
+  return ALLOCATABLE_ROLES.has(String(role || "").toLowerCase());
 }
 
 function getStatusBadgeStyle(status) {
   const s = String(status || "new").toLowerCase();
   if (s === "closed") {
-    return { background: "#dcfce7", color: "#166534", border: "1px solid #86efac" };
+    return {
+      background: "#dcfce7",
+      color: "#166534",
+      border: "1px solid #86efac",
+    };
   }
   if (s === "follow_up") {
-    return { background: "#fef3c7", color: "#92400e", border: "1px solid #fcd34d" };
+    return {
+      background: "#fef3c7",
+      color: "#92400e",
+      border: "1px solid #fcd34d",
+    };
   }
   if (s === "contacted") {
-    return { background: "#e0f2fe", color: "#075985", border: "1px solid #7dd3fc" };
+    return {
+      background: "#e0f2fe",
+      color: "#075985",
+      border: "1px solid #7dd3fc",
+    };
   }
-  return { background: "#f1f5f9", color: "#334155", border: "1px solid #cbd5e1" };
+  return {
+    background: "#f1f5f9",
+    color: "#334155",
+    border: "1px solid #cbd5e1",
+  };
 }
 
 function toStartOfDayMs(dateStr) {
@@ -141,8 +180,10 @@ function toEndOfDayMs(dateStr) {
 }
 
 function csvEscape(v) {
-  const s = v === null || v === undefined ? "" : String(v);
-  return `"${s.replace(/"/g, '""')}"`;
+  const raw = v === null || v === undefined ? "" : String(v);
+  // Prevent CSV formula injection in spreadsheet tools
+  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 function downloadFilteredCsv(rows, extraFields = []) {
@@ -160,27 +201,15 @@ function downloadFilteredCsv(rows, extraFields = []) {
     "Remark",
     "Serial Number",
   ];
-  const extraKeys = (extraFields || [])
-    .map((f) => f?.field_key)
-    .filter(
-      (k) =>
-        k &&
-        ![
-          "name",
-          "phone",
-          "email",
-          "source",
-          "status",
-          "disposition",
-          "secondary_disposition",
-          "sub_disposition",
-          "follow_up_at",
-          "last_called_at",
-          "amount",
-          "remark",
-          "serial_number",
-        ].includes(k)
-    );
+  const extraKeys = [];
+  const seenExtra = new Set();
+  for (const f of extraFields || []) {
+    const k = f?.field_key;
+    if (k && !BASE_CSV_EXCLUDE_KEYS.has(k) && !seenExtra.has(k)) {
+      seenExtra.add(k);
+      extraKeys.push(k);
+    }
+  }
   const headers = [...baseHeaders, ...extraKeys];
   const lines = [headers.map(csvEscape).join(",")];
 
@@ -203,7 +232,9 @@ function downloadFilteredCsv(rows, extraFields = []) {
     lines.push(rowVals.map(csvEscape).join(","));
   }
 
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const blob = new Blob([lines.join("\n")], {
+    type: "text/csv;charset=utf-8;",
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -236,9 +267,11 @@ export default function ProspectBrowseSection({
   onReload,
   onNotify,
 }) {
-  const isAgent = profile?.role === "agent";
-  const canCall = !isTenantAdminRole(profile?.role);
-  const canTransfer = !isAgent && !isTenantAdminRole(profile?.role);
+  const normalizedRole = String(profile?.role || "").trim().toLowerCase();
+  const isAgent = normalizedRole === "agent";
+  const isSuperAdmin = normalizedRole === "super_admin";
+  const canCall = !isTenantAdminRole(normalizedRole);
+  const canTransfer = !isAgent && !isTenantAdminRole(normalizedRole);
 
   const [draftFilters, setDraftFilters] = useState(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
@@ -267,10 +300,13 @@ export default function ProspectBrowseSection({
     toLocalDateTimeInputValue(Date.now())
   );
 
+  const fetchedConfigProjectsRef = useRef(new Set());
+  const inFlightConfigProjectsRef = useRef(new Set());
+
   useEffect(() => {
     const timer = setInterval(() => {
       setMinAllowedFollowUpInput(toLocalDateTimeInputValue(Date.now()));
-    }, 10000);
+    }, 30000);
     return () => clearInterval(timer);
   }, []);
 
@@ -296,22 +332,37 @@ export default function ProspectBrowseSection({
       return;
     }
 
+    const projKey = String(activeCallProjectId);
+    if (
+      fetchedConfigProjectsRef.current.has(projKey) ||
+      inFlightConfigProjectsRef.current.has(projKey)
+    ) {
+      return;
+    }
+
+    inFlightConfigProjectsRef.current.add(projKey);
     let cancelled = false;
+
     (async () => {
       try {
         const headers = session?.access_token
           ? { Authorization: `Bearer ${session.access_token}` }
           : {};
-        const query = new URLSearchParams({
-          project_id: String(activeCallProjectId),
-        }).toString();
-        const res = await fetch(`/api/call-config?${query}`, {
-          method: "GET",
-          headers,
-          cache: "no-store",
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!cancelled && res.ok) {
+        const params = new URLSearchParams({ project_id: projKey });
+        if (isSuperAdmin && selectedTenantScope) {
+          params.set("tenant_id", String(selectedTenantScope));
+        }
+        const res = await safeJsonFetch(
+          `/api/call-config?${params.toString()}`,
+          {
+            method: "GET",
+            headers,
+            cache: "no-store",
+          }
+        );
+        if (cancelled) return;
+        if (res.ok) {
+          const data = res.data || {};
           const dispList = Array.isArray(data?.dispositions)
             ? data.dispositions
             : Array.isArray(data?.data?.dispositions)
@@ -329,6 +380,7 @@ export default function ProspectBrowseSection({
             : Array.isArray(data?.fields)
             ? data.fields
             : [];
+          fetchedConfigProjectsRef.current.add(projKey);
           setLeadCampaignDispositions(dispList);
           setLeadCampaignForms(formList);
           setLeadCampaignCallFields(cfList);
@@ -339,13 +391,20 @@ export default function ProspectBrowseSection({
           setLeadCampaignForms([]);
           setLeadCampaignCallFields([]);
         }
+      } finally {
+        inFlightConfigProjectsRef.current.delete(projKey);
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [activeCallProjectId, session?.access_token]);
+  }, [
+    activeCallProjectId,
+    session?.access_token,
+    isSuperAdmin,
+    selectedTenantScope,
+  ]);
 
   const effectiveDispositions = useMemo(() => {
     if (
@@ -470,37 +529,54 @@ export default function ProspectBrowseSection({
   }, [appliedFilters]);
 
   const filteredLeads = useMemo(() => {
+    const searchNeedle = appliedFilters.search.trim().toLowerCase();
+    const contactNeedle = appliedFilters.contact.trim().toLowerCase();
+    const sourceNeedle = appliedFilters.source.trim().toLowerCase();
+    const otherNeedle =
+      appliedFilters.otherKey && appliedFilters.otherValue.trim()
+        ? appliedFilters.otherValue.trim().toLowerCase()
+        : "";
+    const createdStart = toStartOfDayMs(appliedFilters.createdFrom);
+    const createdEnd = toEndOfDayMs(appliedFilters.createdTo);
+    const calledStart = toStartOfDayMs(appliedFilters.lastCalledFrom);
+    const calledEnd = toEndOfDayMs(appliedFilters.lastCalledTo);
+    const dueDateFilter = appliedFilters.dueDate || "";
+
     return (leads || []).filter((lead) => {
+      if (!lead || lead.is_deleted) return false;
       if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
         return false;
       }
-      if (lead.is_deleted) return false;
       if (
         appliedFilters.project_id &&
         lead.project_id !== appliedFilters.project_id
       ) {
         return false;
       }
-      if (appliedFilters.search.trim()) {
-        const q = appliedFilters.search.trim().toLowerCase();
-        const nameMatch = String(lead.name || "").toLowerCase().includes(q);
-        const phoneMatch = String(lead.phone || "").toLowerCase().includes(q);
-        const emailMatch = String(lead.email || "").toLowerCase().includes(q);
+      if (searchNeedle) {
+        const nameMatch = String(lead.name || "")
+          .toLowerCase()
+          .includes(searchNeedle);
+        const phoneMatch = String(lead.phone || "")
+          .toLowerCase()
+          .includes(searchNeedle);
+        const emailMatch = String(lead.email || "")
+          .toLowerCase()
+          .includes(searchNeedle);
         const serialMatch = String(getLeadFieldValue(lead, "serial_number"))
           .toLowerCase()
-          .includes(q);
+          .includes(searchNeedle);
         if (!nameMatch && !phoneMatch && !emailMatch && !serialMatch) return false;
       }
-      if (appliedFilters.contact.trim()) {
-        const c = appliedFilters.contact.trim().toLowerCase();
+      if (contactNeedle) {
         const hit =
-          String(lead.phone || "").toLowerCase().includes(c) ||
-          String(lead.email || "").toLowerCase().includes(c);
+          String(lead.phone || "").toLowerCase().includes(contactNeedle) ||
+          String(lead.email || "").toLowerCase().includes(contactNeedle);
         if (!hit) return false;
       }
-      if (appliedFilters.source.trim()) {
-        const s = appliedFilters.source.trim().toLowerCase();
-        if (!String(lead.source || "").toLowerCase().includes(s)) return false;
+      if (sourceNeedle) {
+        if (!String(lead.source || "").toLowerCase().includes(sourceNeedle))
+          return false;
       }
       if (appliedFilters.assignee !== "all") {
         if (appliedFilters.assignee === "__unassigned__" && lead.assigned_to) {
@@ -543,21 +619,17 @@ export default function ProspectBrowseSection({
           return false;
         }
       }
-      if (appliedFilters.dueDate) {
+      if (dueDateFilter) {
         if (!lead.follow_up_at) return false;
         const fuDate = new Date(lead.follow_up_at).toISOString().slice(0, 10);
-        if (fuDate !== appliedFilters.dueDate) return false;
+        if (fuDate !== dueDateFilter) return false;
       }
-      const createdStart = toStartOfDayMs(appliedFilters.createdFrom);
-      const createdEnd = toEndOfDayMs(appliedFilters.createdTo);
       if (createdStart !== null || createdEnd !== null) {
         const cMs = lead.created_at ? new Date(lead.created_at).getTime() : NaN;
         if (Number.isNaN(cMs)) return false;
         if (createdStart !== null && cMs < createdStart) return false;
         if (createdEnd !== null && cMs > createdEnd) return false;
       }
-      const calledStart = toStartOfDayMs(appliedFilters.lastCalledFrom);
-      const calledEnd = toEndOfDayMs(appliedFilters.lastCalledTo);
       if (calledStart !== null || calledEnd !== null) {
         const lcMs = lead.last_called_at
           ? new Date(lead.last_called_at).getTime()
@@ -572,10 +644,9 @@ export default function ProspectBrowseSection({
       if (appliedFilters.onlyFollowUps && !hasFollowUp && st !== "follow_up") {
         return false;
       }
-      if (appliedFilters.otherKey && appliedFilters.otherValue.trim()) {
-        const needle = appliedFilters.otherValue.trim().toLowerCase();
+      if (otherNeedle) {
         const val = getLeadFieldValue(lead, appliedFilters.otherKey);
-        if (!String(val).toLowerCase().includes(needle)) return false;
+        if (!String(val).toLowerCase().includes(otherNeedle)) return false;
       }
       return true;
     });
@@ -584,7 +655,10 @@ export default function ProspectBrowseSection({
   const effectiveLimit = showAllRows
     ? Math.max(1, filteredLeads.length)
     : Number(pageSize) || 10;
-  const totalPages = Math.max(1, Math.ceil(filteredLeads.length / effectiveLimit));
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredLeads.length / effectiveLimit)
+  );
 
   useEffect(() => {
     if (currentPage > totalPages) {
@@ -598,25 +672,29 @@ export default function ProspectBrowseSection({
     return filteredLeads.slice(start, start + effectiveLimit);
   }, [filteredLeads, showAllRows, currentPage, effectiveLimit]);
 
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const visibleIdSet = useMemo(
     () => new Set(visibleLeads.map((l) => l.id)),
     [visibleLeads]
   );
   const allVisibleSelected =
     visibleLeads.length > 0 &&
-    visibleLeads.every((l) => selectedIds.includes(l.id));
+    visibleLeads.every((l) => selectedIdSet.has(l.id));
 
   const hasSelection = selectedIds.length > 0;
   const isDeleteBulk = bulkAction === "delete";
 
-  function handleOpenCallWorkspace(lead) {
-    if (!lead || !canCall) return;
-    setEditingLead(null);
-    setCallingLeadId(lead.id);
-    if (typeof onStartProspectCall === "function") {
-      onStartProspectCall(lead);
-    }
-  }
+  const handleOpenCallWorkspace = useCallback(
+    (lead) => {
+      if (!lead || !canCall) return;
+      setEditingLead(null);
+      setCallingLeadId(lead.id);
+      if (typeof onStartProspectCall === "function") {
+        onStartProspectCall(lead);
+      }
+    },
+    [canCall, onStartProspectCall]
+  );
 
   function handleApplyFilters(e) {
     e?.preventDefault?.();
@@ -663,7 +741,7 @@ export default function ProspectBrowseSection({
       body: JSON.stringify({
         lead_ids: selectedIds,
         ...patchBody,
-        ...(profile?.role === "super_admin" && selectedTenantScope
+        ...(isSuperAdmin && selectedTenantScope
           ? { tenant_id: selectedTenantScope }
           : {}),
       }),
@@ -682,7 +760,7 @@ export default function ProspectBrowseSection({
       },
       body: JSON.stringify({
         lead_ids: idsToDelete,
-        ...(profile?.role === "super_admin" && selectedTenantScope
+        ...(isSuperAdmin && selectedTenantScope
           ? { tenant_id: selectedTenantScope }
           : {}),
       }),
@@ -690,9 +768,9 @@ export default function ProspectBrowseSection({
     if (res.ok) return res;
 
     for (const id of idsToDelete) {
-      const params = new URLSearchParams({ id });
-      if (profile?.role === "super_admin" && selectedTenantScope) {
-        params.set("tenant_id", selectedTenantScope);
+      const params = new URLSearchParams({ id: String(id) });
+      if (isSuperAdmin && selectedTenantScope) {
+        params.set("tenant_id", String(selectedTenantScope));
       }
       await safeJsonFetch(`/api/leads?${params.toString()}`, {
         method: "DELETE",
@@ -704,6 +782,7 @@ export default function ProspectBrowseSection({
 
   async function handleExecuteBulkAction(e) {
     e.preventDefault();
+    if (bulkSubmitting) return;
     if (selectedIds.length === 0) {
       onNotify?.("Select at least one prospect checkbox first.");
       return;
@@ -728,26 +807,31 @@ export default function ProspectBrowseSection({
             assigned_to: bulkAssigneeId || null,
           });
           if (!res.ok) {
-            onNotify?.(res.data?.error || "Failed to assign selected prospects.");
+            onNotify?.(
+              res.data?.error || "Failed to assign selected prospects."
+            );
             return;
           }
           onPatchLeads?.(selectedIds, { assigned_to: bulkAssigneeId || null });
         }
-        onNotify?.(`Updated assignment for ${selectedIds.length} prospect(s).`);
+        onNotify?.(
+          `Updated assignment for ${selectedIds.length} prospect(s).`
+        );
       } else if (bulkAction === "disposition") {
         if (!bulkDisposition) {
           onNotify?.("Choose a disposition before applying.");
           return;
         }
+        const nextStatus =
+          String(bulkDisposition).trim().toLowerCase() === "close"
+            ? "closed"
+            : "contacted";
         if (onBulkUpdateDisposition) {
           await onBulkUpdateDisposition(selectedIds, bulkDisposition);
         } else {
           const res = await runBulkPatchApi({
             disposition: bulkDisposition,
-            status:
-              String(bulkDisposition).trim().toLowerCase() === "close"
-                ? "closed"
-                : "contacted",
+            status: nextStatus,
           });
           if (!res.ok) {
             onNotify?.(res.data?.error || "Failed to update disposition.");
@@ -755,10 +839,7 @@ export default function ProspectBrowseSection({
           }
           onPatchLeads?.(selectedIds, {
             disposition: bulkDisposition,
-            status:
-              String(bulkDisposition).trim().toLowerCase() === "close"
-                ? "closed"
-                : "contacted",
+            status: nextStatus,
           });
         }
         onNotify?.(
@@ -778,7 +859,9 @@ export default function ProspectBrowseSection({
         } else {
           const res = await runBulkDeleteApi(selectedIds);
           if (!res.ok) {
-            onNotify?.(res.data?.error || "Failed to delete selected prospects.");
+            onNotify?.(
+              res.data?.error || "Failed to delete selected prospects."
+            );
             return;
           }
           onDeleteLeads?.(selectedIds);
@@ -874,7 +957,9 @@ export default function ProspectBrowseSection({
             flexWrap: "wrap",
           }}
         >
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
+          <h3
+            style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}
+          >
             Prospects Browse
           </h3>
           <span
@@ -899,7 +984,9 @@ export default function ProspectBrowseSection({
             style={{
               padding: "7px 13px",
               borderRadius: 7,
-              border: filterDrawerOpen ? "1px solid #2563eb" : "1px solid #cbd5e1",
+              border: filterDrawerOpen
+                ? "1px solid #2563eb"
+                : "1px solid #cbd5e1",
               background: filterDrawerOpen ? "#eff6ff" : "#f8fafc",
               color: filterDrawerOpen ? "#1d4ed8" : "#0f172a",
               fontWeight: 700,
@@ -977,13 +1064,22 @@ export default function ProspectBrowseSection({
           Displaying <strong>{visibleLeads.length}</strong> of{" "}
           <strong>{filteredLeads.length}</strong> prospect(s)
           {!isAgent && hasSelection && (
-            <span style={{ marginLeft: 10, color: "#1d4ed8", fontWeight: 700 }}>
+            <span
+              style={{ marginLeft: 10, color: "#1d4ed8", fontWeight: 700 }}
+            >
               · {selectedIds.length} selected
             </span>
           )}
         </div>
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            alignItems: "center",
+            flexWrap: "wrap",
+          }}
+        >
           <button
             type="button"
             onClick={() => {
@@ -1097,7 +1193,7 @@ export default function ProspectBrowseSection({
                 getLeadFieldValue(lead, "remark") || lead.notes;
               const serialVal = getLeadFieldValue(lead, "serial_number");
               const secDispVal = getSecondaryDisposition(lead);
-              const isSelected = selectedIds.includes(lead.id);
+              const isSelected = selectedIdSet.has(lead.id);
               const badgeStyle = getStatusBadgeStyle(lead.status);
               const followUpLabel = formatFollowUpLabel(lead);
 
@@ -1120,9 +1216,17 @@ export default function ProspectBrowseSection({
                     </td>
                   )}
                   <td>
-                    <strong style={{ color: "#0f172a" }}>{lead.name || "—"}</strong>
+                    <strong style={{ color: "#0f172a" }}>
+                      {lead.name || "—"}
+                    </strong>
                     {lead.email && (
-                      <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "#64748b",
+                          marginTop: 1,
+                        }}
+                      >
                         {lead.email}
                       </div>
                     )}
@@ -1146,7 +1250,9 @@ export default function ProspectBrowseSection({
                   </td>
                   <td>{amountVal !== "" ? String(amountVal) : "—"}</td>
                   <td>{remarkVal ? String(remarkVal) : "—"}</td>
-                  <td>{serialVal ? <code>{String(serialVal)}</code> : "—"}</td>
+                  <td>
+                    {serialVal ? <code>{String(serialVal)}</code> : "—"}
+                  </td>
                   <td>
                     {assignee ? (
                       <span>
@@ -1246,7 +1352,11 @@ export default function ProspectBrowseSection({
               <tr>
                 <td
                   colSpan={isAgent ? "9" : "10"}
-                  style={{ color: "#64748b", padding: 18, textAlign: "center" }}
+                  style={{
+                    color: "#64748b",
+                    padding: 18,
+                    textAlign: "center",
+                  }}
                 >
                   {isAgent
                     ? "No prospects are currently allocated to you in this campaign."
@@ -1369,7 +1479,8 @@ export default function ProspectBrowseSection({
                 <option value="">-- Unassign --</option>
                 {allocationUsers.map((u) => (
                   <option key={u.id} value={u.id}>
-                    {u.full_name || u.email} {u.user_id ? `(${u.user_id})` : ""}
+                    {u.full_name || u.email}{" "}
+                    {u.user_id ? `(${u.user_id})` : ""}
                   </option>
                 ))}
               </select>
@@ -1419,7 +1530,8 @@ export default function ProspectBrowseSection({
               canTransfer &&
               allocationUsers.length === 0 && (
                 <span style={{ fontSize: 12, color: "#b45309" }}>
-                  Add users in the <strong>Members</strong> tab first to allocate leads.
+                  Add users in the <strong>Members</strong> tab first to
+                  allocate leads.
                 </span>
               )}
           </div>
@@ -1430,7 +1542,9 @@ export default function ProspectBrowseSection({
             style={{
               padding: "7px 15px",
               borderRadius: 7,
-              border: isDeleteBulk ? "1px solid #b91c1c" : "1px solid #1d4ed8",
+              border: isDeleteBulk
+                ? "1px solid #b91c1c"
+                : "1px solid #1d4ed8",
               background: isDeleteBulk ? "#dc2626" : "#2563eb",
               color: "#ffffff",
               fontWeight: 700,
