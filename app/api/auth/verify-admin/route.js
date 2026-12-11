@@ -6,6 +6,13 @@ export const dynamic = "force-dynamic";
 export async function POST(req) {
   try {
     const supabase = getServiceSupabase();
+    if (!supabase) {
+      return NextResponse.json(
+        { error: "Supabase server client not configured." },
+        { status: 500 }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const email = String(body.email || "").trim().toLowerCase();
 
@@ -20,7 +27,10 @@ export async function POST(req) {
       .maybeSingle();
 
     if (profErr || !profile) {
-      return NextResponse.json({ error: "Account not found." }, { status: 404 });
+      return NextResponse.json(
+        { verified: false, error: "Unable to verify email status." },
+        { status: 400 }
+      );
     }
 
     const { data: authUserRes, error: getUserErr } =
@@ -28,7 +38,7 @@ export async function POST(req) {
 
     if (getUserErr || !authUserRes?.user) {
       return NextResponse.json(
-        { error: "Unable to check email verification status." },
+        { verified: false, error: "Unable to check email verification status." },
         { status: 400 }
       );
     }
@@ -45,7 +55,13 @@ export async function POST(req) {
       );
     }
 
-    if (!profile.is_active) {
+    const meta =
+      authUser.user_metadata && typeof authUser.user_metadata === "object"
+        ? authUser.user_metadata
+        : {};
+    const isPendingTrialProvisioning = Boolean(meta.pending_tenant_provisioning);
+
+    if (!profile.is_active && isPendingTrialProvisioning) {
       const { error: updErr } = await supabase
         .from("profiles")
         .update({ is_active: true })
@@ -54,11 +70,20 @@ export async function POST(req) {
       if (updErr) {
         return NextResponse.json({ error: updErr.message }, { status: 400 });
       }
+
+      const cleanedMetadata = { ...meta };
+      delete cleanedMetadata.pending_tenant_provisioning;
+      await supabase.auth.admin
+        .updateUserById(profile.id, { user_metadata: cleanedMetadata })
+        .catch(() => null);
     }
 
     return NextResponse.json({
       verified: true,
-      message: "Official email verified! Your 5-seat, 15-day trial workspace is now active.",
+      message:
+        !profile.is_active && isPendingTrialProvisioning
+          ? "Official email verified! Your trial workspace is now active."
+          : "Email verification status confirmed.",
     });
   } catch (err) {
     return NextResponse.json(
