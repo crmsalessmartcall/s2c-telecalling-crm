@@ -1,6 +1,6 @@
 "use client";
- 
-import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import ActiveCallingWorkspace from "./pending-calls/ActiveCallingWorkspace";
 import PendingCallsQueueTable from "./pending-calls/PendingCallsQueueTable";
@@ -24,6 +24,20 @@ import {
 } from "./pending-calls/queueSelectors";
 import { triggerTelephoneDialer } from "./pending-calls/templateMerge";
 
+const PHONE_EDIT_ROLES = new Set([
+  "supervisor",
+  "sv",
+  "team_leader",
+  "team_lead",
+  "tl",
+]);
+
+function sanitizePhoneInput(rawPhone) {
+  return String(rawPhone || "")
+    .replace(/[^\d+\s()-]/g, "")
+    .trim();
+}
+
 export default function CampaignPendingCallsTab({
   session,
   profile,
@@ -43,15 +57,12 @@ export default function CampaignPendingCallsTab({
   onPatchLeads,
 }) {
   const roleStr = profile?.role || (isAgent ? "agent" : "");
+  const normalizedRole = String(roleStr || "").trim().toLowerCase();
   const canCall = useMemo(() => canRoleMakePendingCalls(roleStr), [roleStr]);
   const isManagerRole = useMemo(() => isManagerLikeRole(roleStr), [roleStr]);
 
   const canEditPrimaryPhone =
-    isManagerRole &&
-    !hidePhoneNumbers &&
-    ["supervisor", "sv", "team_leader", "team_lead", "tl"].includes(
-      String(roleStr || "").toLowerCase()
-    );
+    isManagerRole && !hidePhoneNumbers && PHONE_EDIT_ROLES.has(normalizedRole);
 
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [queueFilter, setQueueFilter] = useState("all");
@@ -93,22 +104,26 @@ export default function CampaignPendingCallsTab({
   const [validationError, setValidationError] = useState("");
   const [savingCall, setSavingCall] = useState(false);
 
+  const savingCallRef = useRef(false);
+
   useEffect(() => {
-    const timer = setInterval(() => setNowTick(Date.now()), 5000);
+    if (!callingActive) return;
+    const timer = setInterval(() => setNowTick(Date.now()), 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [callingActive]);
 
   const targetProjectId = campaign?.id || "";
   const effectiveTenantId =
     selectedTenantScope || campaign?.tenant_id || profile?.tenant_id || "";
+  const authToken = session?.access_token || "";
 
   useEffect(() => {
     if (!targetProjectId && !effectiveTenantId) return;
     let cancelled = false;
     (async () => {
       try {
-        const headers = session?.access_token
-          ? { Authorization: `Bearer ${session.access_token}` }
+        const headers = authToken
+          ? { Authorization: `Bearer ${authToken}` }
           : {};
         const params = new URLSearchParams();
         if (targetProjectId) {
@@ -151,10 +166,9 @@ export default function CampaignPendingCallsTab({
           emailRes?.data?.data ||
           [];
 
-        if (Array.isArray(waItems) && waItems.length > 0) setWaTemplateList(waItems);
-        if (Array.isArray(smsItems) && smsItems.length > 0)
-          setSmsTemplateList(smsItems);
-        if (Array.isArray(emailItems) && emailItems.length > 0)
+        if (waRes?.ok && Array.isArray(waItems)) setWaTemplateList(waItems);
+        if (smsRes?.ok && Array.isArray(smsItems)) setSmsTemplateList(smsItems);
+        if (emailRes?.ok && Array.isArray(emailItems))
           setEmailTemplateList(emailItems);
       } catch {
         // non-blocking
@@ -163,12 +177,18 @@ export default function CampaignPendingCallsTab({
     return () => {
       cancelled = true;
     };
-  }, [targetProjectId, effectiveTenantId, session?.access_token]);
+  }, [targetProjectId, effectiveTenantId, authToken]);
 
-  const minAllowedFollowUpInput = useMemo(
-    () => toLocalDateTimeInputValue(nowTick),
-    [nowTick]
+  const [minAllowedFollowUpInput, setMinAllowedFollowUpInput] = useState(() =>
+    toLocalDateTimeInputValue(Date.now())
   );
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setMinAllowedFollowUpInput(toLocalDateTimeInputValue(Date.now()));
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
   const userById = useMemo(() => {
     const map = {};
@@ -230,8 +250,11 @@ export default function CampaignPendingCallsTab({
 
       if (isFollowUpLead(l)) {
         followUps += 1;
-        if (l.follow_up_at && new Date(l.follow_up_at).getTime() <= nowTick) {
-          overdue += 1;
+        if (l.follow_up_at) {
+          const fuMs = new Date(l.follow_up_at).getTime();
+          if (!Number.isNaN(fuMs) && fuMs <= nowTick) {
+            overdue += 1;
+          }
         }
       } else if (isFreshUnattendedLead(l)) {
         fresh += 1;
@@ -250,17 +273,18 @@ export default function CampaignPendingCallsTab({
 
   const filteredPendingLeads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const activeCfEntries = Object.entries(customFieldFilters).filter(
-      ([, v]) => String(v || "").trim() !== ""
-    );
+    const dispFilterLower = selectedDispositionFilter.toLowerCase();
+    const activeCfEntries = Object.entries(customFieldFilters)
+      .filter(([, v]) => String(v || "").trim() !== "")
+      .map(([k, v]) => [k, String(v).trim().toLowerCase()]);
 
     const list = allPendingLeads.filter((lead) => {
       if (queueFilter === "follow_up" && !isFollowUpLead(lead)) return false;
       if (queueFilter === "fresh" && !isFreshUnattendedLead(lead)) return false;
       if (queueFilter === "overdue") {
-        if (!lead.follow_up_at || new Date(lead.follow_up_at).getTime() > nowTick) {
-          return false;
-        }
+        if (!lead.follow_up_at) return false;
+        const fuMs = new Date(lead.follow_up_at).getTime();
+        if (Number.isNaN(fuMs) || fuMs > nowTick) return false;
       }
       if (selectedDispositionFilter !== "all") {
         if (
@@ -271,8 +295,7 @@ export default function CampaignPendingCallsTab({
         }
         if (
           selectedDispositionFilter !== "__none__" &&
-          String(lead.disposition || "").toLowerCase() !==
-            selectedDispositionFilter.toLowerCase()
+          String(lead.disposition || "").toLowerCase() !== dispFilterLower
         ) {
           return false;
         }
@@ -282,16 +305,12 @@ export default function CampaignPendingCallsTab({
       }
       if (activeCfEntries.length > 0) {
         const cf = getCustomFields(lead);
-        for (const [key, filterVal] of activeCfEntries) {
+        for (const [key, filterNeedle] of activeCfEntries) {
           const rawLeadVal =
             key in lead && lead[key] !== undefined && lead[key] !== null
               ? lead[key]
               : cf[key] ?? "";
-          if (
-            !String(rawLeadVal || "")
-              .toLowerCase()
-              .includes(String(filterVal).trim().toLowerCase())
-          ) {
+          if (!String(rawLeadVal || "").toLowerCase().includes(filterNeedle)) {
             return false;
           }
         }
@@ -463,7 +482,7 @@ export default function CampaignPendingCallsTab({
             id: lead.id,
             lead_ids: [lead.id],
             assigned_to: profile.id,
-            ...(profile?.role === "super_admin" && selectedTenantScope
+            ...(normalizedRole === "super_admin" && selectedTenantScope
               ? { tenant_id: selectedTenantScope }
               : {}),
           }),
@@ -476,7 +495,7 @@ export default function CampaignPendingCallsTab({
     },
     [
       profile?.id,
-      profile?.role,
+      normalizedRole,
       selectedTenantScope,
       onAllocateLeadToUser,
       onPatchLeads,
@@ -679,7 +698,7 @@ export default function CampaignPendingCallsTab({
 
   function handleAddSecondaryPhone(e) {
     e?.preventDefault?.();
-    const trimmed = newSecondaryPhoneInput.trim();
+    const trimmed = sanitizePhoneInput(newSecondaryPhoneInput);
     if (!trimmed) return;
     if (!secondaryNumbers.includes(trimmed)) {
       setSecondaryNumbers((prev) => [...prev, trimmed]);
@@ -691,14 +710,15 @@ export default function CampaignPendingCallsTab({
 
   // Keeps user in the current calling window and opens local `tel:` dialer.
   async function handlePlaceCall(phoneToDial) {
-    if (!activeCallLead || !phoneToDial || !canCall) return;
+    const safePhone = sanitizePhoneInput(phoneToDial);
+    if (!activeCallLead || !safePhone || !canCall) return;
     await ensureUnassignedLeadClaimed(activeCallLead);
-    setCallTargetPhone(phoneToDial);
+    setCallTargetPhone(safePhone);
     setCallPlacedForLead(true);
-    triggerTelephoneDialer(phoneToDial);
+    triggerTelephoneDialer(safePhone);
     onNotify?.(
       `Dialer ready for ${
-        hidePhoneNumbers ? maskPhone(phoneToDial) : phoneToDial
+        hidePhoneNumbers ? maskPhone(safePhone) : safePhone
       }.`
     );
   }
@@ -710,7 +730,7 @@ export default function CampaignPendingCallsTab({
   }
 
   async function persistLeadCallUpdate(lead, mode, stopAfterSave = false) {
-    if (!lead || !canCall) return false;
+    if (!lead || !canCall || savingCallRef.current) return false;
 
     if (mode === "save") {
       if (showFollowUpField && !followUpDateTime) {
@@ -735,6 +755,7 @@ export default function CampaignPendingCallsTab({
     }
 
     setValidationError("");
+    savingCallRef.current = true;
     setSavingCall(true);
     try {
       const effectiveFollowUpIso =
@@ -783,6 +804,10 @@ export default function CampaignPendingCallsTab({
       );
       const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
 
+      const safeDialedPhone = sanitizePhoneInput(
+        callTargetPhone || primaryPhoneVal || lead.phone || ""
+      );
+
       const newHistoryEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
@@ -799,7 +824,7 @@ export default function CampaignPendingCallsTab({
             ? remark.trim() || "Skipped in calling queue"
             : remark.trim() || "—",
         duration: existingCustom.call_duration || "—",
-        phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
+        phone_dialed: safeDialedPhone,
         form_data:
           mode === "save" && Object.keys(cleanedFormData).length > 0
             ? cleanedFormData
@@ -839,7 +864,7 @@ export default function CampaignPendingCallsTab({
       const patchPayload = {
         name: leadNameVal.trim() || lead.name,
         phone: canEditPrimaryPhone
-          ? primaryPhoneVal.trim() || lead.phone
+          ? sanitizePhoneInput(primaryPhoneVal) || lead.phone
           : lead.phone,
         assigned_to: nextAssignedTo,
         status: nextStatus,
@@ -877,7 +902,7 @@ export default function CampaignPendingCallsTab({
             id: lead.id,
             lead_ids: [lead.id],
             ...patchPayload,
-            ...(profile?.role === "super_admin" && selectedTenantScope
+            ...(normalizedRole === "super_admin" && selectedTenantScope
               ? { tenant_id: selectedTenantScope }
               : {}),
           }),
@@ -935,6 +960,7 @@ export default function CampaignPendingCallsTab({
       await onReloadAll?.();
       return true;
     } finally {
+      savingCallRef.current = false;
       setSavingCall(false);
     }
   }
