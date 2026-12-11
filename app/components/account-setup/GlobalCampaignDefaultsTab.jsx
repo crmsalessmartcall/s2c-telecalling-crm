@@ -177,6 +177,57 @@ function ensureDefaultEmailField(fieldsList) {
   ];
 }
 
+function normalizeLoadedDefaults(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_GLOBAL_SETTINGS };
+  }
+
+  const loadedDispositions = Array.isArray(raw.dispositions)
+    ? raw.dispositions
+    : [];
+  const dispositions =
+    loadedDispositions.length >= DEFAULT_GLOBAL_SETTINGS.dispositions.length
+      ? loadedDispositions
+      : DEFAULT_GLOBAL_SETTINGS.dispositions;
+
+  const forms =
+    Array.isArray(raw.forms) && raw.forms.length > 0
+      ? raw.forms
+      : DEFAULT_GLOBAL_SETTINGS.forms;
+
+  const whatsapp_templates =
+    Array.isArray(raw.whatsapp_templates) && raw.whatsapp_templates.length > 0
+      ? raw.whatsapp_templates
+      : DEFAULT_GLOBAL_SETTINGS.whatsapp_templates;
+
+  const sms_templates =
+    Array.isArray(raw.sms_templates) && raw.sms_templates.length > 0
+      ? raw.sms_templates
+      : DEFAULT_GLOBAL_SETTINGS.sms_templates;
+
+  const email_templates =
+    Array.isArray(raw.email_templates) && raw.email_templates.length > 0
+      ? raw.email_templates
+      : DEFAULT_GLOBAL_SETTINGS.email_templates;
+
+  const loadedFields = Array.isArray(raw.call_fields) ? raw.call_fields : [];
+  const call_fields =
+    loadedFields.length >= DEFAULT_GLOBAL_SETTINGS.call_fields.length
+      ? ensureDefaultEmailField(loadedFields)
+      : DEFAULT_GLOBAL_SETTINGS.call_fields;
+
+  return {
+    ...DEFAULT_GLOBAL_SETTINGS,
+    ...raw,
+    dispositions,
+    forms,
+    whatsapp_templates,
+    sms_templates,
+    email_templates,
+    call_fields,
+  };
+}
+
 export default function GlobalCampaignDefaultsTab({
   session,
   profile,
@@ -234,26 +285,28 @@ export default function GlobalCampaignDefaultsTab({
   const [editingCfIndex, setEditingCfIndex] = useState(null);
   const [savingGlobalDefaults, setSavingGlobalDefaults] = useState(false);
 
+  const applyDefaultsToState = useCallback((settingsObj) => {
+    const clean = normalizeLoadedDefaults(settingsObj);
+    setGlobalDispositions(clean.dispositions);
+    setGlobalForms(clean.forms);
+    setGlobalWaTemplates(clean.whatsapp_templates);
+    setGlobalSmsTemplates(clean.sms_templates);
+    setGlobalEmailTemplates(clean.email_templates);
+    setGlobalCallFields(clean.call_fields);
+    return clean;
+  }, []);
+
   const loadGlobalDefaults = useCallback(async () => {
     if (!isSuperAdmin) return;
+    let current = applyDefaultsToState(DEFAULT_GLOBAL_SETTINGS);
+
     if (typeof window !== "undefined") {
       try {
         const cached = window.localStorage.getItem(
           "s2c_global_campaign_defaults"
         );
         if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed.dispositions))
-            setGlobalDispositions(parsed.dispositions);
-          if (Array.isArray(parsed.forms)) setGlobalForms(parsed.forms);
-          if (Array.isArray(parsed.whatsapp_templates))
-            setGlobalWaTemplates(parsed.whatsapp_templates);
-          if (Array.isArray(parsed.sms_templates))
-            setGlobalSmsTemplates(parsed.sms_templates);
-          if (Array.isArray(parsed.email_templates))
-            setGlobalEmailTemplates(parsed.email_templates);
-          if (Array.isArray(parsed.call_fields))
-            setGlobalCallFields(ensureDefaultEmailField(parsed.call_fields));
+          current = applyDefaultsToState(JSON.parse(cached));
         }
       } catch {
         // ignore storage parse error
@@ -266,38 +319,18 @@ export default function GlobalCampaignDefaultsTab({
       headers: { Authorization: `Bearer ${session.access_token}` },
     });
     if (res.ok && res.data?.global_defaults) {
-      const gd = res.data.global_defaults;
-      if (Array.isArray(gd.dispositions)) {
-        setGlobalDispositions(gd.dispositions);
-      }
-      if (Array.isArray(gd.forms)) {
-        setGlobalForms(gd.forms);
-      }
-      if (Array.isArray(gd.whatsapp_templates)) {
-        setGlobalWaTemplates(gd.whatsapp_templates);
-      }
-      if (Array.isArray(gd.sms_templates)) {
-        setGlobalSmsTemplates(gd.sms_templates);
-      }
-      if (Array.isArray(gd.email_templates)) {
-        setGlobalEmailTemplates(gd.email_templates);
-      }
-      if (Array.isArray(gd.call_fields)) {
-        setGlobalCallFields(ensureDefaultEmailField(gd.call_fields));
-      }
+      const merged = applyDefaultsToState({
+        ...current,
+        ...res.data.global_defaults,
+      });
       if (typeof window !== "undefined") {
         window.localStorage.setItem(
           "s2c_global_campaign_defaults",
-          JSON.stringify({
-            ...gd,
-            call_fields: ensureDefaultEmailField(
-              gd.call_fields || DEFAULT_GLOBAL_SETTINGS.call_fields
-            ),
-          })
+          JSON.stringify(merged)
         );
       }
     }
-  }, [isSuperAdmin, session?.access_token]);
+  }, [isSuperAdmin, session?.access_token, applyDefaultsToState]);
 
   useEffect(() => {
     if (isSuperAdmin && isActive) {
@@ -306,6 +339,25 @@ export default function GlobalCampaignDefaultsTab({
   }, [isSuperAdmin, isActive, loadGlobalDefaults]);
 
   if (!isSuperAdmin) return null;
+
+  function handleResetToNewDefaults() {
+    const clean = applyDefaultsToState(DEFAULT_GLOBAL_SETTINGS);
+    setEditingDispIndex(null);
+    setEditingDispSecondaryText("");
+    setEditingFormIndex(null);
+    setEditingFormReasonsText("");
+    setEditingTplKey(null);
+    setEditingCfIndex(null);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(
+        "s2c_global_campaign_defaults",
+        JSON.stringify(clean)
+      );
+    }
+    onNotify?.(
+      "Loaded the updated 7 dispositions, forms, WhatsApp/SMS/Email templates, and 4 call fields. Click 'Save Global Settings' to persist."
+    );
+  }
 
   function updateDispositionAtIndex(idx, patch) {
     setGlobalDispositions((prev) =>
@@ -611,23 +663,42 @@ export default function GlobalCampaignDefaultsTab({
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={savingGlobalDefaults}
-          onClick={handleSaveGlobalDefaults}
-          style={{
-            padding: "8px 16px",
-            borderRadius: 8,
-            border: "1px solid #15803d",
-            background: "#16a34a",
-            color: "#ffffff",
-            fontWeight: 700,
-            fontSize: 13,
-            cursor: "pointer",
-          }}
-        >
-          {savingGlobalDefaults ? "Saving..." : "Save Global Settings"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={handleResetToNewDefaults}
+            style={{
+              padding: "8px 12px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1",
+              background: "#f8fafc",
+              color: "#0f172a",
+              fontWeight: 700,
+              fontSize: 12.5,
+              cursor: "pointer",
+            }}
+          >
+            Load New Defaults
+          </button>
+
+          <button
+            type="button"
+            disabled={savingGlobalDefaults}
+            onClick={handleSaveGlobalDefaults}
+            style={{
+              padding: "8px 16px",
+              borderRadius: 8,
+              border: "1px solid #15803d",
+              background: "#16a34a",
+              color: "#ffffff",
+              fontWeight: 700,
+              fontSize: 13,
+              cursor: "pointer",
+            }}
+          >
+            {savingGlobalDefaults ? "Saving..." : "Save Global Settings"}
+          </button>
+        </div>
       </div>
 
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
