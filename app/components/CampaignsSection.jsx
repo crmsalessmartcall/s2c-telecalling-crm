@@ -1733,6 +1733,3 @@ export default function CampaignsSection({
     </section>
   );
 }
-```[cite: 35]
-
-If `"Loading workspace..."` still lingers after applying this, share the file that renders `"Loading workspace..."` (such as `app/page.js` or your main workspace wrapper) so we can check its initial auth/profile loading state next.
