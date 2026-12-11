@@ -103,7 +103,7 @@ async function getDescendantUserIds(supabase, rootUserId, tenantId) {
     let query = supabase
       .from("profiles")
       .select("id")
-      .in("reporting_manager_id", frontier);
+      .in("reports_to", frontier);
 
     if (tenantId) {
       query = query.eq("tenant_id", tenantId);
@@ -135,6 +135,67 @@ async function resolveAllowedUserIds(supabase, userId, role, tenantId) {
     return [userId, ...descendants];
   }
   return [userId];
+}
+
+async function validateTenantProjectAndAssignee(
+  supabase,
+  { tenantId, projectId, assignedTo, isSuperAdmin }
+) {
+  if (projectId) {
+    const { data: proj, error: projErr } = await supabase
+      .from("projects")
+      .select("id, tenant_id")
+      .eq("id", projectId)
+      .maybeSingle();
+
+    if (projErr) {
+      return { ok: false, status: 400, error: projErr.message };
+    }
+    if (!proj) {
+      return { ok: false, status: 400, error: "Campaign/project not found." };
+    }
+    if (
+      !isSuperAdmin &&
+      tenantId &&
+      proj.tenant_id &&
+      String(proj.tenant_id) !== String(tenantId)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Campaign/project belongs to another tenant.",
+      };
+    }
+  }
+
+  if (assignedTo) {
+    const { data: assignee, error: assigneeErr } = await supabase
+      .from("profiles")
+      .select("id, tenant_id")
+      .eq("id", assignedTo)
+      .maybeSingle();
+
+    if (assigneeErr) {
+      return { ok: false, status: 400, error: assigneeErr.message };
+    }
+    if (!assignee) {
+      return { ok: false, status: 400, error: "Assigned user not found." };
+    }
+    if (
+      !isSuperAdmin &&
+      tenantId &&
+      assignee.tenant_id &&
+      String(assignee.tenant_id) !== String(tenantId)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Assigned user belongs to another tenant.",
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
@@ -393,6 +454,7 @@ export async function POST(req) {
 
     const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
+    const isSuperAdmin = isSuperAdminRole(role);
     const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
     const defaultProjectId = body?.project_id || body?.campaign_id || null;
@@ -459,6 +521,23 @@ export async function POST(req) {
         } else {
           payload.assigned_to = user.id;
         }
+      }
+
+      const scopeCheck = await validateTenantProjectAndAssignee(supabase, {
+        tenantId,
+        projectId: payload.project_id || null,
+        assignedTo: payload.assigned_to || null,
+        isSuperAdmin,
+      });
+
+      if (!scopeCheck.ok) {
+        rejected.push({
+          row: idx + 1,
+          name: payload.full_name || "",
+          phone: item?.phone || "",
+          reason: scopeCheck.error,
+        });
+        continue;
       }
 
       validPayloads.push(payload);
@@ -553,6 +632,7 @@ export async function PATCH(req) {
 
     const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
+    const isSuperAdmin = isSuperAdminRole(role);
     const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
 
@@ -667,10 +747,9 @@ export async function PATCH(req) {
       updateFields.custom_fields = patch.custom_fields;
     }
 
+    let nextAssignee = undefined;
     if (patch?.assigned_to !== undefined) {
-      const nextAssignee = patch.assigned_to
-        ? String(patch.assigned_to).trim()
-        : null;
+      nextAssignee = patch.assigned_to ? String(patch.assigned_to).trim() : null;
       if (
         nextAssignee &&
         !isAdminRole(role) &&
@@ -686,11 +765,27 @@ export async function PATCH(req) {
       updateFields.assigned_to = nextAssignee;
     }
 
+    let nextProj = undefined;
     if (patch?.project_id !== undefined || patch?.campaign_id !== undefined) {
-      const nextProj =
+      nextProj =
         String(patch.project_id ?? patch.campaign_id ?? "").trim() || null;
       updateFields.project_id = nextProj;
       updateFields.campaign_id = nextProj;
+    }
+
+    if (nextAssignee || nextProj) {
+      const scopeCheck = await validateTenantProjectAndAssignee(supabase, {
+        tenantId,
+        projectId: nextProj || null,
+        assignedTo: nextAssignee || null,
+        isSuperAdmin,
+      });
+      if (!scopeCheck.ok) {
+        return NextResponse.json(
+          { error: scopeCheck.error },
+          { status: scopeCheck.status || 400 }
+        );
+      }
     }
 
     if (Object.keys(updateFields).length === 0) {
