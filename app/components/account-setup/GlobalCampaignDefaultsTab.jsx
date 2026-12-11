@@ -928,8 +928,7 @@ export default function GlobalCampaignDefaultsTab({
                 type="checkbox"
                 checked={newFormCustomerEdit}
                 onChange={(e) => setNewFormCustomerEdit(e.target.checked)}
-              />{" "}
-              Editable in campaign later
+              />
             </label>
             <button
               type="submit"
