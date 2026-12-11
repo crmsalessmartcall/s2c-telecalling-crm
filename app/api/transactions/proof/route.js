@@ -25,6 +25,7 @@ export async function POST(req) {
 
     const formData = await req.formData().catch(() => null);
     const file = formData?.get("file");
+    const requestedTenantId = String(formData?.get("tenant_id") || "").trim();
 
     if (!file || typeof file.arrayBuffer !== "function") {
       return NextResponse.json(
@@ -49,11 +50,25 @@ export async function POST(req) {
       );
     }
 
+    const role = String(caller.profile.role || "").trim().toLowerCase();
+    const isGlobalBillingOrSuper =
+      role === "super_admin" ||
+      ((role === "billing" || role === "billing_admin") && !caller.profile.tenant_id);
+
+    const tenantFolder = isGlobalBillingOrSuper
+      ? requestedTenantId || caller.profile.tenant_id || ""
+      : String(caller.profile.tenant_id || "").trim();
+
+    if (!tenantFolder) {
+      return NextResponse.json(
+        { error: "A valid tenant context is required to upload payment proof." },
+        { status: 400 }
+      );
+    }
+
     const safeName = String(file.name || "payment-proof")
       .replace(/[^a-zA-Z0-9._-]/g, "_")
       .slice(0, 80);
-    const tenantFolder =
-      caller.profile.tenant_id || caller.profile.id || "general";
     const storagePath = `${tenantFolder}/${Date.now()}_${safeName}`;
 
     const { error: uploadErr } = await supabase.storage
@@ -77,6 +92,7 @@ export async function POST(req) {
     return NextResponse.json(
       {
         ok: true,
+        tenant_id: tenantFolder,
         proof_path: storagePath,
         proof_name: file.name || safeName,
         proof_type: mimeType,
