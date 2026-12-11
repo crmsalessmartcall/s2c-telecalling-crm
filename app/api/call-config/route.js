@@ -6,7 +6,7 @@ import {
   normalizeChannelTemplateRow,
   resolveTemplatePlaceholders,
   seedCampaignFromGlobalDefaults,
-} from "@/lib/commChannelHelper";
+} from "@/lib/channelCore";
 
 const GLOBAL_DEFAULTS_KEY = "__global_campaign_defaults__";
 
