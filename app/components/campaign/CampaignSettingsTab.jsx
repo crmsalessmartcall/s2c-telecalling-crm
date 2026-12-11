@@ -39,16 +39,6 @@ function resolveCampaignDescription(campaignObj) {
   return typeof raw === "string" ? raw : "";
 }
 
-function getItemKey(item, fallbackIdx = 0) {
-  if (!item || typeof item !== "object") return `idx-${fallbackIdx}`;
-  if (item.id !== undefined && item.id !== null && String(item.id).trim() !== "") {
-    return `id:${String(item.id)}`;
-  }
-  const namePart = String(item.name || item.label || item.field_key || item.key || "").trim();
-  const subjPart = String(item.subject || "").trim();
-  return `key:${namePart}::${subjPart}::${fallbackIdx}`;
-}
-
 function mergePreserveExisting(existing = [], incoming = [], projectId = "") {
   const map = new Map();
   (Array.isArray(existing) ? existing : []).forEach((item, idx) => {
@@ -56,7 +46,7 @@ function mergePreserveExisting(existing = [], incoming = [], projectId = "") {
     const key =
       item.id !== undefined && item.id !== null && String(item.id).trim() !== ""
         ? `id:${String(item.id)}`
-        : getItemKey(item, idx);
+        : `idx:${String(item.name || item.label || item.field_key || item.key || idx)}`;
     map.set(key, item);
   });
 
@@ -149,6 +139,27 @@ export default function CampaignSettingsTab(props) {
       ""
   ).trim();
 
+  const latestPropsRef = useRef({
+    session,
+    profile,
+    selectedTenantScope,
+    currentCampaign,
+    effectiveTenantId,
+    onUpdateCampaignConfig,
+    onSmsTemplatesChange,
+    onEmailTemplatesChange,
+  });
+  latestPropsRef.current = {
+    session,
+    profile,
+    selectedTenantScope,
+    currentCampaign,
+    effectiveTenantId,
+    onUpdateCampaignConfig,
+    onSmsTemplatesChange,
+    onEmailTemplatesChange,
+  };
+
   const incomingFields =
     Array.isArray(callFields) && callFields.length > 0
       ? callFields
@@ -206,44 +217,52 @@ export default function CampaignSettingsTab(props) {
     Array.isArray(emailTemplates) ? emailTemplates : []
   );
 
+  const loadedForCampaignRef = useRef("");
+
   useEffect(() => {
     setFetchedDispositions([]);
     setFetchedCallFields([]);
     setFetchedForms([]);
     setLocalSmsTemplates(Array.isArray(smsTemplates) ? smsTemplates : []);
     setLocalEmailTemplates(Array.isArray(emailTemplates) ? emailTemplates : []);
+    loadedForCampaignRef.current = "";
   }, [campaignId]);
 
   useEffect(() => {
     if (Array.isArray(smsTemplates) && smsTemplates.length > 0) {
-      setLocalSmsTemplates((prev) => mergePreserveExisting(prev, smsTemplates, campaignId));
+      setLocalSmsTemplates((prev) =>
+        mergePreserveExisting(prev, smsTemplates, campaignId)
+      );
     }
   }, [smsTemplates, campaignId]);
 
   useEffect(() => {
     if (Array.isArray(emailTemplates) && emailTemplates.length > 0) {
-      setLocalEmailTemplates((prev) => mergePreserveExisting(prev, emailTemplates, campaignId));
+      setLocalEmailTemplates((prev) =>
+        mergePreserveExisting(prev, emailTemplates, campaignId)
+      );
     }
   }, [emailTemplates, campaignId]);
 
   const syncAllCampaignConfigFromApi = useCallback(
-    async ({ signal = null, force = false } = {}) => {
+    async ({ force = false } = {}) => {
       if (!campaignId) return;
+      const snap = latestPropsRef.current;
       setLoadingCampaignData(true);
       try {
         const params = new URLSearchParams({
           project_id: campaignId,
           campaign_id: campaignId,
         });
-        if (effectiveTenantId) {
-          params.set("tenant_id", effectiveTenantId);
+        if (snap.effectiveTenantId) {
+          params.set("tenant_id", snap.effectiveTenantId);
         }
 
         const headers = buildTemplateAuthHeaders({
-          session,
-          profile,
-          selectedTenantScope,
-          campaign: currentCampaign,
+          session: snap.session,
+          profile: snap.profile,
+          selectedTenantScope: snap.selectedTenantScope,
+          campaign: snap.currentCampaign,
         });
 
         const [cfgRes, smsRes, emailRes] = await Promise.all([
@@ -251,23 +270,18 @@ export default function CampaignSettingsTab(props) {
             method: "GET",
             headers,
             cache: "no-store",
-            signal: signal || undefined,
           }),
           safeJsonFetch(`/api/sms-templates?${params.toString()}`, {
             method: "GET",
             headers,
             cache: "no-store",
-            signal: signal || undefined,
           }),
           safeJsonFetch(`/api/email-templates?${params.toString()}`, {
             method: "GET",
             headers,
             cache: "no-store",
-            signal: signal || undefined,
           }),
         ]);
-
-        if (signal?.aborted) return;
 
         if (cfgRes?.ok && cfgRes.data) {
           const nextDisps = Array.isArray(cfgRes.data.dispositions)
@@ -298,8 +312,12 @@ export default function CampaignSettingsTab(props) {
             );
           }
 
-          if (nextDisps.length > 0 || nextFields.length > 0 || nextForms.length > 0) {
-            onUpdateCampaignConfig?.((cur) => ({
+          if (
+            nextDisps.length > 0 ||
+            nextFields.length > 0 ||
+            nextForms.length > 0
+          ) {
+            snap.onUpdateCampaignConfig?.((cur) => ({
               ...cur,
               ...(nextDisps.length > 0
                 ? {
@@ -352,7 +370,7 @@ export default function CampaignSettingsTab(props) {
           if (smsList.length > 0 || force) {
             setLocalSmsTemplates((prev) => {
               const merged = mergePreserveExisting(prev, smsList, campaignId);
-              onSmsTemplatesChange?.(merged);
+              snap.onSmsTemplatesChange?.(merged);
               return merged;
             });
           }
@@ -369,35 +387,23 @@ export default function CampaignSettingsTab(props) {
           if (emailList.length > 0 || force) {
             setLocalEmailTemplates((prev) => {
               const merged = mergePreserveExisting(prev, emailList, campaignId);
-              onEmailTemplatesChange?.(merged);
+              snap.onEmailTemplatesChange?.(merged);
               return merged;
             });
           }
         }
       } finally {
-        if (!signal?.aborted) {
-          setLoadingCampaignData(false);
-        }
+        setLoadingCampaignData(false);
       }
     },
-    [
-      campaignId,
-      effectiveTenantId,
-      session,
-      profile,
-      selectedTenantScope,
-      currentCampaign,
-      onUpdateCampaignConfig,
-      onSmsTemplatesChange,
-      onEmailTemplatesChange,
-    ]
+    [campaignId]
   );
 
   useEffect(() => {
     if (!campaignId) return;
-    const controller = new AbortController();
-    syncAllCampaignConfigFromApi({ signal: controller.signal });
-    return () => controller.abort();
+    if (loadedForCampaignRef.current === campaignId) return;
+    loadedForCampaignRef.current = campaignId;
+    syncAllCampaignConfigFromApi();
   }, [campaignId, syncAllCampaignConfigFromApi]);
 
   const resolvedDispositions = useMemo(
@@ -449,7 +455,11 @@ export default function CampaignSettingsTab(props) {
   }, [localEmailTemplates, campaignId]);
 
   const templateVariables = useMemo(
-    () => buildTemplateVariables({ callFields: resolvedCallFields, forms: resolvedForms }),
+    () =>
+      buildTemplateVariables({
+        callFields: resolvedCallFields,
+        forms: resolvedForms,
+      }),
     [resolvedCallFields, resolvedForms]
   );
 
@@ -803,12 +813,7 @@ export default function CampaignSettingsTab(props) {
               type="button"
               role="tab"
               aria-selected={isActive}
-              onClick={() => {
-                setActiveSection(sec.id);
-                if (campaignId) {
-                  syncAllCampaignConfigFromApi();
-                }
-              }}
+              onClick={() => setActiveSection(sec.id)}
               style={{
                 padding: "8px 13px",
                 borderRadius: 8,
