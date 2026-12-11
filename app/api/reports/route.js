@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
+import { fetchAllRows } from "@/lib/fetchAllRows";
+
+export const dynamic = "force-dynamic";
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -57,7 +60,7 @@ async function resolveCaller(req, supabase) {
         .eq("id", userData.user.id)
         .maybeSingle();
 
-      if (!profErr && profile) {
+      if (!profErr && profile && profile.is_active !== false) {
         return { profile, user: userData.user };
       }
     }
@@ -219,9 +222,13 @@ function resolveAllowedReportUserIds(profiles = [], callerProfile = null) {
 export async function GET(req) {
   try {
     const supabase = getServiceSupabase();
+    if (!supabase) {
+      return NextResponse.json({ error: "Supabase server client not configured." }, { status: 500 });
+    }
+
     const caller = await resolveCaller(req, supabase);
-    if (caller.error) {
-      return NextResponse.json({ error: caller.error }, { status: caller.status || 401 });
+    if (caller.error || !caller.profile) {
+      return NextResponse.json({ error: caller.error || "Unauthorized" }, { status: caller.status || 401 });
     }
 
     const { searchParams } = new URL(req.url);
@@ -229,45 +236,75 @@ export async function GET(req) {
     const sourceFilter = String(searchParams.get("source") || "").trim().toLowerCase();
     const userIdFilter = searchParams.get("user_id");
     const dateWindow = getDateWindow(searchParams);
+    const callerRole = String(caller.profile.role || "").trim().toLowerCase();
 
     const tenantId =
-      caller.profile.role === "super_admin" && searchParams.get("tenant_id")
-        ? searchParams.get("tenant_id")
-        : caller.profile.tenant_id;
+      callerRole === "super_admin"
+        ? String(searchParams.get("tenant_id") || caller.profile.tenant_id || "").trim()
+        : String(caller.profile.tenant_id || "").trim();
 
-    let callsQuery = supabase
-      .from("call_logs")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    let leadsQuery = supabase
-      .from("leads")
-      .select(
-        "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, last_called_at"
+    if (!tenantId) {
+      return NextResponse.json(
+        {
+          error:
+            callerRole === "super_admin"
+              ? "tenant_id is required to generate tenant-scoped reports."
+              : "No tenant assigned to user.",
+        },
+        { status: 400 }
       );
+    }
+
+    const buildCallsQuery = () => {
+      let q = supabase
+        .from("call_logs")
+        .select("*")
+        .eq("tenant_id", tenantId)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
+      if (projectId && projectId !== "all") {
+        q = q.eq("project_id", projectId);
+      }
+      if (dateWindow.start) {
+        q = q.gte("created_at", dateWindow.start.toISOString());
+      }
+      if (dateWindow.end) {
+        q = q.lte("created_at", dateWindow.end.toISOString());
+      }
+      return q;
+    };
+
+    const buildLeadsQuery = () => {
+      let q = supabase
+        .from("leads")
+        .select(
+          "id, project_id, assigned_to, status, disposition, follow_up_at, source, created_at, last_called_at"
+        )
+        .eq("tenant_id", tenantId)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
+      if (projectId && projectId !== "all") {
+        q = q.eq("project_id", projectId);
+      }
+      return q;
+    };
 
     let sessionsQuery = supabase
       .from("user_session_logs")
       .select("*")
+      .eq("tenant_id", tenantId)
       .order("logged_in_at", { ascending: false })
       .limit(500);
 
-    if (tenantId) {
-      callsQuery = callsQuery.eq("tenant_id", tenantId);
-      leadsQuery = leadsQuery.eq("tenant_id", tenantId);
-      sessionsQuery = sessionsQuery.eq("tenant_id", tenantId);
-    }
-    if (projectId && projectId !== "all") {
-      callsQuery = callsQuery.eq("project_id", projectId);
-      leadsQuery = leadsQuery.eq("project_id", projectId);
-    }
-
-    const [{ data: calls, error: cErr }, { data: leads, error: lErr }, { data: rawSessions }] =
-      await Promise.all([
-        callsQuery,
-        leadsQuery,
-        sessionsQuery.then((res) => (res.error ? { data: [] } : res)),
-      ]);
+    const [
+      { data: calls, error: cErr },
+      { data: leads, error: lErr },
+      { data: rawSessions },
+    ] = await Promise.all([
+      fetchAllRows((from, to) => buildCallsQuery().range(from, to)),
+      fetchAllRows((from, to) => buildLeadsQuery().range(from, to)),
+      sessionsQuery.then((res) => (res.error ? { data: [] } : res)),
+    ]);
 
     if (cErr) return NextResponse.json({ error: cErr.message }, { status: 400 });
     if (lErr) return NextResponse.json({ error: lErr.message }, { status: 400 });
@@ -275,12 +312,12 @@ export async function GET(req) {
     let callList = calls || [];
     let leadList = leads || [];
     let sessionList = Array.isArray(rawSessions) ? rawSessions : [];
-    const callerRole = String(caller.profile.role || "").trim().toLowerCase();
-    const isFullAdmin = HIERARCHY_ADMIN_ROLES.has(caller.profile.role) || callerRole === "super_admin";
+    const isFullAdmin =
+      HIERARCHY_ADMIN_ROLES.has(caller.profile.role) || callerRole === "super_admin";
 
     if (!isFullAdmin) {
       let profileRows = [caller.profile];
-      if (tenantId && callerRole !== "agent") {
+      if (callerRole !== "agent") {
         const { data: teamProfiles } = await supabase
           .from("profiles")
           .select("id, role, reports_to")
@@ -311,7 +348,9 @@ export async function GET(req) {
 
         const allowedProjectIds = new Set(
           (members || [])
-            .filter((m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id)))
+            .filter(
+              (m) => m?.project_id && m?.user_id && allowedUserIds.has(String(m.user_id))
+            )
             .map((m) => String(m.project_id))
         );
 
@@ -453,7 +492,11 @@ export async function GET(req) {
       } else {
         item.unassigned_leads += 1;
       }
-      if (["closed", "completed", "converted", "won"].includes(String(l.status || "").toLowerCase())) {
+      if (
+        ["closed", "completed", "converted", "won"].includes(
+          String(l.status || "").toLowerCase()
+        )
+      ) {
         item.completed_leads += 1;
       }
     }
