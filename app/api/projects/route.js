@@ -35,6 +35,16 @@ const ARCHIVED_STATUSES = [
   "disabled",
 ];
 
+const GLOBAL_DEFAULTS_PROJECT_NAME = "__global_campaign_defaults__";
+const DELETED_STATUS = "deleted";
+
+function isDeletedProject(p) {
+  return (
+    String(p?.status || "").trim().toLowerCase() === DELETED_STATUS ||
+    Boolean(p?.deleted_at)
+  );
+}
+
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
@@ -301,7 +311,8 @@ export async function GET(req) {
     }
 
     const allProjects = (projects || [])
-      .filter((p) => p?.name !== "__global_campaign_defaults__")
+      .filter((p) => p?.name !== GLOBAL_DEFAULTS_PROJECT_NAME)
+      .filter((p) => !isDeletedProject(p))
       .map(normalizeProjectRow);
 
     const allowedProjectIds = await getVisibleProjectIdsForHierarchy(
@@ -751,10 +762,46 @@ export async function DELETE(req) {
       );
     }
 
-    const { error: delErr } = await supabase
-      .from("projects")
-      .delete()
-      .eq("id", projectId);
+    if (existing.name === GLOBAL_DEFAULTS_PROJECT_NAME) {
+      return NextResponse.json(
+        { error: "Global campaign defaults cannot be deleted" },
+        { status: 400 }
+      );
+    }
+
+    // SOFT DELETE: a hard DELETE on "projects" cascades into leads, call_logs,
+    // templates, members, etc. On a large tenant that one statement can lock
+    // tables for minutes and make the whole database unresponsive.
+    // We only flag the row here; data can be purged later with a batched job.
+    const nowIso = new Date().toISOString();
+    const attempts = [
+      { status: DELETED_STATUS, deleted_at: nowIso, deleted_by: caller.profile.id },
+      { status: DELETED_STATUS, deleted_at: nowIso },
+      { status: DELETED_STATUS },
+      { status: "archived" }, // fallback if a CHECK constraint rejects "deleted"
+    ];
+
+    let delErr = null;
+    let appliedStatus = DELETED_STATUS;
+    for (const patch of attempts) {
+      const { error } = await supabase
+        .from("projects")
+        .update(patch)
+        .eq("id", projectId);
+      if (!error) {
+        delErr = null;
+        appliedStatus = patch.status;
+        break;
+      }
+      delErr = error;
+      const msg = String(error.message || "").toLowerCase();
+      const retryable =
+        msg.includes("column") ||
+        msg.includes("schema cache") ||
+        msg.includes("check constraint") ||
+        msg.includes("invalid input value");
+      if (!retryable) break;
+    }
 
     if (delErr) {
       return NextResponse.json({ error: delErr.message }, { status: 400 });
@@ -769,10 +816,18 @@ export async function DELETE(req) {
       entityType: "campaign",
       entityId: projectId,
       entityName: existing.name || projectId,
-      details: { previous_status: existing.status || "active" },
+      details: {
+        previous_status: existing.status || "active",
+        mode: "soft_delete",
+        applied_status: appliedStatus,
+      },
     });
 
-    return NextResponse.json({ ok: true, deleted_id: projectId });
+    return NextResponse.json({
+      ok: true,
+      deleted_id: projectId,
+      mode: "soft_delete",
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Server error" },
