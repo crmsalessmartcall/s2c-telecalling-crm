@@ -153,6 +153,10 @@ function isSingleSessionRole(role) {
   return SINGLE_SESSION_ROLES.has(String(role || "").trim().toLowerCase());
 }
 
+function isDocumentHidden() {
+  return typeof document !== "undefined" && Boolean(document.hidden);
+}
+
 function getDeviceSummary() {
   if (typeof navigator === "undefined") return "Browser";
   const ua = navigator.userAgent || "";
@@ -510,6 +514,10 @@ export default function HomePage() {
     window.addEventListener("storage", onStorageSync);
 
     const idleInterval = window.setInterval(() => {
+      if (isDocumentHidden() && !isWallboardKeepAliveActive) {
+        return;
+      }
+
       if (isWallboardKeepAliveActive) {
         lastActivityMsRef.current = Date.now();
         setIdleWarningSecondsLeft(null);
@@ -535,6 +543,7 @@ export default function HomePage() {
     }, 1000);
 
     const heartbeatInterval = window.setInterval(() => {
+      if (isDocumentHidden() && !isWallboardKeepAliveActive) return;
       const uid = profileRef.current?.id;
       const token =
         typeof window !== "undefined"
@@ -641,7 +650,8 @@ export default function HomePage() {
     let cancelled = false;
 
     async function validateSession() {
-      if (cancelled || typeof window === "undefined") return;
+      if (cancelled || typeof window === "undefined" || isDocumentHidden())
+        return;
       const token = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
 
       if (!token) {
@@ -1350,7 +1360,7 @@ export default function HomePage() {
 
     let cancelled = false;
     async function refreshLiveReports() {
-      if (cancelled) return;
+      if (cancelled || isDocumentHidden()) return;
       const activeToken = await getBearerToken(
         null,
         sessionRef.current?.access_token
