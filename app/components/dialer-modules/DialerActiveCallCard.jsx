@@ -1,18 +1,13 @@
 "use client";
 
 import { Fragment } from "react";
-import { WhatsAppActionButton } from "@/lib/whatsappHelper";
 import {
   formatDurationClock,
   getLeadFieldValue,
   getStatusBadgeStyle,
   maskPhone,
 } from "./dialerHelpers";
-import {
-  EmailComposerBox,
-  SmsComposerBox,
-  WhatsAppComposerBox,
-} from "./DialerTemplateComposers";
+import { UnifiedChannelComposerBox } from "./DialerTemplateComposers";
 
 export default function DialerActiveCallCard({
   currentLead,
@@ -53,17 +48,17 @@ export default function DialerActiveCallCard({
   enrichedCurrentLeadForWhatsApp,
   agentDisplayName = "",
   activeMergeTokens = {},
+  whatsappTemplates = [],
   smsTemplates = [],
   emailTemplates = [],
   callFields = [],
   forms = [],
+  activeChannelTarget = null,
   activeSmsTarget = null,
   activeEmailTarget = null,
+  onSetActiveChannelTarget,
   onSetActiveSmsTarget,
   onSetActiveEmailTarget,
-  activeWhatsAppTarget = null,
-  onSetActiveWhatsAppTarget,
-  whatsappTemplates = [],
   onLocalCallClick,
   campaignDispositions = [],
   secondaryDispositionOptions = [],
@@ -88,14 +83,171 @@ export default function DialerActiveCallCard({
   if (!currentLead) return null;
 
   const badge = getStatusBadgeStyle(currentLead?.status || form.status);
-  const currentEmail =
-    activeMergeTokens?.email || currentLead?.email || "";
-  const effectiveWaTemplates =
-    Array.isArray(whatsappTemplates) && whatsappTemplates.length > 0
-      ? whatsappTemplates
-      : Array.isArray(campaignObjForLead?.whatsapp_templates)
+  const currentEmail = activeMergeTokens?.email || currentLead?.email || "";
+  const waTemplates =
+    Array.isArray(campaignObjForLead?.whatsapp_templates) &&
+    campaignObjForLead.whatsapp_templates.length > 0
       ? campaignObjForLead.whatsapp_templates
-      : [];
+      : whatsappTemplates;
+
+  function resolveRowTarget(rowKey, fallbackPhone, fallbackTokens) {
+    if (activeChannelTarget?.key === rowKey) return activeChannelTarget;
+    if (activeSmsTarget?.key === rowKey && activeSmsTarget?.channel === "whatsapp") {
+      return { ...activeSmsTarget, channel: "whatsapp" };
+    }
+    if (activeSmsTarget?.key === rowKey) {
+      return { ...activeSmsTarget, channel: "sms" };
+    }
+    if (activeEmailTarget?.key === rowKey) {
+      return { ...activeEmailTarget, channel: "email" };
+    }
+    return {
+      key: rowKey,
+      channel: "whatsapp",
+      phone: fallbackPhone,
+      email: currentEmail,
+      customerName: leadNameVal || currentLead?.name || "Customer",
+      hidePhone,
+      mergeTokens: fallbackTokens,
+    };
+  }
+
+  function handleToggleRowChannel(rowKey, channel, payload) {
+    onSetActiveSmsTarget?.(null);
+    onSetActiveEmailTarget?.(null);
+    onSetActiveChannelTarget?.((prev) =>
+      prev?.key === rowKey && prev?.channel === channel
+        ? null
+        : { ...payload, key: rowKey, channel }
+    );
+  }
+
+  function renderChannelRowButtons(rowKey, targetPhone, tokensForRow, compact = false) {
+    const isRowOpen =
+      activeChannelTarget?.key === rowKey ||
+      activeSmsTarget?.key === rowKey ||
+      activeEmailTarget?.key === rowKey;
+    const currentRowState = resolveRowTarget(rowKey, targetPhone, tokensForRow);
+    const pad = compact ? "5px 10px" : "6px 12px";
+    const fontSize = compact ? 12 : 12.5;
+
+    return (
+      <>
+        {targetPhone && (
+          <button
+            type="button"
+            onClick={() =>
+              handleToggleRowChannel(rowKey, "whatsapp", {
+                phone: targetPhone,
+                email: currentEmail,
+                customerName: leadNameVal || currentLead?.name || "Customer",
+                hidePhone,
+                mergeTokens: tokensForRow,
+              })
+            }
+            style={{
+              padding: pad,
+              borderRadius: 7,
+              border: "1px solid #86efac",
+              background:
+                isRowOpen && currentRowState.channel === "whatsapp"
+                  ? "#16a34a"
+                  : "#f0fdf4",
+              color:
+                isRowOpen && currentRowState.channel === "whatsapp"
+                  ? "#ffffff"
+                  : "#166534",
+              fontWeight: 700,
+              fontSize,
+              cursor: "pointer",
+            }}
+          >
+            WhatsApp
+          </button>
+        )}
+
+        {targetPhone && (
+          <button
+            type="button"
+            onClick={() =>
+              handleToggleRowChannel(rowKey, "sms", {
+                phone: targetPhone,
+                email: currentEmail,
+                customerName: leadNameVal || currentLead?.name || "Customer",
+                hidePhone,
+                mergeTokens: tokensForRow,
+              })
+            }
+            style={{
+              padding: pad,
+              borderRadius: 7,
+              border: "1px solid #93c5fd",
+              background:
+                isRowOpen && currentRowState.channel === "sms"
+                  ? "#2563eb"
+                  : "#eff6ff",
+              color:
+                isRowOpen && currentRowState.channel === "sms"
+                  ? "#ffffff"
+                  : "#1e40af",
+              fontWeight: 700,
+              fontSize,
+              cursor: "pointer",
+            }}
+          >
+            SMS
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() =>
+            handleToggleRowChannel(rowKey, "email", {
+              phone: targetPhone || "",
+              email: currentEmail,
+              customerName: leadNameVal || currentLead?.name || "Customer",
+              hidePhone,
+              mergeTokens: tokensForRow,
+            })
+          }
+          style={{
+            padding: pad,
+            borderRadius: 7,
+            border: "1px solid #c4b5fd",
+            background:
+              isRowOpen && currentRowState.channel === "email"
+                ? "#7c3aed"
+                : "#f5f3ff",
+            color:
+              isRowOpen && currentRowState.channel === "email"
+                ? "#ffffff"
+                : "#5b21b6",
+            fontWeight: 700,
+            fontSize,
+            cursor: "pointer",
+          }}
+        >
+          Email
+        </button>
+      </>
+    );
+  }
+
+  const primaryTokens = {
+    ...activeMergeTokens,
+    phone: primaryPhoneVal,
+    mobile: primaryPhoneVal,
+    phone_number: primaryPhoneVal,
+  };
+  const isPrimaryOpen =
+    activeChannelTarget?.key === "primary" ||
+    activeSmsTarget?.key === "primary" ||
+    activeEmailTarget?.key === "primary";
+  const primaryOpenState = resolveRowTarget(
+    "primary",
+    primaryPhoneVal,
+    primaryTokens
+  );
 
   return (
     <section style={{ display: "grid", gap: 14 }}>
@@ -655,159 +807,25 @@ export default function DialerActiveCallCard({
                   {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
                 </span>
                 {primaryPhoneVal && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={(e) => onLocalCallClick?.(primaryPhoneVal, e)}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 7,
-                        border: "1px solid #15803d",
-                        background: "#16a34a",
-                        color: "#ffffff",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Call{" "}
-                      {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
-                    </button>
-                    <WhatsAppActionButton
-                      phone={primaryPhoneVal}
-                      lead={enrichedCurrentLeadForWhatsApp}
-                      campaign={campaignObjForLead}
-                      agentName={agentDisplayName}
-                      disposition={form.disposition}
-                      secondaryDisposition={selectedSecondaryDisposition}
-                      followUpAt={form.follow_up_at}
-                      remark={form.notes}
-                      templates={campaignObjForLead?.whatsapp_templates || []}
-                      callFields={callFields}
-                      forms={forms}
-                      variableDefaults={
-                        campaignObjForLead?.whatsapp_variable_defaults || {}
-                      }
-                      hidePhoneNumbers={hidePhone}
-                      onNotify={onNotify}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSetActiveSmsTarget?.(null);
-                        onSetActiveEmailTarget?.(null);
-                        onSetActiveWhatsAppTarget?.((prev) =>
-                          prev?.key === "primary"
-                            ? null
-                            : {
-                                key: "primary",
-                                phone: primaryPhoneVal,
-                                hidePhone,
-                                mergeTokens: {
-                                  ...activeMergeTokens,
-                                  phone: primaryPhoneVal,
-                                  mobile: primaryPhoneVal,
-                                  phone_number: primaryPhoneVal,
-                                },
-                              }
-                        );
-                      }}
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: 7,
-                        border: "1px solid #86efac",
-                        background:
-                          activeWhatsAppTarget?.key === "primary"
-                            ? "#15803d"
-                            : "#f0fdf4",
-                        color:
-                          activeWhatsAppTarget?.key === "primary"
-                            ? "#ffffff"
-                            : "#166534",
-                        fontWeight: 700,
-                        fontSize: 12,
-                        cursor: "pointer",
-                      }}
-                    >
-                      WA Template
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSetActiveEmailTarget?.(null);
-                        onSetActiveSmsTarget?.((prev) =>
-                          prev?.key === "primary"
-                            ? null
-                            : {
-                                key: "primary",
-                                phone: primaryPhoneVal,
-                                hidePhone,
-                                mergeTokens: {
-                                  ...activeMergeTokens,
-                                  phone: primaryPhoneVal,
-                                  mobile: primaryPhoneVal,
-                                  phone_number: primaryPhoneVal,
-                                },
-                              }
-                        );
-                      }}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 7,
-                        border: "1px solid #93c5fd",
-                        background:
-                          activeSmsTarget?.key === "primary"
-                            ? "#2563eb"
-                            : "#eff6ff",
-                        color:
-                          activeSmsTarget?.key === "primary"
-                            ? "#ffffff"
-                            : "#1e40af",
-                        fontWeight: 700,
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      SMS
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={(e) => onLocalCallClick?.(primaryPhoneVal, e)}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: 7,
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12.5,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Call {hidePhone ? maskPhone(primaryPhoneVal) : primaryPhoneVal}
+                  </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetActiveSmsTarget?.(null);
-                    onSetActiveEmailTarget?.((prev) =>
-                      prev?.key === "primary"
-                        ? null
-                        : {
-                            key: "primary",
-                            email: currentEmail,
-                            customerName:
-                              leadNameVal || currentLead?.name || "Customer",
-                            mergeTokens: activeMergeTokens,
-                          }
-                    );
-                  }}
-                  style={{
-                    padding: "6px 12px",
-                    borderRadius: 7,
-                    border: "1px solid #c4b5fd",
-                    background:
-                      activeEmailTarget?.key === "primary"
-                        ? "#7c3aed"
-                        : "#f5f3ff",
-                    color:
-                      activeEmailTarget?.key === "primary"
-                        ? "#ffffff"
-                        : "#5b21b6",
-                    fontWeight: 700,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  Email
-                </button>
+                {renderChannelRowButtons("primary", primaryPhoneVal, primaryTokens, false)}
 
                 {canEditPrimaryPhone && (
                   <button
@@ -830,186 +848,94 @@ export default function DialerActiveCallCard({
             )}
           </div>
 
-          {activeWhatsAppTarget?.key === "primary" && primaryPhoneVal && (
-            <WhatsAppComposerBox
-              phone={activeWhatsAppTarget.phone}
-              hidePhone={activeWhatsAppTarget.hidePhone}
-              templates={effectiveWaTemplates}
-              mergeTokens={activeWhatsAppTarget.mergeTokens}
-              onClose={() => onSetActiveWhatsAppTarget?.(null)}
+          {isPrimaryOpen && (
+            <UnifiedChannelComposerBox
+              channel={primaryOpenState.channel}
+              phone={primaryOpenState.phone}
+              email={primaryOpenState.email}
+              customerName={primaryOpenState.customerName}
+              hidePhone={primaryOpenState.hidePhone}
+              waTemplates={waTemplates}
+              smsTemplates={smsTemplates}
+              emailTemplates={emailTemplates}
+              mergeTokens={primaryOpenState.mergeTokens}
+              onClose={() => {
+                onSetActiveChannelTarget?.(null);
+                onSetActiveSmsTarget?.(null);
+                onSetActiveEmailTarget?.(null);
+              }}
               onNotify={onNotify}
             />
           )}
 
-          {activeSmsTarget?.key === "primary" && primaryPhoneVal && (
-            <SmsComposerBox
-              phone={activeSmsTarget.phone}
-              hidePhone={activeSmsTarget.hidePhone}
-              templates={smsTemplates}
-              mergeTokens={activeSmsTarget.mergeTokens}
-              onClose={() => onSetActiveSmsTarget?.(null)}
-              onNotify={onNotify}
-            />
-          )}
+          {extraNumbers.map((altPhone, altIdx) => {
+            const altKey = `alt-${altIdx}`;
+            const altTokens = {
+              ...activeMergeTokens,
+              phone: altPhone,
+              mobile: altPhone,
+              phone_number: altPhone,
+            };
+            const isAltOpen =
+              activeChannelTarget?.key === altKey ||
+              activeSmsTarget?.key === altKey ||
+              activeEmailTarget?.key === altKey;
+            const altOpenState = resolveRowTarget(altKey, altPhone, altTokens);
 
-          {activeEmailTarget?.key === "primary" && (
-            <EmailComposerBox
-              initialEmail={activeEmailTarget.email}
-              customerName={activeEmailTarget.customerName}
-              templates={emailTemplates}
-              mergeTokens={activeEmailTarget.mergeTokens}
-              onClose={() => onSetActiveEmailTarget?.(null)}
-              onNotify={onNotify}
-            />
-          )}
-
-          {extraNumbers.map((altPhone, altIdx) => (
-            <Fragment key={altPhone}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  flexWrap: "wrap",
-                }}
-              >
-                <span style={{ fontSize: 13, color: "#334155" }}>
-                  {hidePhone ? maskPhone(altPhone) : altPhone}
-                </span>
-                <button
-                  type="button"
-                  onClick={(e) => onLocalCallClick?.(altPhone, e)}
+            return (
+              <Fragment key={altPhone}>
+                <div
                   style={{
-                    padding: "5px 11px",
-                    borderRadius: 7,
-                    border: "1px solid #15803d",
-                    background: "#16a34a",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
                   }}
                 >
-                  Call {hidePhone ? maskPhone(altPhone) : altPhone}
-                </button>
-                <WhatsAppActionButton
-                  phone={altPhone}
-                  lead={enrichedCurrentLeadForWhatsApp}
-                  campaign={campaignObjForLead}
-                  agentName={agentDisplayName}
-                  disposition={form.disposition}
-                  secondaryDisposition={selectedSecondaryDisposition}
-                  followUpAt={form.follow_up_at}
-                  remark={form.notes}
-                  templates={campaignObjForLead?.whatsapp_templates || []}
-                  callFields={callFields}
-                  forms={forms}
-                  variableDefaults={
-                    campaignObjForLead?.whatsapp_variable_defaults || {}
-                  }
-                  hidePhoneNumbers={hidePhone}
-                  onNotify={onNotify}
-                  compact
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetActiveEmailTarget?.(null);
-                    onSetActiveSmsTarget?.((prev) =>
-                      prev?.key === `alt-${altIdx}`
-                        ? null
-                        : {
-                            key: `alt-${altIdx}`,
-                            phone: altPhone,
-                            hidePhone,
-                            mergeTokens: {
-                              ...activeMergeTokens,
-                              phone: altPhone,
-                              mobile: altPhone,
-                              phone_number: altPhone,
-                            },
-                          }
-                    );
-                  }}
-                  style={{
-                    padding: "5px 10px",
-                    borderRadius: 7,
-                    border: "1px solid #93c5fd",
-                    background:
-                      activeSmsTarget?.key === `alt-${altIdx}`
-                        ? "#2563eb"
-                        : "#eff6ff",
-                    color:
-                      activeSmsTarget?.key === `alt-${altIdx}`
-                        ? "#ffffff"
-                        : "#1e40af",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  SMS
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetActiveSmsTarget?.(null);
-                    onSetActiveEmailTarget?.((prev) =>
-                      prev?.key === `alt-${altIdx}`
-                        ? null
-                        : {
-                            key: `alt-${altIdx}`,
-                            email: currentEmail,
-                            customerName:
-                              leadNameVal || currentLead?.name || "Customer",
-                            mergeTokens: activeMergeTokens,
-                          }
-                    );
-                  }}
-                  style={{
-                    padding: "5px 10px",
-                    borderRadius: 7,
-                    border: "1px solid #c4b5fd",
-                    background:
-                      activeEmailTarget?.key === `alt-${altIdx}`
-                        ? "#7c3aed"
-                        : "#f5f3ff",
-                    color:
-                      activeEmailTarget?.key === `alt-${altIdx}`
-                        ? "#ffffff"
-                        : "#5b21b6",
-                    fontWeight: 700,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  Email
-                </button>
-              </div>
+                  <span style={{ fontSize: 13, color: "#334155" }}>
+                    {hidePhone ? maskPhone(altPhone) : altPhone}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => onLocalCallClick?.(altPhone, e)}
+                    style={{
+                      padding: "5px 11px",
+                      borderRadius: 7,
+                      border: "1px solid #15803d",
+                      background: "#16a34a",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Call {hidePhone ? maskPhone(altPhone) : altPhone}
+                  </button>
+                  {renderChannelRowButtons(altKey, altPhone, altTokens, true)}
+                </div>
 
-              {activeSmsTarget?.key === `alt-${altIdx}` && (
-                <SmsComposerBox
-                  phone={activeSmsTarget.phone}
-                  hidePhone={activeSmsTarget.hidePhone}
-                  templates={smsTemplates}
-                  mergeTokens={activeSmsTarget.mergeTokens}
-                  onClose={() => onSetActiveSmsTarget?.(null)}
-                  onNotify={onNotify}
-                />
-              )}
-
-              {activeEmailTarget?.key === `alt-${altIdx}` && (
-                <EmailComposerBox
-                  initialEmail={activeEmailTarget.email}
-                  customerName={activeEmailTarget.customerName}
-                  templates={emailTemplates}
-                  mergeTokens={activeEmailTarget.mergeTokens}
-                  onClose={() => onSetActiveEmailTarget?.(null)}
-                  onNotify={onNotify}
-                />
-              )}
-            </Fragment>
-          ))}
+                {isAltOpen && (
+                  <UnifiedChannelComposerBox
+                    channel={altOpenState.channel}
+                    phone={altOpenState.phone}
+                    email={altOpenState.email}
+                    customerName={altOpenState.customerName}
+                    hidePhone={altOpenState.hidePhone}
+                    waTemplates={waTemplates}
+                    smsTemplates={smsTemplates}
+                    emailTemplates={emailTemplates}
+                    mergeTokens={altOpenState.mergeTokens}
+                    onClose={() => {
+                      onSetActiveChannelTarget?.(null);
+                      onSetActiveSmsTarget?.(null);
+                      onSetActiveEmailTarget?.(null);
+                    }}
+                    onNotify={onNotify}
+                  />
+                )}
+              </Fragment>
+            );
+          })}
 
           {addingPhone && (
             <div
