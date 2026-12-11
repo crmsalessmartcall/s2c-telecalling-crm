@@ -1,14 +1,12 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+import {
+  isUuid,
+  normalizeChannelTemplateRow,
+  resolveTemplatePlaceholders,
+} from "@/lib/commChannelHelper";
 
 const TABLE_CANDIDATES = ["campaign_email_templates", "email_templates"];
-
-function isUuid(val) {
-  return UUID_REGEX.test(String(val || "").trim());
-}
 
 function getBearerToken(request) {
   const authHeader =
@@ -118,63 +116,6 @@ function isMissingTableError(err) {
     msg.includes("could not find the table") ||
     msg.includes("schema cache")
   );
-}
-
-function resolvePlaceholdersObject(source) {
-  const candidate =
-    source?.variable_defaults ??
-    source?.variable_fallbacks ??
-    source?.default_placeholders ??
-    source?.fallback_values ??
-    source?.fallbacks;
-
-  if (!candidate) return {};
-  if (typeof candidate === "string") {
-    try {
-      const parsed = JSON.parse(candidate);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  return typeof candidate === "object" && !Array.isArray(candidate)
-    ? candidate
-    : {};
-}
-
-function normalizeTemplateRow(row) {
-  if (!row || typeof row !== "object") return row;
-  const placeholders = resolvePlaceholdersObject(row);
-  const resolvedName = String(row.name || row.template_name || "").trim();
-  const resolvedBody = String(
-    row.body ?? row.content ?? row.message ?? row.html_body ?? ""
-  );
-  const resolvedReplyTo = String(
-    row.reply_to_email || row.reply_to || ""
-  ).trim();
-  const isActive =
-    row.is_active !== undefined
-      ? Boolean(row.is_active)
-      : String(row.status || "active").toLowerCase() === "active";
-
-  return {
-    ...row,
-    name: resolvedName,
-    template_name: resolvedName,
-    body: resolvedBody,
-    content: row.content ?? resolvedBody,
-    reply_to: resolvedReplyTo,
-    reply_to_email: resolvedReplyTo,
-    project_id: row.project_id || row.campaign_id || null,
-    campaign_id: row.campaign_id || row.project_id || null,
-    variable_defaults: placeholders,
-    variable_fallbacks: placeholders,
-    default_placeholders: placeholders,
-    is_active: isActive,
-    status: row.status || (isActive ? "active" : "inactive"),
-  };
 }
 
 const OPTIONAL_COLS = [
@@ -379,7 +320,7 @@ export async function GET(request) {
     }
 
     const normalized = Array.isArray(finalRes?.data)
-      ? finalRes.data.map(normalizeTemplateRow)
+      ? finalRes.data.map((row) => normalizeChannelTemplateRow(row, "email"))
       : [];
 
     const sorted = [...normalized].sort(
@@ -456,7 +397,7 @@ export async function POST(request) {
     const createdByCandidate = String(
       profile?.id || body?.created_by || ""
     ).trim();
-    const placeholders = resolvePlaceholdersObject(body);
+    const placeholders = resolveTemplatePlaceholders(body);
     const replyTo = String(
       body?.reply_to_email ?? body?.reply_to ?? ""
     ).trim();
@@ -493,7 +434,7 @@ export async function POST(request) {
       );
     }
 
-    const normalized = normalizeTemplateRow(data);
+    const normalized = normalizeChannelTemplateRow(data, "email");
 
     return NextResponse.json(
       {
@@ -579,7 +520,7 @@ export async function PATCH(request) {
       body?.fallback_values !== undefined ||
       body?.fallbacks !== undefined
     ) {
-      const placeholders = resolvePlaceholdersObject(body);
+      const placeholders = resolveTemplatePlaceholders(body);
       updates.variable_defaults = placeholders;
       updates.variable_fallbacks = placeholders;
       updates.default_placeholders = placeholders;
@@ -623,7 +564,7 @@ export async function PATCH(request) {
       );
     }
 
-    const normalized = normalizeTemplateRow(data);
+    const normalized = normalizeChannelTemplateRow(data, "email");
 
     return NextResponse.json({
       ok: true,
