@@ -1,3 +1,4 @@
+import { isClosedStatusLike, resolveFollowUp } from "@/lib/dispositionConfig";
 export const PAGE_SIZE_OPTIONS = [10, 15, 25, 50, 100];
 export const MAX_PAGE_SIZE = 100;
 
@@ -152,8 +153,7 @@ export function getStatusBadgeStyle(status) {
 
 export function isLeadClosedOrDone(lead) {
   if (!lead || lead.is_deleted || lead.is_closed === true) return true;
-  const st = String(lead.status || "").toLowerCase();
-  if (["closed", "converted", "completed", "won", "lost"].includes(st)) return true;
+  if (isClosedStatusLike(lead.status)) return true;
   const disp = String(lead.disposition || "").trim().toLowerCase();
   return disp === "close" || disp === "closed";
 }
@@ -191,9 +191,9 @@ export function isDialableNow(lead, nowMs = Date.now()) {
   return isOverdueOrDueFollowUp(lead, nowMs) || isFreshDialableLead(lead, nowMs);
 }
 
-export function dispositionRequiresFollowUp(dispObj, dispName) {
+export function dispositionRequiresFollowUp(dispObj, dispName, secondaryName = "") {
   if (dispObj && typeof dispObj.requires_followup === "boolean") {
-    return dispObj.requires_followup;
+    return resolveFollowUp(dispObj, secondaryName);
   }
   const lower = String(dispName || "").toLowerCase();
   return (
