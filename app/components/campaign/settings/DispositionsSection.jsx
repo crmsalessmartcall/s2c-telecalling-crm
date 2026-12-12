@@ -553,7 +553,7 @@ export default function DispositionsSection({
                   )}
                 </tr>
                 {isEditing && editNames.length > 0 && (
-                  <tr>
+                  <tr> 
                     <td colSpan={colCount}>
                       <SecondaryRows
                         names={editNames}
