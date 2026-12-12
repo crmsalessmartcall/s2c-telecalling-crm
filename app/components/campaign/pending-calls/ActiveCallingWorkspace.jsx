@@ -1047,7 +1047,9 @@ export default function ActiveCallingWorkspace({
                       const nextSecList = extractSecondaryOptions(nextObj);
                       setSelectedSecondaryDisposition(nextSecList[0] || "");
                       setValidationError("");
-                      if (dispositionNeedsFollowUp(nextObj, nextDisp)) {
+                      if (
+                        dispositionNeedsFollowUp(nextObj, nextDisp, nextSecList[0] || "")
+                      ) {
                         const nowStr = toLocalDateTimeInputValue(Date.now());
                         setFollowUpDateTime((prev) =>
                           prev && prev >= nowStr ? prev : nowStr
@@ -1089,7 +1091,22 @@ export default function ActiveCallingWorkspace({
               <span>Secondary Disposition ({selectedDisposition})</span>
               <select
                 value={selectedSecondaryDisposition}
-                onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                onChange={(e) => {
+                  const nextSec = e.target.value;
+                  setSelectedSecondaryDisposition(nextSec);
+                  setValidationError("");
+                  const curObj = campaignDispositions.find(
+                    (d) =>
+                      d.name.toLowerCase() ===
+                      String(selectedDisposition || "").toLowerCase()
+                  );
+                  if (dispositionNeedsFollowUp(curObj, selectedDisposition, nextSec)) {
+                    const nowStr = toLocalDateTimeInputValue(Date.now());
+                    setFollowUpDateTime((prev) =>
+                      prev && prev >= nowStr ? prev : nowStr
+                    );
+                  }
+                }}
                 style={{
                   padding: "6px 10px",
                   borderRadius: 6,
