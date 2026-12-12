@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { isTenantAdminRole } from "@/lib/hierarchy";
+import { safeJsonFetch } from "@/lib/crmHelpers";
+import { DEFAULT_STATUSES } from "@/lib/dispositionConfig";
 import {
   clampOneMonthRange,
   classifyLeadBucket,
@@ -122,6 +124,9 @@ export default function ReportsSection({
   wallboardMode = false,
   onToggleWallboardMode,
   inactivityTimeoutMinutes = 15,
+  session = null,
+  campaignStatuses = [],
+  onLeadPatched,
 }) {
   const todayIstYmd = getTodayIstYmd();
 
@@ -343,6 +348,54 @@ export default function ReportsSection({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [leads, callLogs]);
 
+  // ---- Edit a lead's status straight from the report ----
+  const [savingStatusRowId, setSavingStatusRowId] = useState("");
+  const [statusEditError, setStatusEditError] = useState("");
+
+  function statusOptionsForProject(projectId, currentValue = "") {
+    const forProject = (campaignStatuses || []).filter(
+      (st) =>
+        projectId &&
+        (String(st.project_id || "") === String(projectId) ||
+          String(st.campaign_id || "") === String(projectId))
+    );
+    const names = (forProject.length > 0 ? forProject : DEFAULT_STATUSES).map(
+      (st) => st.name
+    );
+    const set = new Set(names);
+    if (currentValue && currentValue !== "-") set.add(currentValue);
+    return Array.from(set);
+  }
+
+  async function handleChangeLeadStatus(row, nextStatus) {
+    if (!row?.lead_id || !nextStatus || nextStatus === row.lead_status) return;
+    const token = session?.access_token;
+    if (!token) {
+      setStatusEditError("Session expired. Please sign in again.");
+      return;
+    }
+    setStatusEditError("");
+    setSavingStatusRowId(String(row.id));
+    const res = await safeJsonFetch("/api/leads", {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        id: row.lead_id,
+        lead_ids: [row.lead_id],
+        status: nextStatus,
+      }),
+    });
+    setSavingStatusRowId("");
+    if (!res.ok) {
+      setStatusEditError(res.data?.error || "Failed to update lead status.");
+      return;
+    }
+    onLeadPatched?.(row.lead_id, { status: nextStatus });
+  }
+
   const activeRange = useMemo(() => {
     const now = new Date();
     const nowMs = now.getTime();
@@ -499,6 +552,7 @@ export default function ReportsSection({
             source: source || "Direct / Unknown",
             provider: c.provider || "smartcall",
             status: c.status || "-",
+            lead_status: linkedLead?.status || "",
             disposition: c.disposition || "-",
             duration_seconds: durationSeconds,
             follow_up_at: c.follow_up_at || linkedLead?.follow_up_at || "",
@@ -581,6 +635,7 @@ export default function ReportsSection({
           source: String(l.source || "").trim() || "Direct / Unknown",
           provider: l.source || "smartcall",
           status: st,
+          lead_status: st,
           disposition: l.disposition || "-",
           duration_seconds: dur,
           follow_up_at: l.follow_up_at || "",
@@ -2373,6 +2428,11 @@ export default function ReportsSection({
           handleRunScheduleNow={handleRunScheduleNow}
           handleToggleSchedule={handleToggleSchedule}
           handleDeleteSchedule={handleDeleteSchedule}
+          canEditLeadStatus={!isAgentRole}
+          statusOptionsForProject={statusOptionsForProject}
+          onChangeLeadStatus={handleChangeLeadStatus}
+          savingStatusRowId={savingStatusRowId}
+          statusEditError={statusEditError}
         />
       )}
     </section>
