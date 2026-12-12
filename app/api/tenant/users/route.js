@@ -34,6 +34,63 @@ const ALL_MANAGEABLE_ROLES = new Set([
   "provisioning",
 ]);
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(v) {
+  return UUID_RE.test(String(v || "").trim());
+}
+
+// Log the real error on the server, return a generic message to the browser.
+function serverError(err) {
+  console.error("[tenant/users] unexpected error:", err);
+  return NextResponse.json(
+    { error: "Something went wrong. Please try again." },
+    { status: 500 }
+  );
+}
+
+// Accounts a tenant_admin must never be able to modify or delete, even if one
+// of them happens to share the tenant id.
+function isProtectedTarget(target) {
+  const r = String(target?.role || "").trim().toLowerCase();
+  return r === "super_admin" || GLOBAL_INTERNAL_ROLES.has(r);
+}
+
+// Tab lists must be plain short strings (they are stored and rendered later).
+function cleanTabList(list) {
+  return list
+    .filter((t) => typeof t === "string")
+    .map((t) => t.trim().slice(0, 60))
+    .filter(Boolean)
+    .slice(0, 100);
+}
+
+// Seat check used whenever an INACTIVE user is switched to ACTIVE.
+async function seatLimitResponse(supabase, isSuperAdmin, target) {
+  if (isSuperAdmin) return null;
+  if (!target.tenant_id || GLOBAL_INTERNAL_ROLES.has(target.role)) return null;
+
+  const activeSeats = await computeActiveSeats(supabase, target.tenant_id);
+  const { data: members } = await supabase
+    .from("profiles")
+    .select("id, is_active, role")
+    .eq("tenant_id", target.tenant_id);
+  const activeUsersCount = (members || []).filter(
+    (m) => m.is_active && !GLOBAL_INTERNAL_ROLES.has(m.role)
+  ).length;
+
+  if (activeUsersCount >= activeSeats) {
+    return NextResponse.json(
+      {
+        error: `Cannot activate user: all ${activeSeats} active seat(s) are currently in use. Disable another user first or request more seats.`,
+      },
+      { status: 409 }
+    );
+  }
+  return null;
+}
+
 function normalizeUserId(raw) {
   return String(raw || "")
     .trim()
@@ -98,6 +155,11 @@ export async function GET(req) {
         { error: "No tenant assigned to caller" },
         { status: 400 }
       );
+    }
+
+    // tenantId is placed inside a filter string below, so it must be a UUID.
+    if (tenantId && !isUuid(tenantId)) {
+      return NextResponse.json({ error: "Invalid tenant_id" }, { status: 400 });
     }
 
     if ((isSuperAdmin || isGlobalStaff) && !tenantId) {
@@ -227,7 +289,7 @@ export async function GET(req) {
       users: list,
     });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return serverError(err);
   }
 }
 
@@ -259,7 +321,7 @@ export async function POST(req) {
       );
     }
 
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const fullName = String(body.full_name || "").trim();
     const email = String(body.email || "").trim().toLowerCase();
     const password = String(body.password || "");
@@ -323,6 +385,10 @@ export async function POST(req) {
       : isSuperAdmin
       ? body.tenant_id || caller.profile.tenant_id || null
       : caller.profile.tenant_id;
+
+    if (tenantId && !isUuid(tenantId)) {
+      return NextResponse.json({ error: "Invalid tenant_id" }, { status: 400 });
+    }
 
     let mgrReportsTo = null;
     if (!isGlobalInternal && tenantId) {
@@ -422,10 +488,10 @@ export async function POST(req) {
       is_active: true,
       ...(isSuperAdmin ? { created_by_super_admin: true } : {}),
       ...(Array.isArray(body.visible_tabs)
-        ? { visible_tabs: body.visible_tabs }
+        ? { visible_tabs: cleanTabList(body.visible_tabs) }
         : {}),
       ...(Array.isArray(body.hidden_tabs)
-        ? { hidden_tabs: body.hidden_tabs }
+        ? { hidden_tabs: cleanTabList(body.hidden_tabs) }
         : {}),
       ...(body.permissions && typeof body.permissions === "object"
         ? { permissions: body.permissions }
@@ -445,7 +511,7 @@ export async function POST(req) {
 
     return NextResponse.json({ user: created }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return serverError(err);
   }
 }
 
@@ -477,7 +543,7 @@ export async function PATCH(req) {
       );
     }
 
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const profileRowId =
       body.id ||
       body.profile_id ||
@@ -512,6 +578,22 @@ export async function PATCH(req) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
+    // A tenant_admin must not be able to reset the password of, edit, or
+    // disable a super_admin / global staff account (account takeover).
+    if (!isSuperAdmin && isProtectedTarget(target)) {
+      return NextResponse.json(
+        { error: "You are not allowed to modify this account." },
+        { status: 403 }
+      );
+    }
+
+    // Seat limit applies to EVERY path that re-activates a user, not only the
+    // "toggle active" shortcut (previously adding any extra field skipped it).
+    if (body.is_active === true && !target.is_active) {
+      const seatBlock = await seatLimitResponse(supabase, isSuperAdmin, target);
+      if (seatBlock) return seatBlock;
+    }
+
     if (
       body.action === "reset_password" ||
       (typeof body.password === "string" && body.password)
@@ -536,32 +618,7 @@ export async function PATCH(req) {
     }
 
     if (typeof body.is_active === "boolean" && Object.keys(body).length <= 3) {
-      if (
-        !isSuperAdmin &&
-        body.is_active &&
-        !target.is_active &&
-        target.tenant_id &&
-        !GLOBAL_INTERNAL_ROLES.has(target.role)
-      ) {
-        const activeSeats = await computeActiveSeats(supabase, target.tenant_id);
-        const { data: members } = await supabase
-          .from("profiles")
-          .select("id, is_active, role")
-          .eq("tenant_id", target.tenant_id);
-        const activeUsersCount = (members || []).filter(
-          (m) => m.is_active && !GLOBAL_INTERNAL_ROLES.has(m.role)
-        ).length;
-
-        if (activeUsersCount >= activeSeats) {
-          return NextResponse.json(
-            {
-              error: `Cannot activate user: all ${activeSeats} active seat(s) are currently in use. Disable another user first or request more seats.`,
-            },
-            { status: 409 }
-          );
-        }
-      }
-
+      // (seat limit was already checked above)
       const { data: updated, error: updErr } = await supabase
         .from("profiles")
         .update({ is_active: body.is_active })
@@ -658,6 +715,9 @@ export async function PATCH(req) {
     }
 
     if (isSuperAdmin && "tenant_id" in body) {
+      if (body.tenant_id && !isUuid(body.tenant_id)) {
+        return NextResponse.json({ error: "Invalid tenant_id" }, { status: 400 });
+      }
       updates.tenant_id = GLOBAL_INTERNAL_ROLES.has(nextRole)
         ? null
         : body.tenant_id || null;
@@ -706,10 +766,10 @@ export async function PATCH(req) {
     }
 
     if (Array.isArray(body.visible_tabs)) {
-      updates.visible_tabs = body.visible_tabs;
+      updates.visible_tabs = cleanTabList(body.visible_tabs);
     }
     if (Array.isArray(body.hidden_tabs)) {
-      updates.hidden_tabs = body.hidden_tabs;
+      updates.hidden_tabs = cleanTabList(body.hidden_tabs);
     }
     if (body.permissions && typeof body.permissions === "object") {
       updates.permissions = {
@@ -750,7 +810,7 @@ export async function PATCH(req) {
 
     return NextResponse.json({ ok: true, user: updatedUser });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return serverError(err);
   }
 }
 
@@ -808,7 +868,7 @@ export async function DELETE(req) {
 
     let targetQuery = supabase
       .from("profiles")
-      .select("id, tenant_id")
+      .select("id, tenant_id, role")
       .eq("id", profileRowId);
 
     if (isTenantAdmin && tenantId) {
@@ -821,15 +881,25 @@ export async function DELETE(req) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
+    if (!isSuperAdmin && isProtectedTarget(target)) {
+      return NextResponse.json(
+        { error: "You are not allowed to delete this account." },
+        { status: 403 }
+      );
+    }
+
     let delQuery = supabase.from("profiles").delete().eq("id", profileRowId);
     if (isTenantAdmin && tenantId) {
       delQuery = delQuery.eq("tenant_id", tenantId);
     }
-    await delQuery;
+    const { error: delErr } = await delQuery;
+    if (delErr) {
+      return NextResponse.json({ error: delErr.message }, { status: 400 });
+    }
     await supabase.auth.admin.deleteUser(profileRowId).catch(() => {});
 
     return NextResponse.json({ ok: true, deleted_id: profileRowId });
   } catch (err) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return serverError(err);
   }
 }
