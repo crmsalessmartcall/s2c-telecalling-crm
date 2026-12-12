@@ -11,6 +11,9 @@ export default function PendingCallsQueueTable({
   counts,
   isManagerRole,
   filteredPendingLeads,
+  tableLeads,
+  queueTotalCount,
+  queueUnassignedCount,
   queueFilter,
   setQueueFilter,
   selectedDispositionFilter,
@@ -28,6 +31,15 @@ export default function PendingCallsQueueTable({
   userById,
   onStartCallingQueue,
 }) {
+  // Rows shown in the table: only the user's own assigned leads (unassigned
+  // leads are counted and called after them, but not listed).
+  const rowLeads = Array.isArray(tableLeads) ? tableLeads : filteredPendingLeads;
+  // Total callable queue (own + unassigned) used by "Start Calling".
+  const queueTotal =
+    typeof queueTotalCount === "number" ? queueTotalCount : filteredPendingLeads.length;
+  const unassignedWaiting =
+    typeof queueUnassignedCount === "number" ? queueUnassignedCount : 0;
+
   return (
     <section style={{ display: "grid", gap: 14 }}>
       <div
@@ -56,9 +68,7 @@ export default function PendingCallsQueueTable({
           </h3>
           <div style={{ fontSize: 12, color: "#64748b" }}>
             {counts.total} pending
-            {isManagerRole
-              ? ` (your assigned leads only · ${counts.followUps} follow-ups, ${counts.overdue} overdue, ${counts.fresh} fresh)`
-              : ` (${counts.assignedToMe} assigned to you + ${counts.unassigned} unassigned · ${counts.followUps} follow-ups, ${counts.overdue} overdue, ${counts.fresh} fresh)`}
+            {` (${counts.assignedToMe} assigned to you + ${counts.unassigned} unassigned · ${counts.followUps} follow-ups, ${counts.overdue} overdue, ${counts.fresh} fresh)`}
             .
           </div>
         </div>
@@ -66,21 +76,21 @@ export default function PendingCallsQueueTable({
         <button
           type="button"
           onClick={() => onStartCallingQueue(null)}
-          disabled={filteredPendingLeads.length === 0}
+          disabled={queueTotal === 0}
           style={{
             padding: "8px 16px",
             borderRadius: 8,
             border: "1px solid #15803d",
             background:
-              filteredPendingLeads.length === 0 ? "#94a3b8" : "#16a34a",
+              queueTotal === 0 ? "#94a3b8" : "#16a34a",
             color: "#ffffff",
             fontWeight: 700,
             fontSize: 13,
             cursor:
-              filteredPendingLeads.length === 0 ? "not-allowed" : "pointer",
+              queueTotal === 0 ? "not-allowed" : "pointer",
           }}
         >
-          Start Calling ({filteredPendingLeads.length})
+          Start Calling ({queueTotal})
         </button>
       </div>
 
@@ -271,7 +281,7 @@ export default function PendingCallsQueueTable({
             </tr>
           </thead>
           <tbody>
-            {filteredPendingLeads.map((lead) => {
+            {rowLeads.map((lead) => {
               const followUp = isFollowUpLead(lead);
               const isOverdue =
                 Boolean(lead.follow_up_at) &&
@@ -382,13 +392,33 @@ export default function PendingCallsQueueTable({
                 </tr>
               );
             })}
-            {filteredPendingLeads.length === 0 && (
+            {rowLeads.length === 0 && (
               <tr>
                 <td
                   colSpan="7"
                   style={{ color: "#64748b", padding: 18, textAlign: "center" }}
                 >
-                  No pending calls match the selected filter.
+                  {unassignedWaiting > 0
+                    ? `No leads are assigned to you right now. ${unassignedWaiting} unassigned lead(s) are waiting - click "Start Calling" to take them one by one.`
+                    : "No pending calls match the selected filter."}
+                </td>
+              </tr>
+            )}
+            {rowLeads.length > 0 && unassignedWaiting > 0 && (
+              <tr>
+                <td
+                  colSpan="7"
+                  style={{
+                    color: "#475569",
+                    background: "#f8fafc",
+                    padding: 12,
+                    textAlign: "center",
+                    fontSize: 12.5,
+                  }}
+                >
+                  + {unassignedWaiting} unassigned lead(s) will come up for calling
+                  after your assigned leads. Each one is assigned to you when you
+                  call it.
                 </td>
               </tr>
             )}
