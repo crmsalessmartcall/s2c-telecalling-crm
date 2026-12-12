@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { applyMergeTokens, maskPhone } from "./dialerHelpers";
 import { logChannelSend } from "@/lib/logChannelSend";
+import { openChannelApp } from "@/lib/openChannel";
 
 function getTemplateBody(tpl, fallback = "") {
   if (!tpl) return fallback;
@@ -138,67 +139,30 @@ export function UnifiedChannelComposerBox({
       onNotify?.("Please enter a message first.");
       return;
     }
-
-    const trackSend = () =>
-      logChannelSend({
-        channel,
-        leadId: mergeTokens?.lead_id,
-        projectId: mergeTokens?.campaign_id,
-        source: "dialer",
-      });
-
-    if (channel === "whatsapp") {
-      trackSend();
-      const digits = String(phone || "").replace(/\D/g, "");
-      if (typeof window !== "undefined") {
-        const waUrl = digits
-          ? `https://wa.me/${digits}?text=${encodeURIComponent(mergedBody)}`
-          : `https://wa.me/?text=${encodeURIComponent(mergedBody)}`;
-        window.open(waUrl, "_blank", "noopener,noreferrer");
-      }
-      onNotify?.(
-        `Opened WhatsApp for ${hidePhone ? maskPhone(phone) : phone || customerName || "prospect"}.`
-      );
-      onClose?.();
+    if (channel === "sms" && !String(phone || "").replace(/[^+\d]/g, "")) {
+      onNotify?.("No phone number available for SMS.");
       return;
     }
-
-    if (channel === "sms") {
-      const cleanedPhone = String(phone || "").replace(/[^+\d]/g, "");
-      if (!cleanedPhone) {
-        onNotify?.("No phone number available for SMS.");
-        return;
-      }
-      trackSend();
-      if (typeof window !== "undefined") {
-        window.location.href = `sms:${cleanedPhone}?body=${encodeURIComponent(mergedBody)}`;
-      }
-      onNotify?.(
-        `Opened mobile SMS app for ${hidePhone ? maskPhone(phone) : phone}.`
-      );
-      onClose?.();
-      return;
-    }
-
     const cleanTo = String(recipientEmail || "").trim();
-    const cleanSubject = applyMergeTokens(subjectText.trim(), mergeTokens);
-    if (!cleanTo && !cleanSubject && !mergedBody) {
-      onNotify?.("Enter an email address or message before opening Email.");
+    if (channel === "email" && !cleanTo) {
+      onNotify?.("Enter an email address before opening Email.");
       return;
     }
-    trackSend();
-    if (typeof window !== "undefined") {
-      const query = new URLSearchParams();
-      if (cleanSubject) query.set("subject", cleanSubject);
-      if (mergedBody) query.set("body", mergedBody);
-      const qs = query.toString();
-      window.location.href = `mailto:${encodeURIComponent(cleanTo)}${qs ? `?${qs}` : ""}`;
-    }
-    onNotify?.(
-      `Opened email app${
-        cleanTo ? ` for ${cleanTo}` : customerName ? ` for ${customerName}` : ""
-      }.`
-    );
+
+    logChannelSend({
+      channel,
+      leadId: mergeTokens?.lead_id,
+      projectId: mergeTokens?.campaign_id,
+      source: "dialer",
+    });
+    const msg = openChannelApp({
+      channel,
+      phone,
+      email: cleanTo,
+      subject: applyMergeTokens(subjectText.trim(), mergeTokens),
+      body: mergedBody,
+    });
+    onNotify?.(msg || "Opened.");
     onClose?.();
   }
 
