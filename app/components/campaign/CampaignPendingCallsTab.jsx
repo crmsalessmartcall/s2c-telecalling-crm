@@ -375,6 +375,17 @@ export default function CampaignPendingCallsTab({
     skippedLeadIds,
   ]);
 
+  // The table lists only leads assigned to the current user. Unassigned leads
+  // are counted (and called after the own leads, each one being assigned to the
+  // caller when it is called) but are not listed as rows.
+  const ownPendingLeads = useMemo(() => {
+    const uid = profile?.id ? String(profile.id) : "";
+    if (!uid) return filteredPendingLeads;
+    return filteredPendingLeads.filter(
+      (l) => l.assigned_to && String(l.assigned_to) === uid
+    );
+  }, [filteredPendingLeads, profile?.id]);
+
   const activeCallLead = useMemo(() => {
     if (!activeCallLeadId) return null;
     return (
@@ -1043,6 +1054,9 @@ export default function CampaignPendingCallsTab({
       counts={counts}
       isManagerRole={isManagerRole}
       filteredPendingLeads={filteredPendingLeads}
+      tableLeads={ownPendingLeads}
+      queueTotalCount={filteredPendingLeads.length}
+      queueUnassignedCount={filteredPendingLeads.length - ownPendingLeads.length}
       queueFilter={queueFilter}
       setQueueFilter={setQueueFilter}
       selectedDispositionFilter={selectedDispositionFilter}
