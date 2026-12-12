@@ -395,6 +395,26 @@ function tableForKind(kind) {
   return "dispositions";
 }
 
+function cleanSecondaryConfig(raw) {
+  let list = raw;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((s) => ({
+      name: String(s?.name || "").trim(),
+      requires_followup:
+        typeof s?.requires_followup === "boolean" ? s.requires_followup : null,
+      linked_status: String(s?.linked_status || "").trim(),
+    }))
+    .filter((s) => s.name);
+}
+
 function isMissingColumnError(err, colName) {
   const msg = String(err?.message || "").toLowerCase();
   return (
@@ -411,6 +431,8 @@ const OPTIONAL_SCHEMA_COLS = [
   "is_editable",
   "secondary_options",
   "requires_followup",
+  "linked_status",
+  "secondary_config",
   "options",
   "field_type",
   "field_key",
@@ -817,6 +839,8 @@ export async function POST(req) {
           ? d.secondary_options
           : [],
         requires_followup: Boolean(d?.requires_followup),
+        linked_status: String(d?.linked_status || "").trim() || null,
+        secondary_config: cleanSecondaryConfig(d?.secondary_config),
       };
       if (isUuid(d?.id)) payload.id = d.id;
     } else if (kind === "field") {
@@ -1109,6 +1133,12 @@ export async function PATCH(req) {
           : {}),
         ...(d?.requires_followup !== undefined
           ? { requires_followup: Boolean(d.requires_followup) }
+          : {}),
+        ...(d?.linked_status !== undefined
+          ? { linked_status: String(d.linked_status || "").trim() || null }
+          : {}),
+        ...(d?.secondary_config !== undefined
+          ? { secondary_config: cleanSecondaryConfig(d.secondary_config) }
           : {}),
       };
     } else if (kind === "field") {
