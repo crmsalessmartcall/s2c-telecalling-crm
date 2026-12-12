@@ -5,6 +5,8 @@ import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canUserManageCampaignSettings } from "@/lib/hierarchy";
 import CampaignWhatsAppTemplatesTab from "@/app/components/whatsapp/CampaignWhatsAppTemplatesTab";
 import DispositionsSection from "./settings/DispositionsSection";
+import StatusesSection from "./settings/StatusesSection";
+import useCampaignStatuses from "@/lib/useCampaignStatuses";
 import CampaignFieldsSection from "./settings/CampaignFieldsSection";
 import DispositionFormsSection from "./settings/DispositionFormsSection";
 import SmsTemplatesSection from "./settings/SmsTemplatesSection";
@@ -20,6 +22,7 @@ import {
 
 const SETTINGS_SECTIONS = [
   { id: "all", label: "All Settings" },
+  { id: "status", label: "Lead Status" },
   { id: "disposition", label: "Disposition" },
   { id: "fields", label: "Campaign Field" },
   { id: "forms", label: "Create Form" },
@@ -132,6 +135,12 @@ export default function CampaignSettingsTab(props) {
 
   const currentCampaign = campaign || project || null;
   const campaignId = currentCampaign?.id ? String(currentCampaign.id) : "";
+  const {
+    statuses: campaignStatuses,
+    usingDefaults: statusesUsingDefaults,
+    tableMissing: statusesTableMissing,
+    reload: reloadStatuses,
+  } = useCampaignStatuses(session?.access_token || "", campaignId);
   const effectiveTenantId = String(
     selectedTenantScope ||
       currentCampaign?.tenant_id ||
@@ -488,6 +497,7 @@ export default function CampaignSettingsTab(props) {
   ]);
 
   const sectionCounts = {
+    status: campaignStatuses.length,
     disposition: resolvedDispositions.length,
     fields: resolvedCallFields.length,
     forms: resolvedForms.length,
@@ -856,6 +866,20 @@ export default function CampaignSettingsTab(props) {
         )}
       </div>
 
+      {(activeSection === "all" || activeSection === "status") && campaignId && (
+        <StatusesSection
+          key={`status-${campaignId}`}
+          session={session}
+          campaign={currentCampaign}
+          effectiveCanManage={effectiveCanManage}
+          statuses={campaignStatuses}
+          usingDefaults={statusesUsingDefaults}
+          tableMissing={statusesTableMissing}
+          onReload={reloadStatuses}
+          onNotify={onNotify}
+        />
+      )}
+
       {(activeSection === "all" || activeSection === "disposition") &&
         campaignId && (
           <DispositionsSection
@@ -866,6 +890,7 @@ export default function CampaignSettingsTab(props) {
             campaign={currentCampaign}
             effectiveCanManage={effectiveCanManage}
             dispositions={resolvedDispositions}
+            statuses={campaignStatuses}
             onDispositionsChange={(nextList) => {
               setFetchedDispositions(nextList);
               onUpdateCampaignConfig?.((cur) => ({
