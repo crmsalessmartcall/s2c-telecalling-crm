@@ -1,1702 +1,1076 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { parseCsvRows, safeJsonFetch } from "@/lib/crmHelpers";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { safeJsonFetch } from "@/lib/crmHelpers";
+import ActiveCallingWorkspace from "./pending-calls/ActiveCallingWorkspace";
+import PendingCallsQueueTable from "./pending-calls/PendingCallsQueueTable";
 import {
-  buildLeadCsvSample,
-  getTenantSampleUserIds,
-} from "@/lib/leadSampleHelpers";
+  canRoleMakePendingCalls,
+  dispositionNeedsFollowUp,
+  extractSecondaryOptions,
+  getCustomFields,
+  getInteractionHistory,
+  getSavedFormDataMap,
+  getSecondaryDisposition,
+  getUploadTypeLabel,
+  isFollowUpLead,
+  isFreshUnattendedLead,
+  isLeadEligibleForRoleQueue,
+  isManagerLikeRole,
+  isPendingCallLead,
+  maskPhone,
+  sortOwnFirstThenUnassigned,
+  toLocalDateTimeInputValue,
+} from "./pending-calls/queueSelectors";
+import { triggerTelephoneDialer } from "./pending-calls/templateMerge";
 
-function toKey(raw) {
-  return String(raw || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+const PHONE_EDIT_ROLES = new Set([
+  "supervisor",
+  "sv",
+  "team_leader",
+  "team_lead",
+  "tl",
+]);
+
+function sanitizePhoneInput(rawPhone) {
+  return String(rawPhone || "")
+    .replace(/[^\d+\s()-]/g, "")
+    .trim();
 }
 
-function escapeCsvCell(val) {
-  const str = val === null || val === undefined ? "" : String(val);
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function getDigits(val) {
-  return String(val || "").replace(/\D/g, "");
-}
-
-function buildDefaultTwoLeadPayload(teamUsers = []) {
-  const { firstUserId, secondUserId } = getTenantSampleUserIds(teamUsers);
-  return JSON.stringify(
-    {
-      leads: [
-        {
-          name: "Rahul Sharma",
-          phone: "9876543210",
-          email: "rahul@example.com",
-          serial_number: "SN-1001",
-          user_id: firstUserId,
-        },
-        {
-          name: "Priya Nair",
-          phone: "9876543211",
-          email: "priya@example.com",
-          serial_number: "SN-1002",
-          user_id: secondUserId,
-        },
-      ],
-    },
-    null,
-    2
-  );
-}
-
-function extractComparableRecord(rowObj, uniqueKey) {
-  const cf =
-    rowObj.custom_fields && typeof rowObj.custom_fields === "object"
-      ? rowObj.custom_fields
-      : {};
-  const payload = {
-    name: String(rowObj.name || "").trim(),
-    phone: getDigits(rowObj.phone) || String(rowObj.phone || "").trim(),
-    email: String(rowObj.email || "").trim().toLowerCase(),
-    notes: String(rowObj.notes || "").trim(),
-    user_id: String(rowObj.user_id || "").trim(),
-    custom_fields: cf,
-  };
-  const uniqueVal =
-    uniqueKey === "phone"
-      ? getDigits(rowObj.phone)
-      : uniqueKey === "email"
-      ? String(rowObj.email || "").trim().toLowerCase()
-      : uniqueKey === "name"
-      ? String(rowObj.name || "").trim().toLowerCase()
-      : String(rowObj[uniqueKey] ?? cf[uniqueKey] ?? "")
-          .trim()
-          .toLowerCase();
-
-  return {
-    uniqueVal,
-    signature: JSON.stringify(payload),
-    payload,
-  };
-}
-
-const UPLOAD_CHUNK_SIZE = 200; // rows per request, keeps each call well under server time limits
-const STALE_PROCESSING_MS = 30 * 60 * 1000; // "Processing" with no finish after 30 min = interrupted
-
-function normalizeDbLog(row) {
-  const status = row.status || "Imported";
-  const createdAt = row.created_at || row.createdAt || new Date().toISOString();
-  const lastTouch = row.updated_at || row.summary?.last_progress_at || createdAt;
-  const isStale =
-    status === "Processing" &&
-    Date.now() - new Date(lastTouch).getTime() > STALE_PROCESSING_MS;
-  return {
-    isStale,
-    id: row.id,
-    fileName: row.file_name || row.fileName || "upload.csv",
-    uploadedByName: row.uploaded_by_name || row.uploadedByName || "Unknown",
-    uploadedByRole: row.uploaded_by_role || row.uploadedByRole || "staff",
-    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
-    status: row.status || "Imported",
-    uniqueKey: row.unique_key || row.uniqueKey || "phone",
-    headers: Array.isArray(row.headers) ? row.headers : [],
-    rawRows: Array.isArray(row.raw_rows) ? row.raw_rows : row.rawRows || [],
-    columnMapping:
-      row.column_mapping && typeof row.column_mapping === "object"
-        ? row.column_mapping
-        : row.columnMapping || {},
-    summary:
-      row.summary && typeof row.summary === "object"
-        ? row.summary
-        : { total: 0, created: 0, updated: 0, errors: 0, noChange: 0 },
-    rows: Array.isArray(row.rows) ? row.rows : [],
-  };
-}
-
-const fieldLabelStyle = {
-  display: "grid",
-  gap: 5,
-  fontSize: 12,
-  fontWeight: 700,
-  color: "#334155",
-};
-
-const fieldInputStyle = {
-  width: "100%",
-  padding: "9px 11px",
-  borderRadius: 8,
-  border: "1px solid #cbd5e1",
-  background: "#f8fafc",
-  color: "#0f172a",
-  fontSize: 13,
-  fontWeight: 500,
-  boxSizing: "border-box",
-};
-
-export default function CampaignProspectsTab({
+export default function CampaignPendingCallsTab({
   session,
   profile,
   selectedTenantScope,
   campaign,
   teamUsers = [],
   callFields = [],
+  dispositions = [],
+  forms = [],
   campaignLeads = [],
+  pendingCallLeads,
+  onAllocateLeadToUser,
   isAgent,
+  hidePhoneNumbers = false,
   onReloadAll,
   onNotify,
+  onPatchLeads,
 }) {
-  const [prospectMode, setProspectMode] = useState("add_new"); // "add_new" | "upload_csv" | "api"
+  const roleStr = profile?.role || (isAgent ? "agent" : "");
+  const normalizedRole = String(roleStr || "").trim().toLowerCase();
+  const canCall = useMemo(() => canRoleMakePendingCalls(roleStr), [roleStr]);
+  const isManagerRole = useMemo(() => isManagerLikeRole(roleStr), [roleStr]);
 
-  const canDeleteImportLog = [
-    "super_admin",
-    "admin",
-    "tenant_admin",
-  ].includes(profile?.role);
+  const canEditPrimaryPhone =
+    isManagerRole && !hidePhoneNumbers && PHONE_EDIT_ROLES.has(normalizedRole);
 
-  const [leadForm, setLeadForm] = useState({
-    name: "",
-    phone: "",
-    email: "",
-    notes: "",
-    assigned_to: "",
-    custom_fields: {},
-  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [queueFilter, setQueueFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedDispositionFilter, setSelectedDispositionFilter] = useState("all");
+  const [selectedUploadTypeFilter, setSelectedUploadTypeFilter] = useState("all");
+  const [customFieldFilters, setCustomFieldFilters] = useState({});
 
-  const [activeFileName, setActiveFileName] = useState("");
-  const [activeBatchId, setActiveBatchId] = useState(null);
-  const [csvHeaders, setCsvHeaders] = useState([]);
-  const [csvRawRows, setCsvRawRows] = useState([]);
-  const [columnMapping, setColumnMapping] = useState({});
-  const [uniqueFieldKey, setUniqueFieldKey] = useState("phone");
-  const [importingRows, setImportingRows] = useState(false);
+  const [callingActive, setCallingActive] = useState(false);
+  const [activeCallLeadId, setActiveCallLeadId] = useState(null);
+  const [hydratedLeadId, setHydratedLeadId] = useState(null);
+  const [skippedLeadIds, setSkippedLeadIds] = useState([]);
 
-  const [importLogs, setImportLogs] = useState([]);
-  const [loadingLogs, setLoadingLogs] = useState(false);
-  const [selectedLogId, setSelectedLogId] = useState(null);
-  const [selectedErrorRowNums, setSelectedErrorRowNums] = useState([]);
+  const [prospectDetailsOpen, setProspectDetailsOpen] = useState(false);
+  const [leadNameVal, setLeadNameVal] = useState("");
+  const [editingName, setEditingName] = useState(false);
+  const [primaryPhoneVal, setPrimaryPhoneVal] = useState("");
+  const [editingPrimaryPhone, setEditingPrimaryPhone] = useState(false);
+  const [secondaryNumbers, setSecondaryNumbers] = useState([]);
+  const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
+  const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
+  const [callTargetPhone, setCallTargetPhone] = useState("");
+  const [callPlacedForLead, setCallPlacedForLead] = useState(false);
 
-  const [apiSamplePayload, setApiSamplePayload] = useState(() =>
-    buildDefaultTwoLeadPayload(teamUsers)
-  );
-  const [apiPayloadCustomized, setApiPayloadCustomized] = useState(false);
+  const [queueComposerState, setQueueComposerState] = useState(null);
+  const [waTemplateList, setWaTemplateList] = useState([]);
+  const [smsTemplateList, setSmsTemplateList] = useState([]);
+  const [emailTemplateList, setEmailTemplateList] = useState([]);
+
+  const [customFieldEdits, setCustomFieldEdits] = useState({});
+  const [editingFieldKeys, setEditingFieldKeys] = useState({});
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState({});
+
+  const [selectedDisposition, setSelectedDisposition] = useState("");
+  const [selectedSecondaryDisposition, setSelectedSecondaryDisposition] = useState("");
+  const [followUpDateTime, setFollowUpDateTime] = useState("");
+  const [remark, setRemark] = useState("");
+  const [dynamicFormValues, setDynamicFormValues] = useState({});
+  const [validationError, setValidationError] = useState("");
+  const [savingCall, setSavingCall] = useState(false);
+
+  const savingCallRef = useRef(false);
 
   useEffect(() => {
-    if (!apiPayloadCustomized) {
-      setApiSamplePayload(buildDefaultTwoLeadPayload(teamUsers));
-    }
-  }, [teamUsers, campaign?.id, apiPayloadCustomized]);
+    if (!callingActive) return;
+    const timer = setInterval(() => setNowTick(Date.now()), 15000);
+    return () => clearInterval(timer);
+  }, [callingActive]);
 
-  const loadImportLogsFromDb = useCallback(async () => {
-    if (!session?.access_token || !campaign?.id) return;
-    setLoadingLogs(true);
-    try {
-      const res = await safeJsonFetch(
-        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
-        {
-          headers: { Authorization: `Bearer ${session.access_token}` },
+  const targetProjectId = campaign?.id || "";
+  const effectiveTenantId =
+    selectedTenantScope || campaign?.tenant_id || profile?.tenant_id || "";
+  const authToken = session?.access_token || "";
+
+  useEffect(() => {
+    if (!targetProjectId && !effectiveTenantId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = authToken
+          ? { Authorization: `Bearer ${authToken}` }
+          : {};
+        const params = new URLSearchParams();
+        if (targetProjectId) {
+          params.set("project_id", String(targetProjectId));
+          params.set("campaign_id", String(targetProjectId));
         }
-      );
-      if (res.ok && Array.isArray(res.data?.logs)) {
-        setImportLogs(res.data.logs.map(normalizeDbLog));
+        if (effectiveTenantId) {
+          params.set("tenant_id", String(effectiveTenantId));
+        }
+        const qs = params.toString();
+        const [waRes, smsRes, emailRes] = await Promise.all([
+          safeJsonFetch(`/api/whatsapp-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+          safeJsonFetch(`/api/sms-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+          safeJsonFetch(`/api/email-templates?${qs}`, {
+            headers,
+            cache: "no-store",
+          }).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const waItems =
+          waRes?.data?.templates ||
+          waRes?.data?.whatsapp_templates ||
+          waRes?.data?.data ||
+          [];
+        const smsItems =
+          smsRes?.data?.templates ||
+          smsRes?.data?.sms_templates ||
+          smsRes?.data?.data ||
+          [];
+        const emailItems =
+          emailRes?.data?.templates ||
+          emailRes?.data?.email_templates ||
+          emailRes?.data?.data ||
+          [];
+
+        if (waRes?.ok && Array.isArray(waItems)) setWaTemplateList(waItems);
+        if (smsRes?.ok && Array.isArray(smsItems)) setSmsTemplateList(smsItems);
+        if (emailRes?.ok && Array.isArray(emailItems))
+          setEmailTemplateList(emailItems);
+      } catch {
+        // non-blocking
       }
-    } finally {
-      setLoadingLogs(false);
-    }
-  }, [session?.access_token, campaign?.id]);
-
-  useEffect(() => {
-    loadImportLogsFromDb();
-  }, [loadImportLogsFromDb]);
-
-  const uniqueKeyOptions = useMemo(() => {
-    const base = [
-      { key: "phone", label: "Phone Number (phone)" },
-      { key: "email", label: "Email (email)" },
-      { key: "name", label: "Customer Name (name)" },
-      { key: "serial_number", label: "Serial Number (serial_number)" },
-    ];
-    const seen = new Set(base.map((o) => o.key));
-    for (const cf of callFields || []) {
-      if (cf?.field_key && !seen.has(cf.field_key)) {
-        seen.add(cf.field_key);
-        base.push({
-          key: cf.field_key,
-          label: `${cf.label || cf.field_key} (${cf.field_key})`,
-        });
-      }
-    }
-    return base;
-  }, [callFields]);
-
-  const selectedLog = useMemo(
-    () => importLogs.find((item) => item.id === selectedLogId) || null,
-    [importLogs, selectedLogId]
-  );
-
-  const errorRowsInSelectedLog = useMemo(() => {
-    if (!selectedLog || !Array.isArray(selectedLog.rows)) return [];
-    return selectedLog.rows.filter((r) => r.status === "Error");
-  }, [selectedLog]);
-
-  function buildAutoMapping(headers = []) {
-    const stdMap = {
-      name: "std:name",
-      customer_name: "std:name",
-      full_name: "std:name",
-      first_name: "std:name",
-      phone: "std:phone",
-      customer_number: "std:phone",
-      mobile: "std:phone",
-      mobile_phone: "std:phone",
-      email: "std:email",
-      notes: "std:notes",
-      remark: "std:notes",
-      user_id: "std:user_id",
-      userid: "std:user_id",
-      agent_user_id: "std:user_id",
-      handler: "std:user_id",
+    })();
+    return () => {
+      cancelled = true;
     };
-    const fieldKeys = new Set((callFields || []).map((f) => f.field_key));
-    const nextMap = {};
-    for (const h of headers) {
-      const k = toKey(h);
-      if (stdMap[k]) nextMap[h] = { target: stdMap[k], newFieldName: h };
-      else if (fieldKeys.has(k)) nextMap[h] = { target: `custom:${k}`, newFieldName: h };
-      else nextMap[h] = { target: "new_field", newFieldName: h };
-    }
-    return nextMap;
-  }
+  }, [targetProjectId, effectiveTenantId, authToken]);
 
-  async function saveImportLogToDb(payload) {
-    if (!session?.access_token || !campaign?.id) return null;
-    const res = await safeJsonFetch(
-      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          ...payload,
-          tenant_id:
-            profile?.role === "super_admin"
-              ? selectedTenantScope || undefined
-              : campaign?.tenant_id || profile?.tenant_id || undefined,
-        }),
-      }
-    );
-    if (res.ok && res.data?.log) {
-      return normalizeDbLog(res.data.log);
-    }
-    return null;
-  }
-
-  async function patchImportLog(logId, updates) {
-    if (!session?.access_token || !campaign?.id || !logId) return null;
-    if (String(logId).startsWith("staged_")) return null;
-    const res = await safeJsonFetch(
-      `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs`,
-      {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({ log_id: logId, ...updates }),
-      }
-    ).catch(() => null);
-    return res?.ok && res.data?.log ? normalizeDbLog(res.data.log) : null;
-  }
-
-  // While any import is Processing, refresh history every 10s.
-  const hasProcessingImport = importLogs.some(
-    (l) => l.status === "Processing" && !l.isStale
+  const [minAllowedFollowUpInput, setMinAllowedFollowUpInput] = useState(() =>
+    toLocalDateTimeInputValue(Date.now())
   );
+
   useEffect(() => {
-    if (!hasProcessingImport) return;
-    const t = setInterval(() => loadImportLogsFromDb(), 10000);
-    return () => clearInterval(t);
-  }, [hasProcessingImport, loadImportLogsFromDb]);
+    const timer = setInterval(() => {
+      setMinAllowedFollowUpInput(toLocalDateTimeInputValue(Date.now()));
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
-  function handleCsvFileChange(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const parsed = parseCsvRows(String(reader.result || ""));
-      const nextMap = buildAutoMapping(parsed.headers);
-      const batchId = `staged_${Date.now()}`;
+  const userById = useMemo(() => {
+    const map = {};
+    for (const u of teamUsers || []) {
+      if (u?.id) map[String(u.id)] = u;
+      if (u?.user_id) map[String(u.user_id)] = u;
+    }
+    return map;
+  }, [teamUsers]);
 
-      setActiveFileName(file.name);
-      setActiveBatchId(batchId);
-      setCsvHeaders(parsed.headers);
-      setCsvRawRows(parsed.rows);
-      setColumnMapping(nextMap);
-      setSelectedLogId(batchId);
-      setSelectedErrorRowNums([]);
+  const campaignDispositions = useMemo(() => {
+    const list = [];
+    const seen = new Set();
+    for (const d of dispositions || []) {
+      const name =
+        typeof d === "string" ? d.trim() : String(d?.name || "").trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        list.push({
+          name,
+          requires_followup: Boolean(d?.requires_followup),
+          secondary_options: extractSecondaryOptions(d),
+        });
+      }
+    }
+    return list;
+  }, [dispositions]);
 
-      const pendingEntry = {
-        id: batchId,
-        fileName: file.name,
-        uploadedByName: profile?.full_name || profile?.email || "User",
-        uploadedByRole: profile?.role || "staff",
-        createdAt: new Date().toISOString(),
-        status: "Pending Mapping",
-        uniqueKey: uniqueFieldKey,
-        headers: parsed.headers,
-        rawRows: parsed.rows,
-        columnMapping: nextMap,
-        summary: {
-          total: parsed.rows.length,
-          created: 0,
-          updated: 0,
-          errors: 0,
-          noChange: 0,
-        },
-        rows: [],
-      };
-      setImportLogs((prev) => [
-        pendingEntry,
-        ...prev.filter((item) => !String(item.id).startsWith("staged_")),
-      ]);
-      onNotify?.(
-        `Selected "${file.name}" (${parsed.rows.length} rows). Complete mapping and click Upload to import. You can leave this page — the file stays under Previous Imports as "Pending Mapping".`
-      );
+  const displayedCustomFields = useMemo(
+    () => (callFields || []).filter((cf) => cf?.is_displayed !== false),
+    [callFields]
+  );
 
-      // Save the staged file to the database so it survives page changes.
-      saveImportLogToDb({
-        file_name: file.name,
-        status: "Pending Mapping",
-        unique_key: uniqueFieldKey,
-        summary: {
-          total: parsed.rows.length,
-          created: 0,
-          updated: 0,
-          errors: 0,
-          noChange: 0,
-        },
-        rows: [],
-        headers: parsed.headers,
-        raw_rows: parsed.rows,
-        column_mapping: nextMap,
-      })
-        .then((dbLog) => {
-          if (!dbLog) return;
-          setImportLogs((prev) =>
-            prev.map((item) => (item.id === batchId ? dbLog : item))
-          );
-          setActiveBatchId((cur) => (cur === batchId ? dbLog.id : cur));
-          setSelectedLogId((cur) => (cur === batchId ? dbLog.id : cur));
-        })
-        .catch(() => {});
+  const allPendingLeads = useMemo(() => {
+    const sourceList = Array.isArray(pendingCallLeads)
+      ? pendingCallLeads
+      : campaignLeads;
+    return (sourceList || []).filter((lead) => {
+      if (!lead || lead.is_deleted) return false;
+      if (!isPendingCallLead(lead, nowTick)) return false;
+      return isLeadEligibleForRoleQueue(lead, roleStr, profile?.id);
+    });
+  }, [pendingCallLeads, campaignLeads, nowTick, roleStr, profile?.id]);
+
+  const counts = useMemo(() => {
+    let followUps = 0;
+    let overdue = 0;
+    let fresh = 0;
+    let assignedToMe = 0;
+    let unassigned = 0;
+    const uid = profile?.id ? String(profile.id) : "";
+
+    for (const l of allPendingLeads) {
+      if (uid && String(l.assigned_to || "") === uid) {
+        assignedToMe += 1;
+      } else if (!l.assigned_to) {
+        unassigned += 1;
+      }
+
+      if (isFollowUpLead(l)) {
+        followUps += 1;
+        if (l.follow_up_at) {
+          const fuMs = new Date(l.follow_up_at).getTime();
+          if (!Number.isNaN(fuMs) && fuMs <= nowTick) {
+            overdue += 1;
+          }
+        }
+      } else if (isFreshUnattendedLead(l)) {
+        fresh += 1;
+      }
+    }
+
+    return {
+      total: allPendingLeads.length,
+      followUps,
+      overdue,
+      fresh,
+      assignedToMe,
+      unassigned,
     };
-    reader.readAsText(file);
-  }
+  }, [allPendingLeads, nowTick, profile?.id]);
 
-  function handleCancelStagedUpload() {
-    const cancelId = activeBatchId;
-    if (
-      cancelId &&
-      !String(cancelId).startsWith("staged_") &&
-      session?.access_token &&
-      campaign?.id
-    ) {
-      safeJsonFetch(
-        `/api/campaigns/${encodeURIComponent(
-          campaign.id
-        )}/import-logs?log_id=${encodeURIComponent(cancelId)}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${session.access_token}` },
-        }
-      ).catch(() => {});
-    }
-    setImportLogs((prev) => prev.filter((item) => item.id !== activeBatchId));
-    setActiveFileName("");
-    setActiveBatchId(null);
-    setCsvHeaders([]);
-    setCsvRawRows([]);
-    setColumnMapping({});
-    setSelectedLogId(null);
-    setSelectedErrorRowNums([]);
-  }
+  const filteredPendingLeads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const dispFilterLower = selectedDispositionFilter.toLowerCase();
+    const activeCfEntries = Object.entries(customFieldFilters)
+      .filter(([, v]) => String(v || "").trim() !== "")
+      .map(([k, v]) => [k, String(v).trim().toLowerCase()]);
 
-  function handleSelectPreviousImport(entry) {
-    setSelectedLogId(entry.id);
-    setSelectedErrorRowNums([]);
-    if (entry.status === "Pending Mapping") {
-      setActiveFileName(entry.fileName);
-      setActiveBatchId(entry.id);
-      setCsvHeaders(entry.headers || []);
-      setCsvRawRows(entry.rawRows || []);
-      setColumnMapping(entry.columnMapping || buildAutoMapping(entry.headers || []));
-      if (entry.uniqueKey) setUniqueFieldKey(entry.uniqueKey);
-    }
-  }
-
-  async function handleDeleteImportLog(entryId) {
-    if (!canDeleteImportLog || !campaign?.id) return;
-    if (String(entryId).startsWith("staged_")) {
-      setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
-      return;
-    }
-
-    if (session?.access_token) {
-      const res = await safeJsonFetch(
-        `/api/campaigns/${encodeURIComponent(campaign.id)}/import-logs?log_id=${encodeURIComponent(
-          entryId
-        )}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${session.access_token}` },
-        }
-      );
-      if (!res.ok) {
-        onNotify?.(res.data?.error || "Failed to delete import log.");
-        return;
+    const list = allPendingLeads.filter((lead) => {
+      if (queueFilter === "follow_up" && !isFollowUpLead(lead)) return false;
+      if (queueFilter === "fresh" && !isFreshUnattendedLead(lead)) return false;
+      if (queueFilter === "overdue") {
+        if (!lead.follow_up_at) return false;
+        const fuMs = new Date(lead.follow_up_at).getTime();
+        if (Number.isNaN(fuMs) || fuMs > nowTick) return false;
       }
-    }
+      if (selectedDispositionFilter !== "all") {
+        if (
+          selectedDispositionFilter === "__none__" &&
+          String(lead.disposition || "").trim()
+        ) {
+          return false;
+        }
+        if (
+          selectedDispositionFilter !== "__none__" &&
+          String(lead.disposition || "").toLowerCase() !== dispFilterLower
+        ) {
+          return false;
+        }
+      }
+      if (selectedUploadTypeFilter !== "all") {
+        if (getUploadTypeLabel(lead) !== selectedUploadTypeFilter) return false;
+      }
+      if (activeCfEntries.length > 0) {
+        const cf = getCustomFields(lead);
+        for (const [key, filterNeedle] of activeCfEntries) {
+          const rawLeadVal =
+            key in lead && lead[key] !== undefined && lead[key] !== null
+              ? lead[key]
+              : cf[key] ?? "";
+          if (!String(rawLeadVal || "").toLowerCase().includes(filterNeedle)) {
+            return false;
+          }
+        }
+      }
+      if (q) {
+        const nameMatch = String(lead.name || "").toLowerCase().includes(q);
+        const phoneMatch = hidePhoneNumbers
+          ? false
+          : String(lead.phone || "").toLowerCase().includes(q);
+        const dispMatch = String(lead.disposition || "").toLowerCase().includes(q);
+        const secDispMatch = String(getSecondaryDisposition(lead) || "")
+          .toLowerCase()
+          .includes(q);
+        const handlerName = String(
+          userById[lead.assigned_to]?.full_name ||
+            userById[lead.assigned_to]?.email ||
+            ""
+        ).toLowerCase();
+        if (
+          !nameMatch &&
+          !phoneMatch &&
+          !dispMatch &&
+          !secDispMatch &&
+          !handlerName.includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
 
-    setImportLogs((prev) => prev.filter((item) => item.id !== entryId));
-    if (selectedLogId === entryId) {
-      setSelectedLogId(null);
-      setSelectedErrorRowNums([]);
-    }
-    onNotify?.("Deleted import log from database.");
-  }
+    const sorted = sortOwnFirstThenUnassigned(list, profile?.id || null, nowTick);
+    if (skippedLeadIds.length === 0) return sorted;
 
-  async function handleImportCsv(e) {
-    e.preventDefault();
-    if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
-    if (importingRows) return; // double-click guard
-
-    const stagedName = activeFileName || "";
-    const running = importLogs.find(
-      (l) =>
-        l.status === "Processing" &&
-        !l.isStale &&
-        l.fileName === stagedName &&
-        l.id !== activeBatchId
+    const skippedRank = new Map(
+      skippedLeadIds.map((id, index) => [String(id), index])
     );
-    if (running) {
-      onNotify?.(
-        `"${stagedName}" is already being imported. Please wait for it to finish — check Previous Imports.`
-      );
-      return;
-    }
-    const recentSame = importLogs.find(
-      (l) =>
-        l.status === "Imported" &&
-        l.fileName === stagedName &&
-        Number(l.summary?.total || 0) === csvRawRows.length &&
-        Date.now() - new Date(l.createdAt).getTime() < 24 * 60 * 60 * 1000
+
+    return [...sorted].sort((a, b) => {
+      const aRank = skippedRank.has(String(a.id))
+        ? skippedRank.get(String(a.id))
+        : -1;
+      const bRank = skippedRank.has(String(b.id))
+        ? skippedRank.get(String(b.id))
+        : -1;
+      if (aRank === bRank) return 0;
+      if (aRank === -1) return -1;
+      if (bRank === -1) return 1;
+      return aRank - bRank;
+    });
+  }, [
+    allPendingLeads,
+    queueFilter,
+    nowTick,
+    selectedDispositionFilter,
+    selectedUploadTypeFilter,
+    customFieldFilters,
+    searchQuery,
+    hidePhoneNumbers,
+    userById,
+    profile?.id,
+    skippedLeadIds,
+  ]);
+
+  const activeCallLead = useMemo(() => {
+    if (!activeCallLeadId) return null;
+    return (
+      filteredPendingLeads.find((l) => l.id === activeCallLeadId) ||
+      allPendingLeads.find((l) => l.id === activeCallLeadId) ||
+      null
     );
-    if (
-      recentSame &&
-      typeof window !== "undefined" &&
-      !window.confirm(
-        `"${stagedName}" with ${csvRawRows.length} rows was already imported in the last 24 hours. Import it again?`
-      )
-    ) {
-      return;
-    }
+  }, [activeCallLeadId, filteredPendingLeads, allPendingLeads]);
 
-    setImportingRows(true);
-    try {
-      const newFields = [];
-      for (const h of csvHeaders) {
-        const entry = columnMapping[h];
-        if (entry?.target === "new_field") {
-          const cleanKey = toKey(entry.newFieldName || h);
-          if (cleanKey) {
-            newFields.push({
-              field_key: cleanKey,
-              label: String(entry.newFieldName || h).trim(),
-              field_type: "text",
-            });
-          }
+  const hydrateLeadWorkspace = useCallback(
+    (lead) => {
+      if (!lead) return;
+      const cf = getCustomFields(lead);
+      const savedFormData = getSavedFormDataMap(lead);
+      const nextEdits = {};
+      for (const item of displayedCustomFields) {
+        const key = item.field_key || item.key;
+        if (key) {
+          nextEdits[key] =
+            key in lead && lead[key] !== undefined && lead[key] !== null
+              ? lead[key]
+              : cf[key] ?? "";
         }
       }
+      const existingSecondary = Array.isArray(lead.secondary_phones)
+        ? lead.secondary_phones
+        : Array.isArray(cf.secondary_phones)
+        ? cf.secondary_phones
+        : [];
 
-      const mappedRows = csvRawRows.map((rawRow, idx) => {
-        const rowObj = {
-          _row_number: idx + 1,
-          _raw: rawRow,
-          custom_fields: {},
-        };
-        for (const h of csvHeaders) {
-          const val = rawRow[h];
-          const entry = columnMapping[h] || { target: "ignore" };
-          if (entry.target === "ignore") continue;
-          if (entry.target.startsWith("std:")) {
-            rowObj[entry.target.replace("std:", "")] = val;
-          } else if (entry.target.startsWith("custom:")) {
-            const cKey = entry.target.replace("custom:", "");
-            if (val !== "") rowObj.custom_fields[cKey] = val;
-          } else if (entry.target === "new_field") {
-            const nKey = toKey(entry.newFieldName || h);
-            if (nKey && val !== "") rowObj.custom_fields[nKey] = val;
-          }
-        }
-        return rowObj;
-      });
+      setProspectDetailsOpen(false);
+      setActiveCallLeadId(lead.id);
+      setHydratedLeadId(lead.id);
+      setLeadNameVal(lead.name || "");
+      setEditingName(false);
+      setPrimaryPhoneVal(lead.phone || "");
+      setEditingPrimaryPhone(false);
+      setSecondaryNumbers(existingSecondary);
+      setAddingSecondaryPhone(false);
+      setNewSecondaryPhoneInput("");
+      setCallTargetPhone(lead.phone || "");
+      setCallPlacedForLead(false);
+      setQueueComposerState(null);
+      setCustomFieldEdits(nextEdits);
+      setEditingFieldKeys({});
+      setExpandedHistoryIds({});
 
-      const existingByUnique = new Map();
-      for (const existing of campaignLeads || []) {
-        const exComp = extractComparableRecord(existing, uniqueFieldKey);
-        if (exComp.uniqueVal && !existingByUnique.has(exComp.uniqueVal)) {
-          existingByUnique.set(exComp.uniqueVal, existing);
-        }
-      }
+      const matchedDispObj =
+        campaignDispositions.find(
+          (d) =>
+            d.name.toLowerCase() === String(lead.disposition || "").toLowerCase()
+        ) || null;
+      const initialDisp = matchedDispObj ? matchedDispObj.name : "";
+      setSelectedDisposition(initialDisp);
 
-      const validRowsToSend = [];
-      const rowAuditList = [];
-      let createdCount = 0;
-      let updatedCount = 0;
-      let noChangeCount = 0;
-      let errorCount = 0;
-
-      for (const r of mappedRows) {
-        const rawPhone = String(r.phone || "").trim();
-        const phoneDigits = getDigits(rawPhone);
-        const comp = extractComparableRecord(r, uniqueFieldKey);
-        const hasName = Boolean(String(r.name || "").trim());
-
-        if ((rawPhone || uniqueFieldKey === "phone") && phoneDigits.length !== 10) {
-          errorCount += 1;
-          rowAuditList.push({
-            rowNumber: r._row_number,
-            raw: r._raw,
-            name: r.name || "",
-            phone: rawPhone,
-            email: r.email || "",
-            status: "Error",
-            errorReason: `Invalid phone "${rawPhone || "empty"}" (${phoneDigits.length} digits; must be 10 digits).`,
-          });
-          continue;
-        }
-
-        if (!comp.uniqueVal) {
-          errorCount += 1;
-          rowAuditList.push({
-            rowNumber: r._row_number,
-            raw: r._raw,
-            name: r.name || "",
-            phone: rawPhone,
-            email: r.email || "",
-            status: "Error",
-            errorReason: `Missing unique value for "${uniqueFieldKey}".`,
-          });
-          continue;
-        }
-
-        if (!hasName && phoneDigits.length !== 10) {
-          errorCount += 1;
-          rowAuditList.push({
-            rowNumber: r._row_number,
-            raw: r._raw,
-            name: r.name || "",
-            phone: rawPhone,
-            email: r.email || "",
-            status: "Error",
-            errorReason: "Customer name or valid 10-digit phone is required.",
-          });
-          continue;
-        }
-
-        const matchedLead = existingByUnique.get(comp.uniqueVal);
-        if (!matchedLead) {
-          createdCount += 1;
-          validRowsToSend.push(r);
-          rowAuditList.push({
-            rowNumber: r._row_number,
-            raw: r._raw,
-            name: r.name || "",
-            phone: rawPhone,
-            email: r.email || "",
-            status: "Created",
-            errorReason: "",
-          });
-        } else {
-          const prevComp = extractComparableRecord(matchedLead, uniqueFieldKey);
-          if (prevComp.signature === comp.signature) {
-            noChangeCount += 1;
-            rowAuditList.push({
-              rowNumber: r._row_number,
-              raw: r._raw,
-              name: r.name || matchedLead.name || "",
-              phone: rawPhone || matchedLead.phone || "",
-              email: r.email || matchedLead.email || "",
-              status: "No Change",
-              errorReason: "",
-            });
-          } else {
-            updatedCount += 1;
-            validRowsToSend.push(r);
-            rowAuditList.push({
-              rowNumber: r._row_number,
-              raw: r._raw,
-              name: r.name || matchedLead.name || "",
-              phone: rawPhone || matchedLead.phone || "",
-              email: r.email || matchedLead.email || "",
-              status: "Updated",
-              errorReason: "",
-            });
-          }
-        }
-      }
-
-      const fileName =
-        activeFileName || `upload_${new Date().toISOString().slice(0, 10)}.csv`;
-
-      // Mark this import as Processing in the database first, so the status is
-      // visible even if the user moves to another page.
-      let logId =
-        activeBatchId && !String(activeBatchId).startsWith("staged_")
-          ? activeBatchId
-          : null;
-      const startSummary = {
-        total: mappedRows.length,
-        created: 0,
-        updated: 0,
-        errors: errorCount,
-        noChange: noChangeCount,
-        processed: 0,
-        to_send: validRowsToSend.length,
-        last_progress_at: new Date().toISOString(),
-      };
-      if (logId) {
-        await patchImportLog(logId, {
-          status: "Processing",
-          summary: startSummary,
-          unique_key: uniqueFieldKey,
-          column_mapping: columnMapping,
-        });
-      } else {
-        const created = await saveImportLogToDb({
-          file_name: fileName,
-          status: "Processing",
-          unique_key: uniqueFieldKey,
-          summary: startSummary,
-          rows: [],
-          headers: csvHeaders,
-          raw_rows: csvRawRows,
-          column_mapping: columnMapping,
-        });
-        logId = created?.id || null;
-      }
-      setImportLogs((prev) =>
-        prev.map((item) =>
-          item.id === activeBatchId || item.id === logId
-            ? { ...item, id: logId || item.id, status: "Processing", summary: startSummary }
-            : item
-        )
+      const savedSec = String(getSecondaryDisposition(lead) || "");
+      const availableSec = extractSecondaryOptions(matchedDispObj);
+      setSelectedSecondaryDisposition(
+        availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
       );
 
-      if (validRowsToSend.length > UPLOAD_CHUNK_SIZE) {
-        onNotify?.(
-          `Import of "${fileName}" started (${validRowsToSend.length} rows). You can continue other work in the app — keep this browser tab open. Progress and the final result will appear under Previous Imports.`
+      const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
+      const existingFuInput = lead.follow_up_at
+        ? toLocalDateTimeInputValue(lead.follow_up_at)
+        : "";
+      const nowInput = toLocalDateTimeInputValue(Date.now());
+      if (needsFu) {
+        setFollowUpDateTime(
+          existingFuInput && existingFuInput >= nowInput
+            ? existingFuInput
+            : nowInput
         );
+      } else {
+        setFollowUpDateTime(existingFuInput || "");
       }
 
-      // Send rows in small chunks; use the SERVER's counts for the summary.
-      let serverCreated = 0;
-      let serverUpdated = 0;
-      let serverErrors = 0;
-      let processed = 0;
-      let failedMessage = "";
-      const cleanRows = validRowsToSend.map(({ _raw, ...rest }) => rest);
-      for (let i = 0; i < cleanRows.length; i += UPLOAD_CHUNK_SIZE) {
-        const chunk = cleanRows.slice(i, i + UPLOAD_CHUNK_SIZE);
-        const res = await safeJsonFetch("/api/leads/upload", {
-          method: "POST",
+      setRemark(String(cf.remark || lead.notes || ""));
+      setDynamicFormValues(savedFormData);
+      setValidationError("");
+    },
+    [displayedCustomFields, campaignDispositions]
+  );
+
+  // Claim unassigned leads for the calling agent; never reassign leads owned by someone else.
+  const ensureUnassignedLeadClaimed = useCallback(
+    async (lead) => {
+      if (!lead || !profile?.id) return lead;
+      if (lead.assigned_to) return lead;
+
+      if (onAllocateLeadToUser) {
+        return onAllocateLeadToUser(lead, { silentReload: true });
+      }
+
+      const patched = { ...lead, assigned_to: profile.id };
+      onPatchLeads?.([lead.id], { assigned_to: profile.id });
+
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/leads", {
+          method: "PATCH",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${session.access_token}`,
           },
           body: JSON.stringify({
-            project_id: campaign.id,
-            tenant_id:
-              profile?.role === "super_admin"
-                ? selectedTenantScope || undefined
-                : campaign?.tenant_id || profile?.tenant_id || undefined,
-            file_name: fileName,
-            unique_field: uniqueFieldKey,
-            new_fields: i === 0 ? newFields : [],
-            rows: chunk,
+            id: lead.id,
+            lead_ids: [lead.id],
+            assigned_to: profile.id,
+            ...(normalizedRole === "super_admin" && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
           }),
-        }).catch((err) => ({ ok: false, data: { error: err?.message } }));
-
-        if (!res?.ok) {
-          failedMessage =
-            res?.data?.error ||
-            `Upload stopped at row ${processed + 1} of ${cleanRows.length}.`;
-          break;
-        }
-        serverCreated += Number(res.data?.created_count || 0);
-        serverUpdated += Number(res.data?.updated_count || 0);
-        serverErrors += Number(res.data?.error_count || 0);
-        for (const er of res.data?.errors || []) {
-          rowAuditList.push({
-            rowNumber: er.row_number,
-            raw: {},
-            name: "",
-            phone: er.raw || "",
-            email: "",
-            status: "Error",
-            errorReason: er.reason || "Server rejected row",
-          });
-        }
-        processed += chunk.length;
-        if (logId && cleanRows.length > UPLOAD_CHUNK_SIZE) {
-          patchImportLog(logId, {
-            summary: {
-              ...startSummary,
-              created: serverCreated,
-              updated: serverUpdated,
-              errors: errorCount + serverErrors,
-              processed,
-              last_progress_at: new Date().toISOString(),
-            },
-          });
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to allocate unassigned lead.");
         }
       }
+      return patched;
+    },
+    [
+      profile?.id,
+      normalizedRole,
+      selectedTenantScope,
+      onAllocateLeadToUser,
+      onPatchLeads,
+      onNotify,
+      session?.access_token,
+    ]
+  );
 
-      if (validRowsToSend.length > 0) {
-        createdCount = serverCreated;
-        updatedCount = serverUpdated;
-        errorCount += serverErrors;
-      }
-
-      if (failedMessage) {
-        const partialSummary = {
-          total: mappedRows.length,
-          created: createdCount,
-          updated: updatedCount,
-          errors: errorCount,
-          noChange: noChangeCount,
-          processed,
-        };
-        if (logId) {
-          await patchImportLog(logId, {
-            status: "Partially Imported",
-            summary: partialSummary,
-            rows: rowAuditList,
-          });
-        }
-        onNotify?.(
-          `Import of "${fileName}" stopped: ${failedMessage} Imported ${processed} of ${validRowsToSend.length} rows. Re-uploading the same file is safe — existing phones are updated, not duplicated.`
-        );
-        await loadImportLogsFromDb();
-        await onReloadAll?.();
-        return;
-      }
-
-      const finalPayload = {
-        file_name: fileName,
-        status: "Imported",
-        unique_key: uniqueFieldKey,
-        summary: summaryObj,
-        rows: rowAuditList,
-        headers: csvHeaders,
-        raw_rows: csvRawRows,
-        column_mapping: columnMapping,
-      };
-      const savedDbLog = logId
-        ? await patchImportLog(logId, finalPayload)
-        : await saveImportLogToDb(finalPayload);
-
-      const completedEntry = savedDbLog || {
-        id: `imp_${Date.now()}`,
-        fileName,
-        uploadedByName: profile?.full_name || profile?.email || "User",
-        uploadedByRole: profile?.role || "staff",
-        createdAt: new Date().toISOString(),
-        status: "Imported",
-        uniqueKey: uniqueFieldKey,
-        headers: csvHeaders,
-        rawRows: csvRawRows,
-        columnMapping,
-        summary: summaryObj,
-        rows: rowAuditList,
-      };
-
-      setImportLogs((prev) => [
-        completedEntry,
-        ...prev.filter(
-          (item) => item.id !== activeBatchId && item.id !== completedEntry.id
-        ),
-      ]);
-      setSelectedLogId(completedEntry.id);
-      setSelectedErrorRowNums(
-        rowAuditList.filter((r) => r.status === "Error").map((r) => r.rowNumber)
-      );
-
-      setActiveFileName("");
-      setActiveBatchId(null);
-      setCsvHeaders([]);
-      setCsvRawRows([]);
-      setColumnMapping({});
-
-      onNotify?.(
-        `Imported "${completedEntry.fileName}" — Total: ${summaryObj.total}, Created: ${summaryObj.created}, Updated: ${summaryObj.updated}, Errors: ${summaryObj.errors}, No Change: ${summaryObj.noChange}.`
-      );
-      await onReloadAll?.();
-      await loadImportLogsFromDb();
-    } finally {
-      setImportingRows(false);
-    }
+  function exitCallingSession() {
+    setCallingActive(false);
+    setActiveCallLeadId(null);
+    setHydratedLeadId(null);
+    setQueueComposerState(null);
+    setValidationError("");
   }
 
-  function handleDownloadFailedRowsCsv() {
-    const chosenRows = errorRowsInSelectedLog.filter((r) =>
-      selectedErrorRowNums.includes(r.rowNumber)
+  useEffect(() => {
+    if (!callingActive) return;
+    if (filteredPendingLeads.length === 0) {
+      exitCallingSession();
+      return;
+    }
+    if (!activeCallLead) {
+      const first = filteredPendingLeads[0];
+      ensureUnassignedLeadClaimed(first);
+      hydrateLeadWorkspace(first);
+      return;
+    }
+    if (hydratedLeadId !== activeCallLead.id) {
+      ensureUnassignedLeadClaimed(activeCallLead);
+      hydrateLeadWorkspace(activeCallLead);
+    }
+  }, [
+    callingActive,
+    filteredPendingLeads,
+    activeCallLead,
+    hydratedLeadId,
+    hydrateLeadWorkspace,
+    ensureUnassignedLeadClaimed,
+  ]);
+
+  const selectedDispositionObj = useMemo(
+    () =>
+      campaignDispositions.find(
+        (d) =>
+          d.name.toLowerCase() ===
+          String(selectedDisposition || "").toLowerCase()
+      ) || null,
+    [campaignDispositions, selectedDisposition]
+  );
+
+  const showFollowUpField = useMemo(() => {
+    if (!selectedDisposition) return false;
+    return dispositionNeedsFollowUp(
+      selectedDispositionObj,
+      selectedDisposition
     );
-    const targetRows = chosenRows.length > 0 ? chosenRows : errorRowsInSelectedLog;
-    if (targetRows.length === 0) {
-      onNotify?.("No failed rows available to download.");
-      return;
-    }
+  }, [selectedDisposition, selectedDispositionObj]);
 
-    const headers = [
-      ...(selectedLog?.headers && selectedLog.headers.length > 0
-        ? selectedLog.headers
-        : ["name", "phone", "email"]),
-      "error_reason",
-    ];
+  const matchedForms = useMemo(() => {
+    if (!selectedDisposition) return [];
+    const targetLower = String(selectedDisposition).trim().toLowerCase();
+    return (forms || []).filter((fm) => {
+      const linked = Array.isArray(fm.linked_dispositions)
+        ? fm.linked_dispositions
+        : [];
+      return linked.some(
+        (item) => String(item || "").trim().toLowerCase() === targetLower
+      );
+    });
+  }, [forms, selectedDisposition]);
 
-    const lines = [
-      headers.map(escapeCsvCell).join(","),
-      ...targetRows.map((r) =>
-        headers
-          .map((h) => {
-            if (h === "error_reason") return escapeCsvCell(r.errorReason || "Validation failed");
-            return escapeCsvCell(r.raw?.[h] ?? r[h] ?? "");
-          })
-          .join(",")
+  const agentDisplayName =
+    profile?.full_name || profile?.name || session?.user?.email || "";
+
+  const queueMergeTokens = useMemo(() => {
+    const existingCustom = getCustomFields(activeCallLead);
+    const cleanedFormData = Object.fromEntries(
+      Object.entries(dynamicFormValues || {}).filter(
+        ([k, v]) =>
+          Boolean(k) &&
+          v !== undefined &&
+          v !== null &&
+          String(v).trim() !== ""
+      )
+    );
+    const resolvedName = leadNameVal || activeCallLead?.name || "Customer";
+    const resolvedPhone =
+      callTargetPhone || primaryPhoneVal || activeCallLead?.phone || "";
+    const resolvedEmail = activeCallLead?.email || "";
+    const resolvedCampaign = campaign?.name || "Campaign";
+    const resolvedAgent = agentDisplayName || "Agent";
+    const resolvedDisp = selectedDisposition || activeCallLead?.disposition || "";
+    const resolvedSecDisp = selectedSecondaryDisposition || "";
+    const resolvedFollowUp =
+      followUpDateTime || activeCallLead?.follow_up_at || "";
+    const resolvedRemark = remark || activeCallLead?.notes || "";
+
+    return {
+      customer_name: resolvedName,
+      customer: resolvedName,
+      name: resolvedName,
+      lead_name: resolvedName,
+      phone: resolvedPhone,
+      mobile: resolvedPhone,
+      phone_number: resolvedPhone,
+      mobile_number: resolvedPhone,
+      email: resolvedEmail,
+      customer_email: resolvedEmail,
+      campaign_name: resolvedCampaign,
+      campaign: resolvedCampaign,
+      project_name: resolvedCampaign,
+      agent_name: resolvedAgent,
+      agent: resolvedAgent,
+      executive_name: resolvedAgent,
+      disposition: resolvedDisp,
+      secondary_disposition: resolvedSecDisp,
+      sub_disposition: resolvedSecDisp,
+      follow_up_at: resolvedFollowUp,
+      followup_at: resolvedFollowUp,
+      follow_up_time: resolvedFollowUp,
+      remark: resolvedRemark,
+      remarks: resolvedRemark,
+      notes: resolvedRemark,
+      ...(typeof existingCustom === "object"
+        ? Object.fromEntries(
+            Object.entries(existingCustom).filter(
+              ([, v]) =>
+                typeof v === "string" ||
+                typeof v === "number" ||
+                typeof v === "boolean"
+            )
+          )
+        : {}),
+      ...Object.fromEntries(
+        Object.entries(customFieldEdits || {}).filter(
+          ([, v]) =>
+            typeof v === "string" ||
+            typeof v === "number" ||
+            typeof v === "boolean"
+        )
       ),
-    ];
+      ...Object.fromEntries(
+        Object.entries(cleanedFormData).filter(
+          ([, v]) =>
+            typeof v === "string" ||
+            typeof v === "number" ||
+            typeof v === "boolean"
+        )
+      ),
+    };
+  }, [
+    leadNameVal,
+    activeCallLead,
+    callTargetPhone,
+    primaryPhoneVal,
+    campaign?.name,
+    agentDisplayName,
+    selectedDisposition,
+    selectedSecondaryDisposition,
+    followUpDateTime,
+    remark,
+    customFieldEdits,
+    dynamicFormValues,
+  ]);
 
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    const baseName = String(selectedLog?.fileName || "failed_records").replace(/\.csv$/i, "");
-    link.download = `${baseName}_failed_records.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    onNotify?.(`Downloaded ${targetRows.length} failed record(s) for re-upload.`);
-  }
+  // Table lists only the user's own assigned leads; unassigned leads are
+  // counted for "Start Calling" and claimed one by one when called.
+  const ownTableLeads = filteredPendingLeads.filter(
+    (l) => l?.assigned_to && String(l.assigned_to) === String(profile?.id || "")
+  );
+  const queueUnassignedCount = filteredPendingLeads.filter(
+    (l) => !l?.assigned_to
+  ).length;
 
-  function handleDownloadSampleWithUserId() {
-    const csv = buildLeadCsvSample(teamUsers);
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    const safeSlug = String(campaign?.name || "campaign")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_");
-    link.href = url;
-    link.download = `${safeSlug}_sample_leads.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    onNotify?.("Downloaded sample CSV including user_id column.");
-  }
-
-  async function handleCopy(text, label) {
-    try {
-      await navigator.clipboard.writeText(text);
-      onNotify?.(`Copied ${label}.`);
-    } catch {
-      onNotify?.(`Unable to copy ${label} automatically.`);
-    }
-  }
-
-  async function handleAddSingle(e) {
-    e.preventDefault();
-    if (!session?.access_token || !campaign?.id) return;
-    if (getDigits(leadForm.phone).length !== 10) {
-      onNotify?.("Phone number must be exactly 10 digits.");
-      return;
-    }
-    const res = await safeJsonFetch("/api/leads", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${session.access_token}`,
-      },
-      body: JSON.stringify({
-        ...leadForm,
-        assigned_to: leadForm.assigned_to || null,
-        source: "manual",
-        project_id: campaign.id,
-        tenant_id:
-          profile?.role === "super_admin"
-            ? selectedTenantScope || undefined
-            : campaign?.tenant_id || profile?.tenant_id || undefined,
-      }),
-    });
-    if (!res.ok) {
-      onNotify?.(res.data?.error || "Failed to add prospect.");
-      return;
-    }
-    setLeadForm({
-      name: "",
-      phone: "",
-      email: "",
-      notes: "",
-      assigned_to: "",
-      custom_fields: {},
-    });
-    onNotify?.(`Added prospect "${res.data.lead?.name || leadForm.name}".`);
-    await onReloadAll?.();
-  }
-
-  if (isAgent) {
-    return null;
-  }
-
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const campaignIngestUrl = campaign?.id
-    ? `${origin}/api/campaigns/${campaign.id}/ingest`
-    : "/api/campaigns/<campaign_id>/ingest";
-
-  const curlCommand = (() => {
-    let compact = apiSamplePayload.replace(/\s+/g, " ").trim();
-    try {
-      compact = JSON.stringify(JSON.parse(apiSamplePayload));
-    } catch {
-      // keep trimmed payload
-    }
-    return `curl --location --request POST '${campaignIngestUrl}' --header 'Content-Type: application/json' --data-raw '${compact}'`;
-  })();
-
-  return (
-    <div style={{ display: "grid", gap: 14 }}>
-      <div
+  if (!canCall) {
+    return (
+      <section
         style={{
-          padding: 12,
-          border: "1px solid #cbd5e1",
+          padding: 18,
           borderRadius: 10,
-          background: "#ffffff",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 10,
+          border: "1px solid #e2e8f0",
+          background: "#f8fafc",
+          color: "#475569",
+          fontSize: 13,
         }}
       >
-        <label style={{ fontSize: 12, fontWeight: 700 }}>
-          Lead Action:{" "}
-          <select
-            value={prospectMode}
-            onChange={(e) => setProspectMode(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 7, fontWeight: 600 }}
-          >
-            <option value="add_new">Add New</option>
-            <option value="upload_csv">Upload CSV</option>
-            <option value="api">API</option>
-          </select>
-        </label>
-      </div>
+        Only TL, SV, and Agent can make a call.
+      </section>
+    );
+  }
 
-      {prospectMode === "add_new" && (
-        <div
-          style={{
-            padding: 20,
-            border: "1px solid #cbd5e1",
-            borderRadius: 12,
-            background: "#ffffff",
-            display: "grid",
-            gap: 16,
-            maxWidth: 820,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "baseline",
-              flexWrap: "wrap",
-              gap: 8,
-              paddingBottom: 12,
-              borderBottom: "1px solid #e2e8f0",
-            }}
-          >
-            <div>
-              <h4 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "#0f172a" }}>
-                Add New Prospect — {campaign.name}
-              </h4>
-              <div style={{ fontSize: 12, color: "#64748b", marginTop: 3 }}>
-                Enter prospect contact details and optional campaign fields below.
-              </div>
-            </div>
-            <span style={{ fontSize: 11, color: "#64748b" }}>
-              <strong style={{ color: "#dc2626" }}>*</strong> Required fields
-            </span>
-          </div>
+  async function handleStartCallingQueue(startLead = null) {
+    if (!canCall) return;
+    if (startLead) {
+      const allocatedLead = await ensureUnassignedLeadClaimed(startLead);
+      setCallingActive(true);
+      hydrateLeadWorkspace(allocatedLead || startLead);
+      return;
+    }
+    if (filteredPendingLeads.length === 0) {
+      onNotify?.("No pending calls in the selected queue filter.");
+      return;
+    }
+    const firstLead = await ensureUnassignedLeadClaimed(filteredPendingLeads[0]);
+    setCallingActive(true);
+    hydrateLeadWorkspace(firstLead || filteredPendingLeads[0]);
+  }
 
-          <form onSubmit={handleAddSingle} style={{ display: "grid", gap: 16 }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                gap: 14,
-              }}
-            >
-              <label style={fieldLabelStyle}>
-                <span>
-                  Name <span style={{ color: "#dc2626" }}>*</span>
-                </span>
-                <input
-                  type="text"
-                  placeholder="Enter customer name"
-                  value={leadForm.name}
-                  onChange={(e) => setLeadForm((f) => ({ ...f, name: e.target.value }))}
-                  required
-                  style={fieldInputStyle}
-                />
-              </label>
+  function handleAddSecondaryPhone(e) {
+    e?.preventDefault?.();
+    const trimmed = sanitizePhoneInput(newSecondaryPhoneInput);
+    if (!trimmed) return;
+    if (!secondaryNumbers.includes(trimmed)) {
+      setSecondaryNumbers((prev) => [...prev, trimmed]);
+    }
+    setCallTargetPhone(trimmed);
+    setNewSecondaryPhoneInput("");
+    setAddingSecondaryPhone(false);
+  }
 
-              <label style={fieldLabelStyle}>
-                <span>
-                  Phone Number (10 digits) <span style={{ color: "#dc2626" }}>*</span>
-                </span>
-                <input
-                  type="tel"
-                  placeholder="Enter 10-digit number"
-                  value={leadForm.phone}
-                  onChange={(e) => setLeadForm((f) => ({ ...f, phone: e.target.value }))}
-                  required
-                  style={fieldInputStyle}
-                />
-              </label>
+  // Keeps user in the current calling window and opens local `tel:` dialer.
+  async function handlePlaceCall(phoneToDial) {
+    const safePhone = sanitizePhoneInput(phoneToDial);
+    if (!activeCallLead || !safePhone || !canCall) return;
+    await ensureUnassignedLeadClaimed(activeCallLead);
+    setCallTargetPhone(safePhone);
+    setCallPlacedForLead(true);
+    triggerTelephoneDialer(safePhone);
+    onNotify?.(
+      `Dialer ready for ${
+        hidePhoneNumbers ? maskPhone(safePhone) : safePhone
+      }.`
+    );
+  }
 
-              <label style={fieldLabelStyle}>
-                <span>Email</span>
-                <input
-                  type="email"
-                  placeholder="name@example.com"
-                  value={leadForm.email}
-                  onChange={(e) => setLeadForm((f) => ({ ...f, email: e.target.value }))}
-                  style={fieldInputStyle}
-                />
-              </label>
+  function applyQuickFollowUpOffset(hoursToAdd) {
+    const target = new Date(Date.now() + hoursToAdd * 3600 * 1000);
+    setFollowUpDateTime(toLocalDateTimeInputValue(target));
+    setValidationError("");
+  }
 
-              <label style={fieldLabelStyle}>
-                <span>Assigned To</span>
-                <select
-                  value={leadForm.assigned_to}
-                  onChange={(e) => setLeadForm((f) => ({ ...f, assigned_to: e.target.value }))}
-                  style={fieldInputStyle}
-                >
-                  <option value="">Unassigned Pool</option>
-                  {teamUsers
-                    .filter((u) => String(u?.role || "").trim().toLowerCase() !== "tenant_admin")
-                    .map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.full_name || u.email} ({u.user_id || "—"})
-                    </option>
-                  ))}
-                </select>
-              </label>
+  async function persistLeadCallUpdate(lead, mode, stopAfterSave = false) {
+    if (!lead || !canCall || savingCallRef.current) return false;
 
-              {(callFields || []).map((cf) => (
-                <label key={cf.id || cf.field_key} style={fieldLabelStyle}>
-                  <span>{cf.label}</span>
-                  <input
-                    type="text"
-                    placeholder={`Enter ${cf.label.toLowerCase()}`}
-                    disabled={cf.is_editable === false}
-                    value={leadForm.custom_fields[cf.field_key] || ""}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setLeadForm((f) => ({
-                        ...f,
-                        custom_fields: { ...f.custom_fields, [cf.field_key]: val },
-                      }));
-                    }}
-                    style={{
-                      ...fieldInputStyle,
-                      ...(cf.is_editable === false
-                        ? { background: "#f1f5f9", color: "#94a3b8", cursor: "not-allowed" }
-                        : {}),
-                    }}
-                  />
-                </label>
-              ))}
-            </div>
+    if (mode === "save") {
+      if (showFollowUpField && !followUpDateTime) {
+        setValidationError(
+          `Disposition "${selectedDisposition}" requires a follow-up date and time.`
+        );
+        return false;
+      }
 
-            <label style={fieldLabelStyle}>
-              <span>Notes</span>
-              <textarea
-                rows={3}
-                placeholder="Add context, call notes, or remarks..."
-                value={leadForm.notes}
-                onChange={(e) => setLeadForm((f) => ({ ...f, notes: e.target.value }))}
-                style={{ ...fieldInputStyle, resize: "vertical" }}
-              />
-            </label>
+      if (showFollowUpField && followUpDateTime) {
+        const selectedFuMs = new Date(followUpDateTime).getTime();
+        const earliestAllowedMs = new Date(
+          toLocalDateTimeInputValue(Date.now())
+        ).getTime();
+        if (Number.isNaN(selectedFuMs) || selectedFuMs < earliestAllowedMs) {
+          setValidationError(
+            "Backdated follow-ups are not allowed. Select current time or a future time."
+          );
+          return false;
+        }
+      }
+    }
 
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "flex-end",
-                gap: 10,
-                paddingTop: 6,
-                borderTop: "1px solid #f1f5f9",
-              }}
-            >
-              <button
-                type="submit"
-                style={{
-                  padding: "9px 18px",
-                  borderRadius: 8,
-                  border: "1px solid #15803d",
-                  background: "#16a34a",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: "pointer",
-                }}
-              >
-                Save Prospect
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+    setValidationError("");
+    savingCallRef.current = true;
+    setSavingCall(true);
+    try {
+      const effectiveFollowUpIso =
+        mode === "save" && showFollowUpField && followUpDateTime
+          ? new Date(followUpDateTime).toISOString()
+          : lead.follow_up_at || null;
 
-      {prospectMode === "upload_csv" && (
-        <div style={{ display: "grid", gap: 16 }}>
-          <div
-            style={{
-              padding: 16,
-              border: "1px solid #cbd5e1",
-              borderRadius: 10,
-              background: "#ffffff",
-              display: "grid",
-              gap: 12,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 10,
-              }}
-            >
-              <div>
-                <h4 style={{ margin: 0 }}>Import Prospects — {campaign.name}</h4>
-                <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-                  Validates 10-digit phone numbers and unique parameter to classify Created, Updated,
-                  No Change, or Error rows.
-                </div>
-              </div>
+      const isCloseDisp =
+        mode === "save" &&
+        String(selectedDisposition || "").trim().toLowerCase() === "close";
 
-              <label style={{ fontSize: 12, fontWeight: 700 }}>
-                Unique Key:{" "}
-                <select
-                  value={uniqueFieldKey}
-                  onChange={(e) => setUniqueFieldKey(e.target.value)}
-                  style={{ padding: "5px 9px", borderRadius: 6, fontWeight: 600 }}
-                >
-                  {uniqueKeyOptions.map((opt) => (
-                    <option key={opt.key} value={opt.key}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+      const isFollowUpDisp =
+        mode === "save" &&
+        (Boolean(effectiveFollowUpIso) ||
+          String(selectedDisposition || "").toLowerCase().includes("follow") ||
+          String(selectedDisposition || "").toLowerCase().includes("call back") ||
+          String(selectedDisposition || "").toLowerCase().includes("callback"));
 
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-              <input type="file" accept=".csv,text/csv" onChange={handleCsvFileChange} />
-              <button
-                type="button"
-                onClick={handleDownloadSampleWithUserId}
-                style={{ padding: "6px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
-              >
-                Download Sample CSV
-              </button>
-            </div>
+      const nextStatus =
+        mode === "skip"
+          ? lead.status || "new"
+          : isCloseDisp
+          ? "closed"
+          : isFollowUpDisp
+          ? "follow_up"
+          : selectedDisposition
+          ? "contacted"
+          : "contacted";
 
-            {csvHeaders.length > 0 && (
-              <form
-                onSubmit={handleImportCsv}
-                style={{
-                  paddingTop: 10,
-                  borderTop: "1px solid #e2e8f0",
-                  display: "grid",
-                  gap: 10,
-                }}
-              >
-                <div style={{ fontSize: 13, fontWeight: 700 }}>
-                  Column Mapping — {activeFileName} ({csvRawRows.length} rows)
-                </div>
+      // Preserve existing owner; assign unassigned lead to current user on save.
+      const nextAssignedTo =
+        mode === "save" && !lead.assigned_to && profile?.id
+          ? profile.id
+          : lead.assigned_to || null;
 
-                {csvHeaders.map((h) => {
-                  const entry = columnMapping[h] || { target: "ignore", newFieldName: h };
-                  return (
-                    <div
-                      key={h}
-                      style={{
-                        display: "flex",
-                        gap: 8,
-                        alignItems: "center",
-                        flexWrap: "wrap",
-                        fontSize: 12,
-                      }}
-                    >
-                      <code style={{ minWidth: 140 }}>{h}</code>
-                      <span>→</span>
-                      <select
-                        value={entry.target}
-                        onChange={(e) =>
-                          setColumnMapping((prev) => ({
-                            ...prev,
-                            [h]: { ...entry, target: e.target.value },
-                          }))
-                        }
-                      >
-                        <option value="std:name">Customer Name</option>
-                        <option value="std:phone">Phone</option>
-                        <option value="std:email">Email</option>
-                        <option value="std:user_id">Assigned User ID (user_id)</option>
-                        <option value="std:notes">Notes</option>
-                        {(callFields || []).map((cf) => (
-                          <option key={cf.id || cf.field_key} value={`custom:${cf.field_key}`}>
-                            {cf.label} ({cf.field_key})
-                          </option>
-                        ))}
-                        <option value="new_field">Create New Field</option>
-                        <option value="ignore">Ignore</option>
-                      </select>
-                      {entry.target === "new_field" && (
-                        <input
-                          placeholder="New field label"
-                          value={entry.newFieldName || h}
-                          onChange={(e) =>
-                            setColumnMapping((prev) => ({
-                              ...prev,
-                              [h]: { ...entry, newFieldName: e.target.value },
-                            }))
-                          }
-                          style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
-                        />
-                      )}
-                    </div>
-                  );
-                })}
+      const existingCustom = getCustomFields(lead);
+      const existingHistory = getInteractionHistory(lead);
+      const cleanedFormData = Object.fromEntries(
+        Object.entries(dynamicFormValues || {}).filter(
+          ([k, v]) =>
+            Boolean(k) &&
+            v !== undefined &&
+            v !== null &&
+            String(v).trim() !== ""
+        )
+      );
+      const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
 
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
-                  <button
-                    type="submit"
-                    disabled={importingRows}
-                    style={{
-                      padding: "7px 14px",
-                      borderRadius: 6,
-                      border: "1px solid #15803d",
-                      background: "#16a34a",
-                      color: "#ffffff",
-                      fontWeight: 700,
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {importingRows ? "Uploading..." : "Upload"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleCancelStagedUpload}
-                    style={{
-                      padding: "7px 12px",
-                      borderRadius: 6,
-                      border: "1px solid #cbd5e1",
-                      background: "#ffffff",
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
+      const safeDialedPhone = sanitizePhoneInput(
+        callTargetPhone || primaryPhoneVal || lead.phone || ""
+      );
 
-          {selectedLog && selectedLog.status === "Imported" && (
-            <div
-              style={{
-                padding: 16,
-                border: "1px solid #cbd5e1",
-                borderRadius: 10,
-                background: "#ffffff",
-                display: "grid",
-                gap: 12,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "flex-start",
-                  flexWrap: "wrap",
-                  gap: 12,
-                }}
-              >
-                <div>
-                  <h4 style={{ margin: 0 }}>Import Summary — {selectedLog.fileName}</h4>
-                  <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-                    Uploaded by <strong>{selectedLog.uploadedByName}</strong> (
-                    <code>{selectedLog.uploadedByRole}</code>) · Unique key:{" "}
-                    <code>{selectedLog.uniqueKey || "phone"}</code>
-                  </div>
-                </div>
+      const newHistoryEntry = {
+        id: `call-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        disposition:
+          mode === "skip"
+            ? "Skipped"
+            : selectedDisposition || lead.disposition || "—",
+        secondary_disposition:
+          mode === "skip" ? "" : selectedSecondaryDisposition || "",
+        sub_disposition:
+          mode === "skip" ? "" : selectedSecondaryDisposition || "",
+        comment:
+          mode === "skip"
+            ? remark.trim() || "Skipped in calling queue"
+            : remark.trim() || "—",
+        duration: existingCustom.call_duration || "—",
+        phone_dialed: safeDialedPhone,
+        form_data:
+          mode === "save" && Object.keys(cleanedFormData).length > 0
+            ? cleanedFormData
+            : undefined,
+      };
 
-                {errorRowsInSelectedLog.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadFailedRowsCsv}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: 7,
-                      border: "1px solid #b91c1c",
-                      background: "#dc2626",
-                      color: "#ffffff",
-                      fontWeight: 700,
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    ⬇ Download Selected Failed CSV (
-                    {selectedErrorRowNums.length > 0
-                      ? selectedErrorRowNums.length
-                      : errorRowsInSelectedLog.length}
-                    )
-                  </button>
-                )}
-              </div>
+      const mergedCustom = {
+        ...existingCustom,
+        ...customFieldEdits,
+        secondary_phones: secondaryNumbers,
+        ...(mode === "save"
+          ? {
+              secondary_disposition: selectedSecondaryDisposition || "",
+              sub_disposition: selectedSecondaryDisposition || "",
+            }
+          : {}),
+        ...(remark.trim() ? { remark: remark.trim() } : {}),
+        ...(mode === "save" && Object.keys(cleanedFormData).length > 0
+          ? {
+              call_form_data: {
+                ...(existingCustom.call_form_data || {}),
+                ...cleanedFormData,
+              },
+              form_responses: {
+                ...(existingCustom.form_responses || {}),
+                ...cleanedFormData,
+              },
+              ...(activeFormNames.length > 0
+                ? { form_name: activeFormNames.join(", ") }
+                : {}),
+              ...cleanedFormData,
+            }
+          : {}),
+        call_history: [newHistoryEntry, ...existingHistory],
+      };
 
-              <div
-                style={{
-                  display: "flex",
-                  gap: 16,
-                  flexWrap: "wrap",
-                  fontSize: 13,
-                  fontWeight: 600,
-                }}
-              >
-                <span>Total: {selectedLog.summary?.total ?? 0}</span>
-                <span style={{ color: "#15803d" }}>
-                  Created: {selectedLog.summary?.created ?? 0}
-                </span>
-                <span style={{ color: "#1d4ed8" }}>
-                  Updated: {selectedLog.summary?.updated ?? 0}
-                </span>
-                <span style={{ color: "#b91c1c" }}>
-                  Errors: {selectedLog.summary?.errors ?? 0}
-                </span>
-                <span style={{ color: "#475569" }}>
-                  No Change: {selectedLog.summary?.noChange ?? 0}
-                </span>
-              </div>
+      const patchPayload = {
+        name: leadNameVal.trim() || lead.name,
+        phone: canEditPrimaryPhone
+          ? sanitizePhoneInput(primaryPhoneVal) || lead.phone
+          : lead.phone,
+        assigned_to: nextAssignedTo,
+        status: nextStatus,
+        disposition:
+          mode === "save"
+            ? selectedDisposition || lead.disposition || null
+            : lead.disposition || null,
+        secondary_disposition:
+          mode === "save"
+            ? selectedSecondaryDisposition || null
+            : getSecondaryDisposition(lead) || null,
+        sub_disposition:
+          mode === "save"
+            ? selectedSecondaryDisposition || null
+            : getSecondaryDisposition(lead) || null,
+        follow_up_at:
+          mode === "save"
+            ? showFollowUpField
+              ? effectiveFollowUpIso
+              : null
+            : lead.follow_up_at || null,
+        last_called_at: new Date().toISOString(),
+        notes: remark.trim() || lead.notes || null,
+        custom_fields: mergedCustom,
+      };
 
-              <table
-                border="1"
-                cellPadding="7"
-                style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}
-              >
-                <thead>
-                  <tr style={{ background: "#f8fafc", textAlign: "left" }}>
-                    <th style={{ width: 32 }}>Pick</th>
-                    <th>#</th>
-                    <th>Name</th>
-                    <th>Phone</th>
-                    <th>Email</th>
-                    <th>Status</th>
-                    <th>Error Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(selectedLog.rows || []).map((r) => {
-                    const isErr = r.status === "Error";
-                    return (
-                      <tr key={r.rowNumber}>
-                        <td style={{ textAlign: "center" }}>
-                          {isErr ? (
-                            <input
-                              type="checkbox"
-                              checked={selectedErrorRowNums.includes(r.rowNumber)}
-                              onChange={() =>
-                                setSelectedErrorRowNums((prev) =>
-                                  prev.includes(r.rowNumber)
-                                    ? prev.filter((x) => x !== r.rowNumber)
-                                    : [...prev, r.rowNumber]
-                                )
-                              }
-                            />
-                          ) : (
-                            "—"
-                          )}
-                        </td>
-                        <td>{r.rowNumber}</td>
-                        <td>{r.name || "—"}</td>
-                        <td>{r.phone || "—"}</td>
-                        <td>{r.email || "—"}</td>
-                        <td>
-                          <strong>{r.status}</strong>
-                        </td>
-                        <td style={{ color: isErr ? "#b91c1c" : "#64748b" }}>
-                          {r.errorReason || "—"}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+      if (session?.access_token) {
+        const res = await safeJsonFetch("/api/leads", {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({
+            id: lead.id,
+            lead_ids: [lead.id],
+            ...patchPayload,
+            ...(normalizedRole === "super_admin" && selectedTenantScope
+              ? { tenant_id: selectedTenantScope }
+              : {}),
+          }),
+        });
+        if (!res.ok) {
+          onNotify?.(res.data?.error || "Failed to save call update.");
+          return false;
+        }
+      }
 
-          <div
-            style={{
-              padding: 16,
-              border: "1px solid #cbd5e1",
-              borderRadius: 10,
-              background: "#ffffff",
-              display: "grid",
-              gap: 10,
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h4 style={{ margin: 0 }}>Previous Imports</h4>
-              <button
-                type="button"
-                disabled={loadingLogs}
-                onClick={loadImportLogsFromDb}
-                style={{ padding: "5px 10px", borderRadius: 6, fontSize: 12, cursor: "pointer" }}
-              >
-                {loadingLogs ? "Loading..." : "Refresh History"}
-              </button>
-            </div>
-            <div style={{ fontSize: 12, color: "#64748b" }}>
-              Displaying <strong>{importLogs.length}</strong> prospect upload(s) for{" "}
-              <strong>{campaign.name}</strong> across all campaign staff.
-            </div>
+      onPatchLeads?.([lead.id], patchPayload);
 
-            <table
-              border="1"
-              cellPadding="8"
-              style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}
-            >
-              <thead>
-                <tr style={{ background: "#f8fafc", textAlign: "left" }}>
-                  <th>File</th>
-                  <th>Uploaded By</th>
-                  <th>Created</th>
-                  <th>Summary</th>
-                  <th>Status</th>
-                  {canDeleteImportLog && <th>Action</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {importLogs.map((entry) => {
-                  const isImported = entry.status === "Imported";
-                  const isProcessing = entry.status === "Processing" && !entry.isStale;
-                  const isPartial =
-                    entry.status === "Partially Imported" ||
-                    (entry.status === "Processing" && entry.isStale);
-                  const statusLabel =
-                    entry.status === "Processing" && entry.isStale
-                      ? "Interrupted"
-                      : entry.status;
-                  return (
-                    <tr key={entry.id}>
-                      <td>
-                        <button
-                          type="button"
-                          onClick={() => handleSelectPreviousImport(entry)}
-                          style={{
-                            background: "transparent",
-                            border: "none",
-                            padding: 0,
-                            color: "#047857",
-                            fontWeight: 700,
-                            textDecoration: "underline",
-                            cursor: "pointer",
-                          }}
-                        >
-                          {entry.fileName}
-                        </button>
-                      </td>
-                      <td>
-                        <strong>{entry.uploadedByName}</strong>{" "}
-                        <span style={{ fontSize: 11, color: "#64748b" }}>
-                          ({entry.uploadedByRole})
-                        </span>
-                      </td>
-                      <td>{new Date(entry.createdAt).toLocaleString()}</td>
-                      <td>
-                        {isProcessing
-                          ? `Importing… ${entry.summary?.processed ?? 0} / ${
-                              entry.summary?.to_send ?? entry.summary?.total ?? 0
-                            } rows sent`
-                          : isPartial
-                          ? `Stopped after ${entry.summary?.processed ?? 0} of ${
-                              entry.summary?.to_send ?? entry.summary?.total ?? 0
-                            } rows | Created ${entry.summary?.created ?? 0} | Updated ${
-                              entry.summary?.updated ?? 0
-                            } — re-upload is safe (no duplicates)`
-                          : isImported
-                          ? `Total ${entry.summary?.total ?? 0} | Created ${
-                              entry.summary?.created ?? 0
-                            } | Updated ${entry.summary?.updated ?? 0} | Errors ${
-                              entry.summary?.errors ?? 0
-                            } | No Change ${entry.summary?.noChange ?? 0}`
-                          : `${entry.rawRows?.length ?? 0} row(s) awaiting mapping`}
-                      </td>
-                      <td>
-                        <span
-                          style={{
-                            padding: "2px 8px",
-                            borderRadius: 6,
-                            fontSize: 11,
-                            fontWeight: 700,
-                            background: isImported
-                              ? "#dcfce7"
-                              : isProcessing
-                              ? "#dbeafe"
-                              : isPartial
-                              ? "#fee2e2"
-                              : "#fef3c7",
-                            color: isImported
-                              ? "#166534"
-                              : isProcessing
-                              ? "#1e40af"
-                              : isPartial
-                              ? "#991b1b"
-                              : "#92400e",
-                          }}
-                        >
-                          {statusLabel}
-                        </span>
-                      </td>
-                      {canDeleteImportLog && (
-                        <td>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteImportLog(entry.id)}
-                            style={{
-                              padding: "4px 9px",
-                              borderRadius: 6,
-                              border: "1px solid #fecaca",
-                              background: "#fef2f2",
-                              color: "#b91c1c",
-                              fontWeight: 600,
-                              fontSize: 12,
-                              cursor: "pointer",
-                            }}
-                          >
-                            Delete
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-                {importLogs.length === 0 && (
-                  <tr>
-                    <td colSpan={canDeleteImportLog ? "6" : "5"} style={{ color: "#64748b" }}>
-                      No previous CSV uploads recorded in the database for this campaign yet.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+      const currentIdx = filteredPendingLeads.findIndex((l) => l.id === lead.id);
+      const remaining = filteredPendingLeads.filter((l) => l.id !== lead.id);
+      const displayLabel =
+        patchPayload.name ||
+        (hidePhoneNumbers ? maskPhone(patchPayload.phone) : patchPayload.phone);
 
-      {prospectMode === "api" && (
-        <div
-          style={{
-            padding: 14,
-            border: "1px solid #cbd5e1",
-            borderRadius: 10,
-            background: "#ffffff",
-            display: "grid",
-            gap: 10,
-            maxWidth: 680,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 8,
-            }}
-          >
-            <h4 style={{ margin: 0 }}>API Ingest — {campaign.name}</h4>
-          </div>
-          <div style={{ fontSize: 12, color: "#64748b" }}>
-            Send leads directly from your external tool or system via POST.{" "}
-            <code>user_id</code> is optional per lead; sample uses this campaign&apos;s member IDs.
-          </div>
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              flexWrap: "wrap",
-              alignItems: "center",
-              fontSize: 12,
-            }}
-          >
-            <code>POST {campaignIngestUrl}</code>
-            <button
-              type="button"
-              onClick={() => handleCopy(curlCommand, "POST cURL command")}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "1px solid #1d4ed8",
-                background: "#2563eb",
-                color: "#ffffff",
-                fontWeight: 700,
-                cursor: "pointer",
-              }}
-            >
-              📋 Copy cURL (POST)
-            </button>
-          </div>
-          <textarea
-            rows={10}
-            value={apiSamplePayload}
-            onChange={(e) => {
-              setApiPayloadCustomized(true);
-              setApiSamplePayload(e.target.value);
-            }}
-            style={{
-              padding: 8,
-              borderRadius: 6,
-              border: "1px solid #cbd5e1",
-              fontFamily: "monospace",
-              fontSize: 12,
-            }}
-          />
-        </div>
-      )}
-    </div>
+      if (mode === "save") {
+        setSkippedLeadIds((prev) =>
+          prev.filter((id) => String(id) !== String(lead.id))
+        );
+        onNotify?.(
+          stopAfterSave
+            ? `Saved and stopped calling session after "${displayLabel}".`
+            : `Saved call for "${displayLabel}". Moving to next lead...`
+        );
+        if (stopAfterSave) {
+          exitCallingSession();
+        } else if (remaining.length > 0) {
+          const nextCandidate =
+            remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
+          const nextLead = await ensureUnassignedLeadClaimed(nextCandidate);
+          hydrateLeadWorkspace(nextLead || nextCandidate);
+        } else {
+          onNotify?.("All matching pending leads in this queue are completed.");
+          exitCallingSession();
+        }
+      } else {
+        setSkippedLeadIds((prev) => [
+          ...prev.filter((id) => String(id) !== String(lead.id)),
+          lead.id,
+        ]);
+        onNotify?.(`Skipped "${displayLabel}". Moving to next lead...`);
+        if (remaining.length > 0) {
+          const nextCandidate =
+            remaining[Math.min(currentIdx, remaining.length - 1)] || remaining[0];
+          const nextLead = await ensureUnassignedLeadClaimed(nextCandidate);
+          hydrateLeadWorkspace(nextLead || nextCandidate);
+        } else {
+          onNotify?.("Only 1 lead in the filtered queue.");
+        }
+      }
+
+      await onReloadAll?.();
+      return true;
+    } finally {
+      savingCallRef.current = false;
+      setSavingCall(false);
+    }
+  }
+
+  if (callingActive && activeCallLead) {
+    return (
+      <ActiveCallingWorkspace
+        activeCallLead={activeCallLead}
+        currentIndex={filteredPendingLeads.findIndex(
+          (l) => l.id === activeCallLead.id
+        )}
+        totalFilteredCount={filteredPendingLeads.length}
+        counts={counts}
+        isManagerRole={isManagerRole}
+        canEditPrimaryPhone={canEditPrimaryPhone}
+        hidePhoneNumbers={hidePhoneNumbers}
+        displayedCustomFields={displayedCustomFields}
+        campaignDispositions={campaignDispositions}
+        matchedForms={matchedForms}
+        campaignName={campaign?.name || ""}
+        queueMergeTokens={queueMergeTokens}
+        waTemplateList={waTemplateList}
+        smsTemplateList={smsTemplateList}
+        emailTemplateList={emailTemplateList}
+        queueComposerState={queueComposerState}
+        setQueueComposerState={setQueueComposerState}
+        prospectDetailsOpen={prospectDetailsOpen}
+        setProspectDetailsOpen={setProspectDetailsOpen}
+        leadNameVal={leadNameVal}
+        setLeadNameVal={setLeadNameVal}
+        editingName={editingName}
+        setEditingName={setEditingName}
+        primaryPhoneVal={primaryPhoneVal}
+        setPrimaryPhoneVal={setPrimaryPhoneVal}
+        editingPrimaryPhone={editingPrimaryPhone}
+        setEditingPrimaryPhone={setEditingPrimaryPhone}
+        secondaryNumbers={secondaryNumbers}
+        addingSecondaryPhone={addingSecondaryPhone}
+        setAddingSecondaryPhone={setAddingSecondaryPhone}
+        newSecondaryPhoneInput={newSecondaryPhoneInput}
+        setNewSecondaryPhoneInput={setNewSecondaryPhoneInput}
+        callTargetPhone={callTargetPhone}
+        callPlacedForLead={callPlacedForLead}
+        customFieldEdits={customFieldEdits}
+        setCustomFieldEdits={setCustomFieldEdits}
+        editingFieldKeys={editingFieldKeys}
+        setEditingFieldKeys={setEditingFieldKeys}
+        expandedHistoryIds={expandedHistoryIds}
+        setExpandedHistoryIds={setExpandedHistoryIds}
+        selectedDisposition={selectedDisposition}
+        setSelectedDisposition={setSelectedDisposition}
+        selectedSecondaryDisposition={selectedSecondaryDisposition}
+        setSelectedSecondaryDisposition={setSelectedSecondaryDisposition}
+        showFollowUpField={showFollowUpField}
+        followUpDateTime={followUpDateTime}
+        setFollowUpDateTime={setFollowUpDateTime}
+        minAllowedFollowUpInput={minAllowedFollowUpInput}
+        toLocalDateTimeInputValue={toLocalDateTimeInputValue}
+        dispositionNeedsFollowUp={dispositionNeedsFollowUp}
+        remark={remark}
+        setRemark={setRemark}
+        dynamicFormValues={dynamicFormValues}
+        setDynamicFormValues={setDynamicFormValues}
+        validationError={validationError}
+        setValidationError={setValidationError}
+        savingCall={savingCall}
+        onExitCallingSession={exitCallingSession}
+        onPlaceCall={handlePlaceCall}
+        onAddSecondaryPhone={handleAddSecondaryPhone}
+        onApplyQuickFollowUpOffset={applyQuickFollowUpOffset}
+        onSaveOrSkip={persistLeadCallUpdate}
+        onNotify={onNotify}
+      />
+    );
+  }
+
+  return (
+    <PendingCallsQueueTable
+      campaignName={campaign?.name || ""}
+      counts={counts}
+      isManagerRole={isManagerRole}
+      filteredPendingLeads={filteredPendingLeads}
+      tableLeads={ownTableLeads}
+      queueTotalCount={filteredPendingLeads.length}
+      queueUnassignedCount={queueUnassignedCount}
+      queueFilter={queueFilter}
+      setQueueFilter={setQueueFilter}
+      selectedDispositionFilter={selectedDispositionFilter}
+      setSelectedDispositionFilter={setSelectedDispositionFilter}
+      selectedUploadTypeFilter={selectedUploadTypeFilter}
+      setSelectedUploadTypeFilter={setSelectedUploadTypeFilter}
+      campaignDispositions={campaignDispositions}
+      searchQuery={searchQuery}
+      setSearchQuery={setSearchQuery}
+      displayedCustomFields={displayedCustomFields}
+      customFieldFilters={customFieldFilters}
+      setCustomFieldFilters={setCustomFieldFilters}
+      hidePhoneNumbers={hidePhoneNumbers}
+      nowTick={nowTick}
+      userById={userById}
+      onStartCallingQueue={handleStartCallingQueue}
+    />
   );
 }
