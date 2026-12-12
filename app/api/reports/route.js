@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { deriveIdleEnd } from "@/lib/sessionIdle";
+import { deriveIdleEnd, getRealEnd } from "@/lib/sessionIdle";
 import { createClient } from "@supabase/supabase-js";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
@@ -515,7 +515,7 @@ export async function GET(req) {
         user_id: s.user_id,
         role: s.role,
         login_at: s.logged_in_at || s.created_at || "",
-        logout_at: idleEnd || s.ended_at || "",
+        logout_at: getRealEnd(s, nowMsSess) || s.ended_at || "",
         last_seen_at: s.last_seen_at || "",
         status: idleEnd
           ? "inactivity_logout"
