@@ -30,6 +30,7 @@ import {
 } from "@/app/components/reports/reportHelpers";
 import AgentTrackingTab from "@/app/components/reports/AgentTrackingTab";
 import ReportTablesAndExports from "@/app/components/reports/ReportTablesAndExports";
+import ChannelSendsReport from "@/app/components/reports/ChannelSendsReport";
 
 const WALLBOARD_ALLOWED_ROLES = new Set([
   "supervisor",
@@ -1941,6 +1942,7 @@ export default function ReportsSection({
     },
     { id: "call_logs", label: `Call Logs (${normalizedCallRecords.length})` },
     { id: "workload", label: "Workload & Funnel" },
+    { id: "channel_sends", label: "SMS / WhatsApp / Email" },
     { id: "scheduled_exports", label: `Scheduled Exports (${schedules.length})` },
   ];
 
@@ -2364,7 +2366,14 @@ export default function ReportsSection({
       </div>
       )}
 
-      {activeReportTab === "agent_tracking" ? (
+      {activeReportTab === "channel_sends" ? (
+        <ChannelSendsReport
+          session={session}
+          rangeStart={activeRange.start}
+          rangeEnd={activeRange.end}
+          userById={userById}
+        />
+      ) : activeReportTab === "agent_tracking" ? (
         <AgentTrackingTab
           agentTrackingReport={agentTrackingReport}
           filteredTrackingRows={filteredTrackingRows}
