@@ -3,6 +3,8 @@
 import { resolveFollowUp, resolveLinkedStatus } from "@/lib/dispositionConfig";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { useCallTimer, formatCallClock } from "@/lib/useCallTimer";
+import { callStatusFromDisposition } from "@/lib/callOutcome";
 import { MobilePhoneCallModal } from "@/lib/commChannelHelper";
 
 function getCustomFields(lead) {
@@ -533,6 +535,7 @@ export default function ProspectCallWorkspace({
   const [addingSecondaryPhone, setAddingSecondaryPhone] = useState(false);
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
+  const callTimer = useCallTimer();
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [mobileCallModalInfo, setMobileCallModalInfo] = useState(null);
   const [customFieldEdits, setCustomFieldEdits] = useState({});
@@ -776,6 +779,7 @@ export default function ProspectCallWorkspace({
     setAddingSecondaryPhone(false);
     setNewSecondaryPhoneInput("");
     setCallPlacedForLead(false);
+    callTimer.reset();
     setCallTargetPhone(lead.phone || "");
     setComposerState(null);
     setCustomFieldEdits(nextFieldEdits);
@@ -1023,6 +1027,7 @@ export default function ProspectCallWorkspace({
     if (!phoneToDial) return;
     setCallTargetPhone(phoneToDial);
     setCallPlacedForLead(true);
+    callTimer.start();
     triggerTelephoneDialer(phoneToDial);
     onNotify?.(
       `Dialer ready for ${
@@ -1116,6 +1121,8 @@ export default function ProspectCallWorkspace({
       );
       const activeFormNames = matchedForms.map((f) => f.name).filter(Boolean);
 
+      const callDurationSec = callTimer.getElapsed();
+
       const newEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
@@ -1123,7 +1130,10 @@ export default function ProspectCallWorkspace({
         secondary_disposition: selectedSecondaryDisposition || "",
         sub_disposition: selectedSecondaryDisposition || "",
         comment: remark.trim() || "—",
-        duration: existingCustom.call_duration || "—",
+        duration:
+          callDurationSec > 0
+            ? `${callDurationSec}s`
+            : existingCustom.call_duration || "—",
         phone_dialed: callTargetPhone || primaryPhoneVal || lead.phone || "",
         form_data:
           Object.keys(cleanedFormData).length > 0 ? cleanedFormData : undefined,
@@ -1173,6 +1183,34 @@ export default function ProspectCallWorkspace({
           : {}),
         custom_fields: mergedCustom,
       };
+
+      // Record the call (duration + connected / not connected from the
+      // disposition) so reports and history count it. Never blocks saving.
+      if (session?.access_token) {
+        try {
+          await safeJsonFetch("/api/calls", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              ...(profile?.role === "super_admin" && selectedTenantScope
+                ? { tenant_id: selectedTenantScope }
+                : {}),
+              project_id: lead.project_id || null,
+              lead_id: lead.id,
+              phone: callTargetPhone || primaryPhoneVal || lead.phone,
+              status: callStatusFromDisposition(selectedDisposition),
+              disposition: selectedDisposition || null,
+              notes: remark.trim() || null,
+              duration_seconds: callDurationSec,
+            }),
+          });
+        } catch {
+          // call log is best-effort
+        }
+      }
 
       if (session?.access_token) {
         const res = await safeJsonFetch("/api/leads", {
@@ -1852,7 +1890,7 @@ export default function ProspectCallWorkspace({
 
                 {callPlacedForLead && callTargetPhone === primaryPhoneVal && (
                   <span style={{ fontSize: 11.5, fontWeight: 700, color: "#047857" }}>
-                    Dialed {hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal} (Ready)
+                    Dialed {hidePhoneNumbers ? maskPhone(primaryPhoneVal) : primaryPhoneVal} ({formatCallClock(callTimer.seconds)})
                   </span>
                 )}
 
@@ -2241,9 +2279,13 @@ export default function ProspectCallWorkspace({
 
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {[
+                  { label: "+5m", hours: 5 / 60 },
+                  { label: "+15m", hours: 15 / 60 },
                   { label: "+1h", hours: 1 },
                   { label: "+3h", hours: 3 },
-                  { label: "+24h", hours: 24 },
+                  { label: "+1d", hours: 24 },
+                  { label: "+2d", hours: 48 },
+                  { label: "+3d", hours: 72 },
                 ].map((preset) => (
                   <button
                     key={preset.label}
