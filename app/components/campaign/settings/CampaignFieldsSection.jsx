@@ -70,6 +70,17 @@ export default function CampaignFieldsSection({
     );
   }, [callFields]);
 
+  // Same label or key (ignoring case / spaces / punctuation) = duplicate.
+  function findDuplicateField(label, key, excludeId = "") {
+    const norm = (v) => toKey(String(v || "")).toLowerCase();
+    const wanted = [norm(label), norm(key)].filter(Boolean);
+    return (callFields || []).find((cf) => {
+      if (!cf || (excludeId && String(cf.id) === String(excludeId))) return false;
+      const names = [norm(cf.label), norm(cf.field_key), norm(cf.key)];
+      return names.some((n) => n && wanted.includes(n));
+    });
+  }
+
   async function createCampaignFieldRecord({
     label,
     fieldKey,
@@ -82,6 +93,11 @@ export default function CampaignFieldsSection({
     if (!cleanLabel || !campaign?.id) return;
     const cleanKey = toKey(fieldKey || cleanLabel) || `field_${Date.now()}`;
     const parsedOptions = normalizeOptionsList(options);
+
+    if (findDuplicateField(cleanLabel, cleanKey)) {
+      onNotify?.(`Field name "${cleanLabel}" already exists in this campaign.`);
+      return false;
+    }
 
     let createdField = {
       id: `fld-${Date.now()}`,
@@ -129,12 +145,13 @@ export default function CampaignFieldsSection({
     onFieldsChange?.([...(callFields || []), createdField]);
     onNotify?.(`Added campaign field "${cleanLabel}".`);
     await onReloadAll?.();
+    return true;
   }
 
   async function handleAddCampaignField(e) {
     e.preventDefault();
     if (!effectiveCanManage || !fieldForm.label.trim()) return;
-    await createCampaignFieldRecord({
+    const created = await createCampaignFieldRecord({
       label: fieldForm.label.trim(),
       fieldKey: fieldForm.field_key || fieldForm.label.trim(),
       fieldType: fieldForm.field_type,
@@ -142,6 +159,7 @@ export default function CampaignFieldsSection({
       isEditable: fieldForm.is_editable,
       isDisplayed: fieldForm.is_displayed,
     });
+    if (created === false) return;
     setFieldForm({
       label: "",
       field_key: "",
@@ -188,6 +206,11 @@ export default function CampaignFieldsSection({
     const parsedOptions = ["select", "radio"].includes(editingFieldForm.field_type)
       ? normalizeOptionsList(editingFieldForm.optionsText)
       : [];
+
+    if (findDuplicateField(cleanLabel, cleanKey, cf.id)) {
+      onNotify?.(`Field name "${cleanLabel}" already exists in this campaign.`);
+      return;
+    }
 
     const patchPayload = {
       kind: "field",
