@@ -6,53 +6,14 @@ import {
   normalizeChannelTemplateRow,
   resolveTemplatePlaceholders,
 } from "@/lib/channelCore";
-
-function getBearerToken(req) {
-  const authHeader =
-    req.headers.get("authorization") || req.headers.get("Authorization") || "";
-  if (!authHeader.toLowerCase().startsWith("bearer ")) return "";
-  return authHeader.slice(7).trim();
-}
-
-async function resolveCallerProfile(supabase, req) {
-  const token = getBearerToken(req);
-  if (token) {
-    try {
-      const { data: userData } = await supabase.auth.getUser(token);
-      const authUser = userData?.user;
-      if (authUser) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("id, tenant_id, role, full_name, email")
-          .eq("id", authUser.id)
-          .maybeSingle();
-        return (
-          profile || {
-            id: authUser.id,
-            email: authUser.email,
-            tenant_id:
-              authUser.user_metadata?.tenant_id ||
-              authUser.app_metadata?.tenant_id ||
-              null,
-            role: authUser.user_metadata?.role || null,
-          }
-        );
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  const headerTenantId = String(req.headers.get("x-tenant-id") || "").trim();
-  const headerUserId = String(req.headers.get("x-user-id") || "").trim();
-  if (headerTenantId || headerUserId) {
-    return {
-      id: isUuid(headerUserId) ? headerUserId : null,
-      tenant_id: isUuid(headerTenantId) ? headerTenantId : null,
-    };
-  }
-  return null;
-}
+import {
+  assertProjectAccess,
+  assertTemplateRowAccess,
+  authorizeTemplateRequest,
+  filterRowsToTenant,
+  loadTemplateRow,
+  resolveScopedTenantId,
+} from "@/lib/templateAccess";
 
 async function resolveProjectInfo(supabase, projectId) {
   if (!projectId || !isUuid(projectId)) return null;
@@ -69,61 +30,10 @@ async function resolveProjectInfo(supabase, projectId) {
   return null;
 }
 
-async function resolveTenantId({ supabase, req, body, projectId, callerProfile }) {
-  const candidates = [
-    body?.tenant_id,
-    body?.tenantId,
-    req?.headers?.get?.("x-tenant-id"),
-    body?.sms_template?.tenant_id,
-    body?.template?.tenant_id,
-  ];
-
-  for (const cand of candidates) {
-    const trimmed = String(cand || "").trim();
-    if (isUuid(trimmed)) return trimmed;
-  }
-
-  const projInfo = await resolveProjectInfo(supabase, projectId);
-  if (projInfo?.tenant_id && isUuid(projInfo.tenant_id)) {
-    return String(projInfo.tenant_id).trim();
-  }
-
-  if (callerProfile?.tenant_id && isUuid(callerProfile.tenant_id)) {
-    return String(callerProfile.tenant_id).trim();
-  }
-
-  const token = getBearerToken(req);
-  if (token) {
-    const { data: userData } = await supabase.auth.getUser(token);
-    const authUser = userData?.user;
-    if (authUser) {
-      const metaTenant =
-        authUser.user_metadata?.tenant_id || authUser.app_metadata?.tenant_id;
-      if (metaTenant && isUuid(metaTenant)) {
-        return String(metaTenant).trim();
-      }
-
-      const { data: profileById } = await supabase
-        .from("profiles")
-        .select("tenant_id")
-        .eq("id", authUser.id)
-        .maybeSingle();
-      if (profileById?.tenant_id && isUuid(profileById.tenant_id)) {
-        return String(profileById.tenant_id).trim();
-      }
-    }
-  }
-
-  const { data: fallbackTenant } = await supabase
-    .from("tenants")
-    .select("id")
-    .limit(1)
-    .maybeSingle();
-  if (fallbackTenant?.id && isUuid(fallbackTenant.id)) {
-    return String(fallbackTenant.id).trim();
-  }
-
-  return null;
+// Tenant scoping is enforced in lib/templateAccess.js: callers who are not
+// super_admin / global staff are always locked to their own tenant.
+async function resolveTenantId(args) {
+  return resolveScopedTenantId(args);
 }
 
 function isMissingTableOrColumnError(err) {
@@ -331,12 +241,22 @@ export async function GET(req) {
       );
     }
 
+    const auth = await authorizeTemplateRequest(req, supabase, { write: false });
+    if (auth.error) return auth.error;
+
     const { searchParams } = new URL(req.url);
     const projectId = String(
       searchParams.get("project_id") || searchParams.get("campaign_id") || ""
     ).trim();
 
-    const rows = await querySmsTemplatesByProject(supabase, projectId);
+    const denied = await assertProjectAccess(supabase, auth, projectId);
+    if (denied) return denied;
+
+    const rows = filterRowsToTenant(
+      await querySmsTemplatesByProject(supabase, projectId),
+      auth,
+      { projectScoped: Boolean(projectId) }
+    );
     const normalized = rows.map((row) =>
       normalizeChannelTemplateRow(row, "sms")
     );
@@ -365,8 +285,11 @@ export async function POST(req) {
       );
     }
 
+    const auth = await authorizeTemplateRequest(req, supabase, { write: true });
+    if (auth.error) return auth.error;
+
     const body = await req.json();
-    const callerProfile = await resolveCallerProfile(supabase, req);
+    const callerProfile = auth.profile;
     const tpl = body?.sms_template || body?.template || body;
 
     const projectId =
@@ -377,6 +300,9 @@ export async function POST(req) {
           tpl?.campaign_id ||
           ""
       ).trim() || null;
+
+    const deniedProject = await assertProjectAccess(supabase, auth, projectId);
+    if (deniedProject) return deniedProject;
 
     const tenantId = await resolveTenantId({
       supabase,
@@ -495,9 +421,12 @@ export async function PATCH(req) {
       );
     }
 
+    const auth = await authorizeTemplateRequest(req, supabase, { write: true });
+    if (auth.error) return auth.error;
+
     const { searchParams } = new URL(req.url);
     const body = await req.json();
-    const callerProfile = await resolveCallerProfile(supabase, req);
+    const callerProfile = auth.profile;
     const tpl = body?.sms_template || body?.template || body;
 
     const id = String(
@@ -522,6 +451,14 @@ export async function PATCH(req) {
       return NextResponse.json({ ok: true, id, local_only: true });
     }
 
+    const existingTemplate = await loadTemplateRow(supabase, ["campaign_sms_templates", "sms_templates"], id);
+    const deniedTemplate = await assertTemplateRowAccess(
+      supabase,
+      auth,
+      existingTemplate
+    );
+    if (deniedTemplate) return deniedTemplate;
+
     const nextName = tpl?.name ?? tpl?.template_name;
     const nextBody = tpl?.body ?? tpl?.content ?? tpl?.message;
     const nextDlt =
@@ -543,6 +480,13 @@ export async function PATCH(req) {
         body?.campaign_id ||
         ""
     ).trim();
+    const deniedProject = await assertProjectAccess(
+      supabase,
+      auth,
+      targetProjectId
+    );
+    if (deniedProject) return deniedProject;
+
     const tenantId = await resolveTenantId({
       supabase,
       req,
@@ -644,6 +588,9 @@ export async function DELETE(req) {
       );
     }
 
+    const auth = await authorizeTemplateRequest(req, supabase, { write: true });
+    if (auth.error) return auth.error;
+
     const { searchParams } = new URL(req.url);
     let body = {};
     try {
@@ -652,7 +599,7 @@ export async function DELETE(req) {
       body = {};
     }
 
-    const callerProfile = await resolveCallerProfile(supabase, req);
+    const callerProfile = auth.profile;
     const id = String(
       extractIdFromUrl(req) ||
         body?.id ||
@@ -673,6 +620,10 @@ export async function DELETE(req) {
     if (!isUuid(id)) {
       return NextResponse.json({ ok: true, deleted_id: id, local_only: true });
     }
+
+    const rowToDelete = await loadTemplateRow(supabase, ["campaign_sms_templates", "sms_templates"], id);
+    const deniedDelete = await assertTemplateRowAccess(supabase, auth, rowToDelete);
+    if (deniedDelete) return deniedDelete;
 
     let existingRow = null;
     for (const table of ["campaign_sms_templates", "sms_templates"]) {
