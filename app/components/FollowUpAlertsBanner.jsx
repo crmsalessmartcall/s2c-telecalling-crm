@@ -127,7 +127,7 @@ export default function FollowUpAlertsBanner({
     return (leads || [])
       .filter((lead) => {
         if (!lead || lead.is_deleted) return false;
-        if (isClosedStatusLike(lead.status)) return false;
+        if (isClosedStatusLike(lead.status) || lead.is_closed) return false;
         if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
           return false;
         }
@@ -136,6 +136,8 @@ export default function FollowUpAlertsBanner({
         }
         const fuMs = getFollowUpTimestampMs(lead);
         if (!fuMs) return false;
+        // Only due / overdue follow-ups are shown; future ones appear when due.
+        if (fuMs > nowMs) return false;
         if (dismissedSet.has(getLeadKey(lead))) return false;
         return true;
       })
@@ -144,7 +146,7 @@ export default function FollowUpAlertsBanner({
         const bMs = getFollowUpTimestampMs(b) || Number.POSITIVE_INFINITY;
         return aMs - bMs;
       });
-  }, [canShowAlerts, leads, dismissedKeys, isAgent, profile?.id, selectedProjectId]);
+  }, [canShowAlerts, leads, dismissedKeys, isAgent, profile?.id, selectedProjectId, nowMs]);
 
   const dueNowLeads = useMemo(() => {
     if (!canShowAlerts) return [];
@@ -199,6 +201,53 @@ export default function FollowUpAlertsBanner({
   }
 
   const hasDue = dueNowLeads.length > 0;
+
+  // Collapsed state: a small icon with the count. Click to see the details.
+  if (!drawerOpen) {
+    return (
+      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(true)}
+          aria-label={`${activeFollowUpLeads.length} follow-up reminders due. Click to view`}
+          title={`${activeFollowUpLeads.length} follow-up(s) due`}
+          style={{
+            position: "relative",
+            width: 38,
+            height: 38,
+            borderRadius: 999,
+            border: "1px solid #f87171",
+            background: "#fef2f2",
+            fontSize: 18,
+            lineHeight: 1,
+            cursor: "pointer",
+          }}
+        >
+          🔔
+          <span
+            style={{
+              position: "absolute",
+              top: -6,
+              right: -6,
+              minWidth: 18,
+              height: 18,
+              padding: "0 5px",
+              borderRadius: 999,
+              background: "#dc2626",
+              color: "#ffffff",
+              fontSize: 11,
+              fontWeight: 700,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {activeFollowUpLeads.length}
+          </span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -336,9 +385,7 @@ export default function FollowUpAlertsBanner({
               cursor: "pointer",
             }}
           >
-            {drawerOpen
-              ? "Hide List"
-              : `View All (${activeFollowUpLeads.length})`}
+            Minimise
           </button>
 
           {hasDue && (
@@ -482,4 +529,3 @@ export default function FollowUpAlertsBanner({
     </div>
   );
 }
-
