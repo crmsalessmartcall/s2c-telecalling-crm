@@ -1,6 +1,7 @@
 "use client";
 
-import { isClosedStatusLike } from "@/lib/dispositionConfig";
+import { isClosedStatusLike, isClosedStatusName } from "@/lib/dispositionConfig";
+import useCampaignStatuses from "@/lib/useCampaignStatuses";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { normalizeChannelTemplateRow } from "@/lib/commChannelHelper";
@@ -151,6 +152,11 @@ export default function CampaignsSection({
     isAgent ||
     ["supervisor", "sv", "team_leader", "team_lead", "tl"].includes(normalizedRole);
   const isProvisioning = normalizedRole === "provisioning";
+  // Same closed-status rule the Pending Calls tab uses, so badge === list count.
+  const { statuses: badgeCampaignStatuses } = useCampaignStatuses(
+    session?.access_token || "",
+    selectedProjectId || ""
+  );
   const canSelectTenant =
     normalizedRole === "super_admin" ||
     isProvisioning ||
@@ -615,13 +621,17 @@ export default function CampaignsSection({
   const pendingCallLeads = useMemo(() => {
     if (isProvisioning) return [];
     const openCandidates = campaignLeads.filter(
-      (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
+      (l) =>
+        !l.is_deleted &&
+        isPendingCallQueueItem(l) &&
+        !hasFutureFollowUp(l, nowTick) &&
+        !isClosedStatusName(l.status, badgeCampaignStatuses)
     );
     if (!isQueueCaller || !profile?.id) return openCandidates;
     return openCandidates.filter(
       (l) => !l.assigned_to || String(l.assigned_to) === String(profile.id)
     );
-  }, [isProvisioning, campaignLeads, isQueueCaller, profile?.id, nowTick]);
+  }, [isProvisioning, campaignLeads, isQueueCaller, profile?.id, nowTick, badgeCampaignStatuses]);
 
   const unassignedOpenLeads = useMemo(() => {
     if (isProvisioning) return [];
