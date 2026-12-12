@@ -1,5 +1,6 @@
 "use client";
 
+import { isClosedStatusLike } from "@/lib/dispositionConfig";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { canRoleSeeFollowUpAlerts } from "@/lib/hierarchy";
 
@@ -126,7 +127,7 @@ export default function FollowUpAlertsBanner({
     return (leads || [])
       .filter((lead) => {
         if (!lead || lead.is_deleted) return false;
-        if (String(lead.status || "").toLowerCase() === "closed") return false;
+        if (isClosedStatusLike(lead.status)) return false;
         if (isAgent && profile?.id && lead.assigned_to !== profile.id) {
           return false;
         }
