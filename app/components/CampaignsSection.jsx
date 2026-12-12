@@ -1,5 +1,6 @@
 "use client";
 
+import { isClosedStatusLike } from "@/lib/dispositionConfig";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { normalizeChannelTemplateRow } from "@/lib/commChannelHelper";
@@ -45,8 +46,7 @@ function hasFutureFollowUp(lead, nowMs = Date.now()) {
 function isLeadCompletedOrClosed(lead, nowMs = Date.now()) {
   if (hasFutureFollowUp(lead, nowMs)) return false;
   if (lead?.is_closed === true) return true;
-  const st = String(lead?.status || "").toLowerCase();
-  if (["closed", "converted", "completed", "won", "lost"].includes(st)) {
+  if (isClosedStatusLike(lead?.status)) {
     return true;
   }
   const disp = String(lead?.disposition || "").trim().toLowerCase();
