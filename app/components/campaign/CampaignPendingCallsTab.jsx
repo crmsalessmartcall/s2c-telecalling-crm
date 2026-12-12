@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import useCampaignStatuses from "@/lib/useCampaignStatuses";
 import { isClosedStatusName, resolveLinkedStatus } from "@/lib/dispositionConfig";
+import { useCallTimer } from "@/lib/useCallTimer";
+import { callStatusFromDisposition } from "@/lib/callOutcome";
 import ActiveCallingWorkspace from "./pending-calls/ActiveCallingWorkspace";
 import PendingCallsQueueTable from "./pending-calls/PendingCallsQueueTable";
 import {
@@ -92,6 +94,7 @@ export default function CampaignPendingCallsTab({
   const [newSecondaryPhoneInput, setNewSecondaryPhoneInput] = useState("");
   const [callTargetPhone, setCallTargetPhone] = useState("");
   const [callPlacedForLead, setCallPlacedForLead] = useState(false);
+  const callTimer = useCallTimer();
 
   const [queueComposerState, setQueueComposerState] = useState(null);
   const [waTemplateList, setWaTemplateList] = useState([]);
@@ -426,6 +429,7 @@ export default function CampaignPendingCallsTab({
       setNewSecondaryPhoneInput("");
       setCallTargetPhone(lead.phone || "");
       setCallPlacedForLead(false);
+      callTimer.reset();
       setQueueComposerState(null);
       setCustomFieldEdits(nextEdits);
       setEditingFieldKeys({});
@@ -739,6 +743,7 @@ export default function CampaignPendingCallsTab({
     await ensureUnassignedLeadClaimed(activeCallLead);
     setCallTargetPhone(safePhone);
     setCallPlacedForLead(true);
+    callTimer.start();
     triggerTelephoneDialer(safePhone);
     onNotify?.(
       `Dialer ready for ${
@@ -840,6 +845,8 @@ export default function CampaignPendingCallsTab({
         callTargetPhone || primaryPhoneVal || lead.phone || ""
       );
 
+      const callDurationSec = callTimer.getElapsed();
+
       const newHistoryEntry = {
         id: `call-${Date.now()}`,
         timestamp: new Date().toISOString(),
@@ -855,7 +862,10 @@ export default function CampaignPendingCallsTab({
           mode === "skip"
             ? remark.trim() || "Skipped in calling queue"
             : remark.trim() || "—",
-        duration: existingCustom.call_duration || "—",
+        duration:
+          callDurationSec > 0
+            ? `${callDurationSec}s`
+            : existingCustom.call_duration || "—",
         phone_dialed: safeDialedPhone,
         form_data:
           mode === "save" && Object.keys(cleanedFormData).length > 0
@@ -922,6 +932,34 @@ export default function CampaignPendingCallsTab({
         notes: remark.trim() || lead.notes || null,
         custom_fields: mergedCustom,
       };
+
+      // Record the call (duration + connected / not connected from the
+      // disposition) so reports and history count it. Never blocks saving.
+      if (mode === "save" && session?.access_token) {
+        try {
+          await safeJsonFetch("/api/calls", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({
+              ...(normalizedRole === "super_admin" && selectedTenantScope
+                ? { tenant_id: selectedTenantScope }
+                : {}),
+              project_id: lead.project_id || campaign?.id || null,
+              lead_id: lead.id,
+              phone: safeDialedPhone || lead.phone,
+              status: callStatusFromDisposition(selectedDisposition),
+              disposition: selectedDisposition || null,
+              notes: remark.trim() || null,
+              duration_seconds: callDurationSec,
+            }),
+          });
+        } catch {
+          // call log is best-effort
+        }
+      }
 
       if (session?.access_token) {
         const res = await safeJsonFetch("/api/leads", {
@@ -1036,6 +1074,7 @@ export default function CampaignPendingCallsTab({
         setNewSecondaryPhoneInput={setNewSecondaryPhoneInput}
         callTargetPhone={callTargetPhone}
         callPlacedForLead={callPlacedForLead}
+        liveSeconds={callTimer.seconds}
         customFieldEdits={customFieldEdits}
         setCustomFieldEdits={setCustomFieldEdits}
         editingFieldKeys={editingFieldKeys}
