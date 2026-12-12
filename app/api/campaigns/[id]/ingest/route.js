@@ -24,6 +24,14 @@ const ALLOWED_INGEST_ROLES = new Set([
   "manager",
 ]);
 
+const LOOSE_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Hard limits so one request cannot exhaust the server. The app itself sends
+// 200 rows per request, so these are far above normal use.
+const MAX_ROWS_PER_REQUEST = 5000;
+const MAX_NEW_FIELDS_PER_REQUEST = 100;
+
 const STD_KEYS = new Set([
   "name",
   "customer_name",
@@ -74,24 +82,15 @@ export async function POST(req, context) {
         { status: 400 }
       );
     }
-
-    const { data: project, error: projErr } = await supabase
-      .from("projects")
-      .select("id, tenant_id, name")
-      .eq("id", projectId)
-      .maybeSingle();
-
-    if (projErr) {
-      return NextResponse.json({ error: projErr.message }, { status: 400 });
-    }
-    if (!project) {
+    if (!LOOSE_UUID_REGEX.test(projectId)) {
       return NextResponse.json(
-        { error: "Campaign/project not found." },
-        { status: 404 }
+        { error: "Invalid campaign/project ID." },
+        { status: 400 }
       );
     }
 
-    // Authenticate caller OR verify per-request ingest secret
+    // Authenticate FIRST (login token OR ingest secret). Nothing about the
+    // campaign is looked up or revealed until the caller has proven who they are.
     const caller = await getCallerProfile(req, supabase);
     const providedIngestKey = extractIngestKey(req);
     const configuredIngestSecret = String(
@@ -101,37 +100,65 @@ export async function POST(req, context) {
       Boolean(configuredIngestSecret) &&
       timingSafeEqualsString(providedIngestKey, configuredIngestSecret);
 
-    let callerProfile = null;
-    if (!caller.error && caller.profile) {
-      callerProfile = caller.profile;
-      const role = String(callerProfile.role || "").trim().toLowerCase();
-      if (!ALLOWED_INGEST_ROLES.has(role)) {
-        return NextResponse.json(
-          { error: "Forbidden: insufficient role to ingest leads." },
-          { status: 403 }
-        );
-      }
-      if (
-        role !== "super_admin" &&
-        project.tenant_id &&
-        String(callerProfile.tenant_id || "") !== String(project.tenant_id)
-      ) {
-        return NextResponse.json(
-          { error: "Forbidden: campaign belongs to another tenant." },
-          { status: 403 }
-        );
-      }
-    } else if (!hasValidIngestSecret) {
+    const hasLoggedInCaller = !caller.error && Boolean(caller.profile);
+    if (!hasLoggedInCaller && !hasValidIngestSecret) {
       return NextResponse.json(
         { error: caller.error || "Unauthorized" },
         { status: caller.status || 401 }
       );
     }
 
+    const { data: project, error: projErr } = await supabase
+      .from("projects")
+      .select("id, tenant_id, name")
+      .eq("id", projectId)
+      .maybeSingle();
+
+    if (projErr) {
+      return NextResponse.json(
+        { error: "Unable to load campaign." },
+        { status: 400 }
+      );
+    }
+    if (!project) {
+      return NextResponse.json(
+        { error: "Campaign/project not found." },
+        { status: 404 }
+      );
+    }
+
+    let callerProfile = null;
+    let callerRole = "";
+    if (hasLoggedInCaller) {
+      callerProfile = caller.profile;
+      callerRole = String(callerProfile.role || "").trim().toLowerCase();
+      if (!ALLOWED_INGEST_ROLES.has(callerRole)) {
+        return NextResponse.json(
+          { error: "Forbidden: insufficient role to ingest leads." },
+          { status: 403 }
+        );
+      }
+      // Non-super-admins may only ingest into a campaign that belongs to their
+      // own tenant. A campaign with no tenant, or a caller with no tenant, is
+      // NOT treated as a match (previously it was, which let any tenant write
+      // into un-owned campaigns).
+      if (callerRole !== "super_admin") {
+        const callerTenant = String(callerProfile.tenant_id || "");
+        const projectTenant = String(project.tenant_id || "");
+        if (!callerTenant || !projectTenant || callerTenant !== projectTenant) {
+          return NextResponse.json(
+            { error: "Forbidden: campaign belongs to another tenant." },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
     const body = await req.json().catch(() => ({}));
+    const bodyTenantId = String(body?.tenant_id || "").trim();
     const tenantId =
-      callerProfile?.role === "super_admin" && body?.tenant_id
-        ? body.tenant_id
+      callerRole === "super_admin" && LOOSE_UUID_REGEX.test(bodyTenantId)
+        ? bodyTenantId
         : project.tenant_id || callerProfile?.tenant_id || null;
 
     const incomingRows = Array.isArray(body?.leads)
@@ -150,13 +177,28 @@ export async function POST(req, context) {
         { status: 400 }
       );
     }
+    if (incomingRows.length > MAX_ROWS_PER_REQUEST) {
+      return NextResponse.json(
+        {
+          error: `Too many leads in one request (max ${MAX_ROWS_PER_REQUEST}). Send them in smaller batches.`,
+        },
+        { status: 413 }
+      );
+    }
 
     // Load profiles in this tenant to resolve custom user_id -> profiles.id (UUID)
-    let profileQuery = supabase.from("profiles").select("id, user_id, email");
-    if (tenantId) {
-      profileQuery = profileQuery.eq("tenant_id", tenantId);
+    // Only ever load profiles of ONE tenant. With no tenant resolved, only a
+    // super_admin may fall back to the full list (as before); an ingest-key
+    // caller gets none, so rows cannot be assigned to another tenant's staff.
+    let tenantProfiles = [];
+    if (tenantId || callerRole === "super_admin") {
+      let profileQuery = supabase.from("profiles").select("id, user_id, email");
+      if (tenantId) {
+        profileQuery = profileQuery.eq("tenant_id", tenantId);
+      }
+      const { data } = await profileQuery;
+      tenantProfiles = data || [];
     }
-    const { data: tenantProfiles = [] } = await profileQuery;
 
     const profilePkByUserId = {};
     const profilePkByEmail = {};
@@ -203,17 +245,24 @@ export async function POST(req, context) {
         return { assignedProfileId: candidate, error: null };
       }
 
+      // Logged-in admins get the helpful list (it is limited to their own
+      // tenant). Ingest-key callers are external systems, so the list of staff
+      // login IDs is not disclosed to them.
       return {
         assignedProfileId: null,
-        error: `Unknown user_id "${candidate}" in this tenant. Available user_ids: ${
-          availableUserIds.length ? availableUserIds.join(", ") : "none"
-        }`,
+        error: callerProfile
+          ? `Unknown user_id "${candidate}" in this tenant. Available user_ids: ${
+              availableUserIds.length ? availableUserIds.join(", ") : "none"
+            }`
+          : `Unknown user_id "${candidate}" in this tenant.`,
       };
     }
 
     // Optional new custom fields
     let createdFieldsCount = 0;
-    const newFields = Array.isArray(body?.new_fields) ? body.new_fields : [];
+    const newFields = Array.isArray(body?.new_fields)
+      ? body.new_fields.slice(0, MAX_NEW_FIELDS_PER_REQUEST)
+      : [];
     for (const nf of newFields) {
       const key = normalizeFieldKey(nf?.field_key || nf?.label);
       const label = String(nf?.label || nf?.field_key || "").trim();
@@ -221,7 +270,7 @@ export async function POST(req, context) {
       const { error: cfErr } = await supabase.from("call_fields").insert({
         field_key: key,
         label,
-        field_type: nf?.field_type || "text",
+        field_type: String(nf?.field_type || "text").slice(0, 30),
         project_id: project.id,
         ...(tenantId ? { tenant_id: tenantId } : {}),
       });
@@ -315,6 +364,7 @@ export async function POST(req, context) {
           .from("leads")
           .update(updatePayload)
           .eq("id", existing.id)
+          .eq("project_id", project.id)
           .select("*")
           .single();
 
@@ -337,8 +387,8 @@ export async function POST(req, context) {
           phone: cleanPhone,
           email: cleanEmail,
           notes: cleanNotes,
-          status: row.status || "new",
-          source: row.source || "api_ingest",
+          status: String(row.status || "new").slice(0, 50),
+          source: String(row.source || "api_ingest").slice(0, 50),
           custom_fields: customFields,
           project_id: project.id,
           ...(tenantId ? { tenant_id: tenantId } : {}),
@@ -404,8 +454,9 @@ export async function POST(req, context) {
       created_fields_count: createdFieldsCount,
     });
   } catch (err) {
+    console.error("[campaign ingest] failed:", err);
     return NextResponse.json(
-      { error: err?.message || "Lead ingest failed." },
+      { error: "Lead ingest failed." },
       { status: 500 }
     );
   }
