@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import { resolveLinkedStatus } from "@/lib/dispositionConfig";
 import {
   MAX_PAGE_SIZE,
   PAGE_SIZE_OPTIONS,
@@ -538,8 +539,12 @@ export default function DialerSection({
 
   const showFollowUpInput = useMemo(() => {
     if (!form.disposition) return false;
-    return dispositionRequiresFollowUp(selectedDispositionObj, form.disposition);
-  }, [form.disposition, selectedDispositionObj]);
+    return dispositionRequiresFollowUp(
+      selectedDispositionObj,
+      form.disposition,
+      selectedSecondaryDisposition
+    );
+  }, [form.disposition, selectedDispositionObj, selectedSecondaryDisposition]);
 
   const matchedForms = useMemo(() => {
     if (!form.disposition) return [];
@@ -873,7 +878,11 @@ export default function DialerSection({
     const nextSecOptions = extractSecondaryOptions(dispObj);
     setSelectedSecondaryDisposition(nextSecOptions[0] || "");
 
-    const needsFu = dispositionRequiresFollowUp(dispObj, nextDispositionName);
+    const needsFu = dispositionRequiresFollowUp(
+      dispObj,
+      nextDispositionName,
+      nextSecOptions[0] || ""
+    );
     const earliestFuture = getFutureMinLocalInput();
     setForm((prev) => {
       const nextFollowUp = needsFu
@@ -887,6 +896,26 @@ export default function DialerSection({
         follow_up_at: nextFollowUp,
       };
     });
+    setValidationError("");
+  }
+
+  // Follow-up can differ per secondary disposition, so re-check on every change.
+  function handleSecondaryDispositionChange(nextSec) {
+    setSelectedSecondaryDisposition(nextSec);
+    const needsFu = dispositionRequiresFollowUp(
+      selectedDispositionObj,
+      form.disposition,
+      nextSec
+    );
+    const earliestFuture = getFutureMinLocalInput();
+    setForm((prev) => ({
+      ...prev,
+      follow_up_at: needsFu
+        ? prev.follow_up_at && prev.follow_up_at >= earliestFuture
+          ? prev.follow_up_at
+          : formatLocalInput(Date.now() + 24 * 60 * 60 * 1000)
+        : "",
+    }));
     setValidationError("");
   }
 
@@ -941,9 +970,21 @@ export default function DialerSection({
         String(form.disposition || "").trim().toLowerCase() === "close";
       const isFollowUpDisp =
         Boolean(effectiveFollowUpIso) ||
-        dispositionRequiresFollowUp(selectedDispositionObj, form.disposition);
+        dispositionRequiresFollowUp(
+          selectedDispositionObj,
+          form.disposition,
+          selectedSecondaryDisposition
+        );
 
-      const nextLeadStatus = isCloseDisp
+      // A status linked to the disposition / secondary wins over the old rules.
+      const linkedStatus = resolveLinkedStatus(
+        selectedDispositionObj,
+        selectedSecondaryDisposition
+      );
+
+      const nextLeadStatus = linkedStatus
+        ? linkedStatus
+        : isCloseDisp
         ? "closed"
         : isFollowUpDisp
         ? "follow_up"
@@ -1185,7 +1226,7 @@ export default function DialerSection({
         campaignDispositions={campaignDispositions}
         secondaryDispositionOptions={secondaryDispositionOptions}
         selectedSecondaryDisposition={selectedSecondaryDisposition}
-        onSecondaryDispositionChange={setSelectedSecondaryDisposition}
+        onSecondaryDispositionChange={handleSecondaryDispositionChange}
         showFollowUpInput={showFollowUpInput}
         minFollowUpInput={minFollowUpInput}
         onQuickFollowUpOffset={applyQuickFollowUpOffset}
