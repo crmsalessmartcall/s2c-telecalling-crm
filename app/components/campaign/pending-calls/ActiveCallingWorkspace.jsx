@@ -1,6 +1,7 @@
 "use client";
 
 import QueueTemplateComposerPanel from "./QueueTemplateComposerPanel";
+import { formatCallClock } from "@/lib/useCallTimer";
 import {
   extractSecondaryOptions,
   formatCreatedDateTime,
@@ -47,6 +48,7 @@ export default function ActiveCallingWorkspace({
   setNewSecondaryPhoneInput,
   callTargetPhone,
   callPlacedForLead,
+  liveSeconds = 0,
   customFieldEdits,
   setCustomFieldEdits,
   editingFieldKeys,
@@ -899,7 +901,7 @@ export default function ActiveCallingWorkspace({
                             hidePhoneNumbers
                               ? maskPhone(primaryPhoneVal)
                               : primaryPhoneVal
-                          } (Ready)`
+                          } (${formatCallClock(liveSeconds)})`
                         : `Call ${
                             hidePhoneNumbers
                               ? maskPhone(primaryPhoneVal)
@@ -966,7 +968,7 @@ export default function ActiveCallingWorkspace({
                 {callPlacedForLead && callTargetPhone === secNum
                   ? `Dialing ${
                       hidePhoneNumbers ? maskPhone(secNum) : secNum
-                    } (Ready)`
+                    } (${formatCallClock(liveSeconds)})`
                   : `Call ${hidePhoneNumbers ? maskPhone(secNum) : secNum}`}
               </button>
               {renderQueueTemplateButtons(secNum, `secondary-${idx}`)}
@@ -1330,9 +1332,13 @@ export default function ActiveCallingWorkspace({
 
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {[
+                  { label: "+5m", hours: 5 / 60 },
+                  { label: "+15m", hours: 15 / 60 },
                   { label: "+1h", hours: 1 },
                   { label: "+3h", hours: 3 },
-                  { label: "+24h", hours: 24 },
+                  { label: "+1d", hours: 24 },
+                  { label: "+2d", hours: 48 },
+                  { label: "+3d", hours: 72 },
                 ].map((preset) => (
                   <button
                     key={preset.label}
