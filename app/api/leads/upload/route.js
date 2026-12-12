@@ -169,10 +169,28 @@ export async function POST(req) {
 
     let createdFieldsCount = 0;
     const newFields = Array.isArray(body?.new_fields) ? body.new_fields : [];
+    const existingFieldNames = new Set();
+    if (newFields.length > 0 && projectId) {
+      const { data: existingFields } = await supabase
+        .from("call_fields")
+        .select("field_key, label")
+        .eq("project_id", projectId);
+      for (const f of existingFields || []) {
+        const a = normalizeFieldKey(f.field_key);
+        const b = normalizeFieldKey(f.label);
+        if (a) existingFieldNames.add(a);
+        if (b) existingFieldNames.add(b);
+      }
+    }
     for (const nf of newFields) {
       const key = normalizeFieldKey(nf?.field_key || nf?.label);
       const label = String(nf?.label || nf?.field_key || "").trim();
       if (!key || !label) continue;
+      // Already exists in this campaign: reuse it, never create a duplicate.
+      if (existingFieldNames.has(key) || existingFieldNames.has(normalizeFieldKey(label))) {
+        continue;
+      }
+      existingFieldNames.add(key);
 
       const { error: cfErr } = await supabase.from("call_fields").insert({
         field_key: key,
