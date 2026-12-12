@@ -109,6 +109,8 @@ function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
       action:
         String(sess?.status || "").toLowerCase() === "kicked_out"
           ? "forced_kickout"
+          : String(sess?.status || "").toLowerCase() === "logged_out"
+          ? "manual_logout"
           : "forced_inactivity_logout",
       actor_id: uid || null,
       actor_name: actorName,
@@ -122,6 +124,8 @@ function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
           sess?.logout_reason ||
           (String(sess?.status || "").toLowerCase() === "kicked_out"
             ? "kicked_out"
+            : String(sess?.status || "").toLowerCase() === "logged_out"
+            ? "manual"
             : "inactivity"),
         status: sess?.status || "inactivity_logout",
         device: sess?.device_info || undefined,
@@ -212,7 +216,7 @@ export async function GET(req) {
       .select(
         "id, user_id, tenant_id, role, device_info, status, logout_reason, last_seen_at, ended_at, logged_in_at"
       )
-      .or("logout_reason.eq.inactivity,status.eq.inactivity_logout,status.eq.kicked_out")
+      .or("logout_reason.eq.inactivity,status.eq.inactivity_logout,status.eq.kicked_out,status.eq.logged_out")
       .gte("ended_at", win.start)
       .lte("ended_at", win.end)
       .order("ended_at", { ascending: false })
@@ -304,8 +308,11 @@ export async function GET(req) {
             })
             .slice(0, limit);
 
+    const forcedRows = inactivityRows.filter(
+      (r) => String(r?.status || "").toLowerCase() !== "logged_out"
+    );
     const distinctUsers = new Set(
-      inactivityRows
+      forcedRows
         .map((r) => String(r?.user_id || "").trim())
         .filter(Boolean)
     );
@@ -317,7 +324,7 @@ export async function GET(req) {
       max_days_back: MAX_DAYS_BACK,
       logs: filteredLogs,
       inactivity_stats: {
-        total_forced_logouts: inactivityRows.length,
+        total_forced_logouts: forcedRows.length,
         unique_users_logged_out: distinctUsers.size,
       },
     });
