@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { deriveIdleEnd } from "@/lib/sessionIdle";
 import { createClient } from "@supabase/supabase-js";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { HIERARCHY_ADMIN_ROLES, getDescendantUserIds } from "@/lib/hierarchy";
@@ -293,8 +294,9 @@ export async function GET(req) {
       .from("user_session_logs")
       .select("*")
       .eq("tenant_id", tenantId)
+      .gte("logged_in_at", new Date(Date.now() - 35 * 86400000).toISOString())
       .order("logged_in_at", { ascending: false })
-      .limit(500);
+      .limit(3000);
 
     const [
       { data: calls, error: cErr },
@@ -505,16 +507,22 @@ export async function GET(req) {
       (a, b) => b.filtered_leads - a.filtered_leads || b.total_leads - a.total_leads
     );
 
-    const formattedSessions = sessionList.map((s) => ({
-      id: s.id,
-      user_id: s.user_id,
-      role: s.role,
-      login_at: s.logged_in_at || s.created_at || "",
-      logout_at: s.ended_at || "",
-      last_seen_at: s.last_seen_at || "",
-      status: s.status || (s.ended_at ? "logged_out" : "active"),
-      device_info: s.device_info || s.ip_address || "-",
-    }));
+    const nowMsSess = Date.now();
+    const formattedSessions = sessionList.map((s) => {
+      const idleEnd = deriveIdleEnd(s, nowMsSess);
+      return {
+        id: s.id,
+        user_id: s.user_id,
+        role: s.role,
+        login_at: s.logged_in_at || s.created_at || "",
+        logout_at: idleEnd || s.ended_at || "",
+        last_seen_at: s.last_seen_at || "",
+        status: idleEnd
+          ? "inactivity_logout"
+          : s.status || (s.ended_at ? "logged_out" : "active"),
+        device_info: s.device_info || s.ip_address || "-",
+      };
+    });
 
     return NextResponse.json({
       filters: {
