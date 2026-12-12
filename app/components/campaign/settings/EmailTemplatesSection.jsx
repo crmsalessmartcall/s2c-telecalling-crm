@@ -350,6 +350,7 @@ export default function EmailTemplatesSection({
 
           <textarea
             ref={createBodyRef}
+            maxLength={20000}
             required
             rows={4}
             placeholder="Email body *"
@@ -481,6 +482,7 @@ export default function EmailTemplatesSection({
                   </div>
                   <textarea
                     ref={editBodyRef}
+            maxLength={20000}
                     required
                     rows={4}
                     value={editingEmailForm.body}
