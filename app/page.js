@@ -173,11 +173,23 @@ function getDeviceSummary() {
   return `${isMobile ? "Mobile" : "Desktop"} (${browser})`;
 }
 
+// The /api/auth/session route verifies WHO is calling from the login token, so
+// every call to it must carry "Authorization: Bearer <access_token>".
+async function getAuthHeaders() {
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
 async function registerUserSession(userId, role) {
   if (!userId) return null;
   const res = await safeJsonFetch("/api/auth/session", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(await getAuthHeaders()) },
     body: JSON.stringify({
       action: "register",
       user_id: userId,
@@ -201,9 +213,10 @@ async function notifySessionLogout(userId, reason = "manual") {
   window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
   window.localStorage.removeItem(LAST_ACTIVITY_KEY);
   if (!userId) return;
+  const authHeaders = await getAuthHeaders();
   await fetch("/api/auth/session", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     keepalive: true,
     body: JSON.stringify({
       action: "logout",
@@ -552,15 +565,19 @@ export default function HomePage() {
       if (!uid || !token) return;
       const idleMs = Date.now() - lastActivityMsRef.current;
       if (isWallboardKeepAliveActive || idleMs < timeoutMs) {
-        fetch("/api/auth/session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "heartbeat",
-            user_id: uid,
-            session_token: token,
-          }),
-        }).catch(() => {});
+        getAuthHeaders()
+          .then((authHeaders) =>
+            fetch("/api/auth/session", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...authHeaders },
+              body: JSON.stringify({
+                action: "heartbeat",
+                user_id: uid,
+                session_token: token,
+              }),
+            })
+          )
+          .catch(() => {});
       }
     }, 45000);
 
@@ -664,7 +681,7 @@ export default function HomePage() {
 
       const res = await safeJsonFetch("/api/auth/session", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...(await getAuthHeaders()) },
         body: JSON.stringify({
           action: "validate",
           user_id: profile.id,
@@ -1882,11 +1899,13 @@ export default function HomePage() {
             ]);
           }
         }}
-        onSignedOut={async () => {
+        onBeforeSignOut={async () => {
           await notifySessionLogout(
             profileRef.current?.id || sessionRef.current?.user?.id,
             "manual"
           );
+        }}
+        onSignedOut={async () => {
           hydratedOnceRef.current = false;
           sessionRef.current = null;
           profileRef.current = null;
