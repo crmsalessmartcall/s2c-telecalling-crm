@@ -803,9 +803,17 @@ export default function HomePage() {
       return uniqueLeads;
     }
     if (String(profile.role || "").trim().toLowerCase() === "agent") {
-      return uniqueLeads.filter(
-        (l) => l.assigned_to && String(l.assigned_to) === String(profile.id)
-      );
+      // Agent sees: leads assigned to them PLUS the unassigned pool of the
+      // campaigns they work on (needed for Pending Calls: "10 assigned + 5
+      // unassigned"). Leads assigned to anyone else stay hidden.
+      return uniqueLeads.filter((l) => {
+        if (l.assigned_to) return String(l.assigned_to) === String(profile.id);
+        return Boolean(
+          l.project_id &&
+            memberCampaignIdsForUser &&
+            memberCampaignIdsForUser.has(String(l.project_id))
+        );
+      });
     }
     const allowedIds = memberCampaignIdsForUser;
     return uniqueLeads.filter((l) => {
