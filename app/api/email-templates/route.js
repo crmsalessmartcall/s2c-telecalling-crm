@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { getServiceSupabase } from "@/lib/supabaseServer";
 import { recordAdminActivity } from "@/lib/activityTracker";
 import {
-  isUuid,
+  isUuid, 
   normalizeChannelTemplateRow,
   resolveTemplatePlaceholders,
 } from "@/lib/channelCore";
