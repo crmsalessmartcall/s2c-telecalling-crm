@@ -1,5 +1,6 @@
 "use client";
 
+import { resolveFollowUp, resolveLinkedStatus } from "@/lib/dispositionConfig";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { MobilePhoneCallModal } from "@/lib/commChannelHelper";
@@ -46,9 +47,9 @@ function extractSecondaryOptions(dispObj) {
   return raw.map((s) => String(s || "").trim()).filter(Boolean);
 }
 
-function dispositionNeedsFollowUp(dispObj, dispName) {
+function dispositionNeedsFollowUp(dispObj, dispName, secondaryName = "") {
   if (dispObj && typeof dispObj.requires_followup === "boolean") {
-    return dispObj.requires_followup;
+    return resolveFollowUp(dispObj, secondaryName);
   }
   const lower = String(dispName || "").toLowerCase();
   return (
@@ -181,6 +182,8 @@ function normalizeDispositionItems(rawList) {
         name,
         requires_followup: Boolean(d?.requires_followup),
         secondary_options: extractSecondaryOptions(d),
+        secondary_config: d?.secondary_config,
+        linked_status: d?.linked_status || "",
       });
     }
   }
@@ -790,11 +793,16 @@ export default function ProspectCallWorkspace({
 
     const savedSec = String(getSecondaryDisposition(lead) || "");
     const availableSec = extractSecondaryOptions(matchedDispObj);
-    setSelectedSecondaryDisposition(
-      availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
-    );
+    const initialSecondary = availableSec.includes(savedSec)
+      ? savedSec
+      : availableSec[0] || "";
+    setSelectedSecondaryDisposition(initialSecondary);
 
-    const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
+    const needsFu = dispositionNeedsFollowUp(
+      matchedDispObj,
+      initialDisp,
+      initialSecondary
+    );
     const existingFuInput = lead.follow_up_at
       ? toLocalDateTimeInputValue(lead.follow_up_at)
       : "";
@@ -828,8 +836,12 @@ export default function ProspectCallWorkspace({
 
   const showFollowUpField = useMemo(() => {
     if (!selectedDisposition) return false;
-    return dispositionNeedsFollowUp(selectedDispositionObj, selectedDisposition);
-  }, [selectedDisposition, selectedDispositionObj]);
+    return dispositionNeedsFollowUp(
+      selectedDispositionObj,
+      selectedDisposition,
+      selectedSecondaryDisposition
+    );
+  }, [selectedDisposition, selectedDispositionObj, selectedSecondaryDisposition]);
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
@@ -1075,7 +1087,15 @@ export default function ProspectCallWorkspace({
         String(selectedDisposition || "").toLowerCase().includes("call back") ||
         String(selectedDisposition || "").toLowerCase().includes("callback");
 
-      const nextStatus = isCloseDisp
+      // A status linked to the disposition / secondary wins over the old rules.
+      const linkedStatus = resolveLinkedStatus(
+        selectedDispositionObj,
+        selectedSecondaryDisposition
+      );
+
+      const nextStatus = linkedStatus
+        ? linkedStatus
+        : isCloseDisp
         ? "closed"
         : isFollowUpDisp
         ? "follow_up"
@@ -1964,7 +1984,11 @@ export default function ProspectCallWorkspace({
                       const nextSecList = extractSecondaryOptions(nextObj);
                       setSelectedSecondaryDisposition(nextSecList[0] || "");
                       setCallValidationError("");
-                      const needsFu = dispositionNeedsFollowUp(nextObj, nextDisp);
+                      const needsFu = dispositionNeedsFollowUp(
+                        nextObj,
+                        nextDisp,
+                        nextSecList[0] || ""
+                      );
                       if (needsFu) {
                         const nowStr = toLocalDateTimeInputValue(Date.now());
                         setFollowUpDateTime((prev) =>
@@ -2007,7 +2031,17 @@ export default function ProspectCallWorkspace({
               <span>Secondary Disposition ({selectedDisposition})</span>
               <select
                 value={selectedSecondaryDisposition}
-                onChange={(e) => setSelectedSecondaryDisposition(e.target.value)}
+                onChange={(e) => {
+                  const nextSec = e.target.value;
+                  setSelectedSecondaryDisposition(nextSec);
+                  setCallValidationError("");
+                  if (dispositionNeedsFollowUp(selectedDispositionObj, selectedDisposition, nextSec)) {
+                    const nowStr = toLocalDateTimeInputValue(Date.now());
+                    setFollowUpDateTime((prev) =>
+                      prev && prev >= nowStr ? prev : nowStr
+                    );
+                  }
+                }}
                 style={{
                   padding: "6px 10px",
                   borderRadius: 6,
