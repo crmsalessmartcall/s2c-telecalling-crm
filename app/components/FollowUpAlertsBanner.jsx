@@ -205,7 +205,14 @@ export default function FollowUpAlertsBanner({
   // Collapsed state: a small icon with the count. Click to see the details.
   if (!drawerOpen) {
     return (
-      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+      <div
+        style={{
+          position: "fixed",
+          right: 18,
+          bottom: 18,
+          zIndex: 1200,
+        }}
+      >
         <button
           type="button"
           onClick={() => setDrawerOpen(true)}
@@ -213,12 +220,13 @@ export default function FollowUpAlertsBanner({
           title={`${activeFollowUpLeads.length} follow-up(s) due`}
           style={{
             position: "relative",
-            width: 38,
-            height: 38,
+            width: 34,
+            height: 34,
             borderRadius: 999,
             border: "1px solid #f87171",
             background: "#fef2f2",
-            fontSize: 18,
+            boxShadow: "0 4px 12px rgba(15, 23, 42, 0.18)",
+            fontSize: 16,
             lineHeight: 1,
             cursor: "pointer",
           }}
@@ -254,6 +262,14 @@ export default function FollowUpAlertsBanner({
       role="region"
       aria-label="Follow-up call reminders"
       style={{
+        position: "fixed",
+        right: 18,
+        bottom: 18,
+        zIndex: 1200,
+        width: "min(760px, calc(100vw - 36px))",
+        maxHeight: "75vh",
+        overflowY: "auto",
+        boxShadow: "0 12px 32px rgba(15, 23, 42, 0.28)",
         borderRadius: 10,
         border: hasDue ? "1px solid #f87171" : "1px solid #f59e0b",
         background: hasDue ? "#fef2f2" : "#fffbeb",
