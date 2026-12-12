@@ -26,6 +26,7 @@ import ProspectBrowseSection from "@/app/components/prospects/ProspectBrowseSect
 import FollowUpsSection from "@/app/components/FollowUpsSection";
 import DialerSection from "@/app/components/DialerSection";
 import ReportsSection from "@/app/components/ReportsSection";
+import { registerCampaignStatuses } from "@/lib/dispositionConfig";
 import ProfileSection from "@/app/components/ProfileSection";
 
 export const ALL_WORKSPACE_TABS = [
@@ -392,6 +393,7 @@ export default function HomePage() {
   const [forms, setForms] = useState([]);
   const [smsTemplates, setSmsTemplates] = useState([]);
   const [leads, setLeads] = useState([]);
+  const [allCampaignStatuses, setAllCampaignStatuses] = useState([]);
   const [callLogs, setCallLogs] = useState([]);
 
   const [reportData, setReportData] = useState({
@@ -1169,8 +1171,28 @@ export default function HomePage() {
         );
       }
 
+      // Configured statuses for every campaign (closed / follow-up types).
+      const statusReqIndex = requests.length;
+      const statusParams = new URLSearchParams({ scope: "all" });
+      if (hasGlobalView && tenantScope) statusParams.set("tenant_id", tenantScope);
+      requests.push(
+        safeJsonFetch(`/api/campaign-statuses?${statusParams.toString()}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${activeToken}` },
+        }).catch(() => null)
+      );
+
       const results = await Promise.all(requests);
       const cfgRes = results[0];
+
+      const statusesRes = results[statusReqIndex];
+      if (statusesRes?.ok) {
+        const list = Array.isArray(statusesRes.data?.statuses)
+          ? statusesRes.data.statuses
+          : [];
+        registerCampaignStatuses(list);
+        setAllCampaignStatuses(list);
+      }
 
       if (cfgRes?.ok) {
         setCallFields(dedupeById(cfgRes.data?.call_fields || []));
@@ -1189,7 +1211,7 @@ export default function HomePage() {
         return;
       }
 
-      const [, leadsRes, callsRes, repRes] = results;
+      const [, leadsRes, callsRes, repRes] = results.slice(0, 4);
 
       if (leadsRes?.ok) setLeads(dedupeById(leadsRes.data?.leads || []));
       if (callsRes?.ok) setCallLogs(dedupeById(callsRes.data?.calls || []));
@@ -2308,6 +2330,12 @@ export default function HomePage() {
             teamUsers={hierarchyOnlyTeamUsers}
             activeProjects={visibleAllProjects}
             session={session}
+            campaignStatuses={allCampaignStatuses}
+            onLeadPatched={(leadId, patch) =>
+              setLeads((prev) =>
+                prev.map((l) => (l.id === leadId ? { ...l, ...patch } : l))
+              )
+            }
             wallboardMode={reportsWallboardMode}
             onToggleWallboardMode={() =>
               setReportsWallboardMode((prev) => !prev)
