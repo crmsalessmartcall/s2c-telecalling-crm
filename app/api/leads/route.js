@@ -1,11 +1,7 @@
 import { NextResponse } from "next/server";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { recordAdminActivity } from "@/lib/activityTracker";
-import {
-  normalizeAndValidatePhone,
-  normalizeAndValidateEmail,
-  splitFullName as importedSplitFullName,
-} from "@/lib/ingestHelpers";
+import { normalizeAndValidatePhone } from "@/lib/ingestHelpers";
 import { fetchAllRows } from "@/lib/fetchAllRows";
 
 export const dynamic = "force-dynamic";
@@ -20,10 +16,19 @@ const GLOBAL_STAFF_ROLES = new Set([
   "platform_ops",
 ]);
 
-function splitFullNameSafe(fullName = "") {
-  if (typeof importedSplitFullName === "function") {
-    return importedSplitFullName(fullName);
+// Local helper: lib/ingestHelpers.js does not export an email validator, which
+// caused "normalizeAndValidateEmail is not a function" on every lead save.
+// An empty email is allowed (valid, normalized = null).
+function normalizeAndValidateEmail(rawEmail) {
+  const email = String(rawEmail ?? "").trim().toLowerCase();
+  if (!email) return { valid: true, normalized: null, reason: "" };
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { valid: false, normalized: email, reason: "Invalid email address" };
   }
+  return { valid: true, normalized: email, reason: "" };
+}
+
+function splitFullNameSafe(fullName = "") {
   const cleaned = String(fullName || "").trim();
   if (!cleaned) {
     return { first_name: "", last_name: "" };
@@ -171,26 +176,90 @@ async function findForeignProjectIds(supabase, projectIds, tenantId, role) {
   return new Set(wanted.filter((id) => !ok.has(id)));
 }
 
-// Returns the ids (from the list) that belong to admin-type users. Leads can
-// only be assigned to Supervisor, Team Leader or Agent profiles.
-async function findNonCallingAssigneeIds(supabase, assigneeIds) {
+function canonicalRole(role) {
+  const r = normalizeRole(role);
+  if (r === "sv") return "supervisor";
+  if (r === "team_lead" || r === "tl") return "team_leader";
+  if (r === "telecaller" || r === "executive") return "agent";
+  if (r === "admin") return "tenant_admin";
+  return r;
+}
+
+// Who may receive leads from whom (a user may always keep a lead for themself
+// if their own role can make calls):
+//   Tenant Admin / Super Admin / global staff -> Supervisor, Team Leader, Agent
+//   Supervisor  -> Team Leader, Agent (and themself)
+//   Team Leader -> Agent (and themself)
+//   Agent       -> themself only
+const CALLING_ROLES = new Set(["supervisor", "team_leader", "agent"]);
+const ASSIGNABLE_BY_CALLER = {
+  tenant_admin: ["supervisor", "team_leader", "agent"],
+  super_admin: ["supervisor", "team_leader", "agent"],
+  supervisor: ["team_leader", "agent"],
+  team_leader: ["agent"],
+  agent: [],
+};
+
+// Returns a Map(assigneeId -> error message) for assignees the caller may NOT
+// give a lead to. Leads can never be assigned to Tenant Admin.
+async function findBlockedAssignees(supabase, assigneeIds, callerId, callerRole) {
   const valid = Array.from(
     new Set((assigneeIds || []).map((x) => String(x || "").trim()).filter(Boolean))
   ).filter((id) => UUID_RE.test(id));
-  if (valid.length === 0) return new Set();
+  const blocked = new Map();
+  if (valid.length === 0) return blocked;
+
   const { data, error } = await supabase
     .from("profiles")
     .select("id, role")
     .in("id", valid);
   if (error) throw new Error(error.message);
-  const blocked = new Set();
+
+  const cRole = canonicalRole(callerRole);
+  const allowedRoles = new Set(
+    ASSIGNABLE_BY_CALLER[cRole] ||
+      (isGlobalStaffRole(cRole) ? ASSIGNABLE_BY_CALLER.tenant_admin : [])
+  );
+
   for (const row of data || []) {
-    const r = normalizeRole(row.role);
-    if (r === "tenant_admin" || r === "admin" || r === "super_admin" || isGlobalStaffRole(r)) {
-      blocked.add(String(row.id));
+    const id = String(row.id);
+    const targetRole = canonicalRole(row.role);
+    if (targetRole === "tenant_admin" || targetRole === "super_admin" || !CALLING_ROLES.has(targetRole)) {
+      blocked.set(id, "Leads cannot be allocated or assigned to Tenant Admin.");
+      continue;
+    }
+    const isSelf = id === String(callerId) && CALLING_ROLES.has(cRole);
+    if (!isSelf && !allowedRoles.has(targetRole)) {
+      blocked.set(
+        id,
+        cRole === "team_leader"
+          ? "Team Leader can transfer leads only to themself or an Agent."
+          : cRole === "supervisor"
+          ? "Supervisor can transfer leads only to themself, a Team Leader or an Agent."
+          : "You are not allowed to assign leads to this user."
+      );
     }
   }
+  // Ids that are not profiles at all are rejected by the tenant check below.
   return blocked;
+}
+
+// Project ids where the given users already have assigned leads. Treated like
+// campaign membership, so an agent who works a campaign also sees that
+// campaign's unassigned leads in Pending Calls.
+async function getAssignedLeadProjectIds(supabase, userIds, tenantId) {
+  const ids = (userIds || []).filter((id) => UUID_RE.test(String(id)));
+  if (ids.length === 0) return [];
+  let query = supabase
+    .from("leads")
+    .select("project_id")
+    .in("assigned_to", ids)
+    .not("project_id", "is", null)
+    .limit(1000);
+  if (tenantId) query = query.eq("tenant_id", tenantId);
+  const { data, error } = await query;
+  if (error) return [];
+  return Array.from(new Set((data || []).map((r) => r?.project_id).filter(Boolean)));
 }
 
 // SECURITY: returns the assignee ids that are NOT profiles of the tenant.
@@ -407,9 +476,13 @@ export async function GET(req) {
 
     // Non-admin roles: own/team leads PLUS unassigned leads in campaigns the
     // team belongs to (this is how the pool of unassigned leads worked before).
-    const memberProjectIds = allowedUserIds
-      ? await getMemberProjectIds(supabase, allowedUserIds, tenantId)
-      : [];
+    const [memberIds, workedProjectIds] = allowedUserIds
+      ? await Promise.all([
+          getMemberProjectIds(supabase, allowedUserIds, tenantId),
+          getAssignedLeadProjectIds(supabase, allowedUserIds, tenantId),
+        ])
+      : [[], []];
+    const memberProjectIds = Array.from(new Set([...memberIds, ...workedProjectIds]));
     const safeAllowedIds = (allowedUserIds || []).filter((id) =>
       UUID_RE.test(String(id))
     );
@@ -604,18 +677,20 @@ export async function POST(req) {
         tenantId,
         role
       );
-      const adminAssignees = await findNonCallingAssigneeIds(
+      const blockedAssignees = await findBlockedAssignees(
         supabase,
-        validPayloads.map((p) => p.assigned_to).filter(Boolean)
+        validPayloads.map((p) => p.assigned_to).filter(Boolean),
+        user.id,
+        role
       );
       for (let i = validPayloads.length - 1; i >= 0; i -= 1) {
         const p = validPayloads[i];
-        if (p.assigned_to && adminAssignees.has(String(p.assigned_to))) {
+        if (p.assigned_to && blockedAssignees.has(String(p.assigned_to))) {
           rejected.push({
             row: i + 1,
             name: p.full_name || "",
             phone: p.phone || "",
-            reason: "Leads cannot be allocated or assigned to Tenant Admin.",
+            reason: blockedAssignees.get(String(p.assigned_to)),
           });
           validPayloads.splice(i, 1);
         }
@@ -861,10 +936,15 @@ export async function PATCH(req) {
         );
       }
       if (nextAssignee) {
-        const adminAssignee = await findNonCallingAssigneeIds(supabase, [nextAssignee]);
-        if (adminAssignee.size > 0) {
+        const blocked = await findBlockedAssignees(
+          supabase,
+          [nextAssignee],
+          user.id,
+          role
+        );
+        if (blocked.size > 0) {
           return NextResponse.json(
-            { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+            { error: Array.from(blocked.values())[0] },
             { status: 400 }
           );
         }
