@@ -1,5 +1,6 @@
 import { maskPhone } from "./queueSelectors";
 import { logChannelSend } from "@/lib/logChannelSend";
+import { openChannelApp } from "@/lib/openChannel";
 
 export function normalizeTokenKey(key) {
   return String(key || "")
@@ -114,53 +115,20 @@ export function openLocalChannelApp({
     source: "pending_calls",
   });
 
-  if (channel === "whatsapp") {
-    const digits = String(targetPhone || "").replace(/\D/g, "");
-    if (typeof window !== "undefined" && digits) {
-      window.open(
-        `https://wa.me/${digits}?text=${encodeURIComponent(trimmedMsg)}`,
-        "_blank",
-        "noopener,noreferrer"
-      );
-    }
-    onNotify?.(
-      `Opened WhatsApp for ${
-        hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
-      }.`
-    );
-    return true;
-  }
-
-  if (channel === "sms") {
-    const cleanedPhone = String(targetPhone || "").replace(/[^+\d]/g, "");
-    if (typeof window !== "undefined" && cleanedPhone) {
-      window.location.href = `sms:${cleanedPhone}?body=${encodeURIComponent(
-        trimmedMsg
-      )}`;
-    }
-    onNotify?.(
-      `Opened mobile SMS app for ${
-        hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone
-      }.`
-    );
-    return true;
-  }
-
-  if (channel === "email") {
-    const toAddr = encodeURIComponent(String(recipientEmail || "").trim());
-    const subj = encodeURIComponent(
-      applyTemplateMergeTokens(
-        emailSubject.trim() || `Update from ${campaignName || "CRM"}`,
-        mergeTokens
-      )
-    );
-    const body = encodeURIComponent(trimmedMsg);
-    if (typeof window !== "undefined") {
-      window.location.href = `mailto:${toAddr}?subject=${subj}&body=${body}`;
-    }
-    onNotify?.(`Opened mail app for ${recipientEmail.trim()}.`);
-    return true;
-  }
-
-  return false;
+  const subject =
+    channel === "email"
+      ? applyTemplateMergeTokens(
+          emailSubject.trim() || `Update from ${campaignName || "CRM"}`,
+          mergeTokens
+        )
+      : "";
+  const msg = openChannelApp({
+    channel,
+    phone: targetPhone,
+    email: String(recipientEmail || "").trim(),
+    subject,
+    body: trimmedMsg,
+  });
+  onNotify?.(msg || "Opened.");
+  return true;
 }
