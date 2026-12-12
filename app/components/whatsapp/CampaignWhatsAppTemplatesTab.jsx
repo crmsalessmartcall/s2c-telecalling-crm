@@ -561,6 +561,7 @@ export default function CampaignWhatsAppTemplatesTab({
           </label>
           <textarea
             ref={bodyTextareaRef}
+            maxLength={1024}
             rows={4}
             value={form.body}
             onChange={(e) =>
