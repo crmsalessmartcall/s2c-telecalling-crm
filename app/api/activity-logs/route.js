@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { deriveIdleEnd } from "@/lib/sessionIdle";
 import { getServiceSupabase, getCallerProfile } from "@/lib/supabaseServer";
 import { isGlobalStaffProfile } from "@/lib/accessControl";
 
@@ -63,6 +64,22 @@ function normalizeCategory(raw) {
   return val;
 }
 
+const MAX_DAYS_BACK = 7;
+const IST_MS = 330 * 60 * 1000;
+function istYmd(ms) {
+  return new Date(ms + IST_MS).toISOString().slice(0, 10);
+}
+// Resolve ?date=YYYY-MM-DD (IST) -> UTC window. Default today, max 7 days back, never future.
+function resolveDayWindow(raw) {
+  const today = istYmd(Date.now());
+  const oldest = istYmd(Date.now() - MAX_DAYS_BACK * 86400000);
+  let ymd = /^\d{4}-\d{2}-\d{2}$/.test(String(raw || "")) ? String(raw) : today;
+  if (ymd > today) ymd = today;
+  if (ymd < oldest) ymd = oldest;
+  const startMs = new Date(`${ymd}T00:00:00+05:30`).getTime();
+  return { ymd, startMs, endMs: startMs + 86400000 - 1, start: new Date(startMs).toISOString(), end: new Date(startMs + 86400000 - 1).toISOString() };
+}
+
 function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
   const existingSessionIds = new Set(
     (existingLogs || [])
@@ -89,7 +106,10 @@ function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
       id: `session-inactivity-${sessId || `${uid}-${createdAt}`}`,
       tenant_id: sess?.tenant_id || null,
       category: "session",
-      action: "forced_inactivity_logout",
+      action:
+        String(sess?.status || "").toLowerCase() === "kicked_out"
+          ? "forced_kickout"
+          : "forced_inactivity_logout",
       actor_id: uid || null,
       actor_name: actorName,
       actor_email: actorEmail,
@@ -98,7 +118,11 @@ function buildInactivityLogEntries(inactivityRows, existingLogs, profileMap) {
       entity_name: actorName,
       details: {
         session_id: sessId || undefined,
-        logout_reason: sess?.logout_reason || "inactivity",
+        logout_reason:
+          sess?.logout_reason ||
+          (String(sess?.status || "").toLowerCase() === "kicked_out"
+            ? "kicked_out"
+            : "inactivity"),
         status: sess?.status || "inactivity_logout",
         device: sess?.device_info || undefined,
       },
@@ -145,6 +169,7 @@ export async function GET(req) {
       Math.max(20, Number(searchParams.get("limit") || 150))
     );
 
+    const win = resolveDayWindow(searchParams.get("date"));
     const isGlobal = role === "super_admin" || isGlobalStaffProfile(profile);
 
     // Tenant Admins and tenant-scoped staff are always locked to their own tenant_id
@@ -172,6 +197,7 @@ export async function GET(req) {
       .order("created_at", { ascending: false })
       .limit(limit);
 
+    activityQuery = activityQuery.gte("created_at", win.start).lte("created_at", win.end);
     if (targetTenantId) {
       activityQuery = activityQuery.eq("tenant_id", targetTenantId);
     }
@@ -180,22 +206,37 @@ export async function GET(req) {
       activityQuery = activityQuery.eq("category", category);
     }
 
+    // Sessions that ended on the selected day by inactivity or kick-out
     let inactivityQuery = supabase
       .from("user_session_logs")
       .select(
-        "id, user_id, tenant_id, role, device_info, status, logout_reason, last_seen_at, ended_at"
+        "id, user_id, tenant_id, role, device_info, status, logout_reason, last_seen_at, ended_at, logged_in_at"
       )
-      .or("logout_reason.eq.inactivity,status.eq.inactivity_logout")
+      .or("logout_reason.eq.inactivity,status.eq.inactivity_logout,status.eq.kicked_out")
+      .gte("ended_at", win.start)
+      .lte("ended_at", win.end)
       .order("ended_at", { ascending: false })
       .limit(limit);
 
+    // Sessions still marked active (stale ones are treated as idle logouts)
+    let staleQuery = supabase
+      .from("user_session_logs")
+      .select(
+        "id, user_id, tenant_id, role, device_info, status, logout_reason, last_seen_at, ended_at, logged_in_at"
+      )
+      .eq("status", "active")
+      .is("ended_at", null)
+      .limit(500);
+
     if (targetTenantId) {
       inactivityQuery = inactivityQuery.eq("tenant_id", targetTenantId);
+      staleQuery = staleQuery.eq("tenant_id", targetTenantId);
     }
 
-    const [actRes, sessRes] = await Promise.all([
+    const [actRes, sessRes, staleRes] = await Promise.all([
       activityQuery,
       inactivityQuery,
+      staleQuery,
     ]);
 
     if (actRes.error) {
@@ -206,7 +247,17 @@ export async function GET(req) {
     }
 
     const baseLogs = Array.isArray(actRes.data) ? actRes.data : [];
-    const inactivityRows = Array.isArray(sessRes.data) ? sessRes.data : [];
+    const endedRows = Array.isArray(sessRes.data) ? sessRes.data : [];
+    const nowMsAct = Date.now();
+    const staleRows = (Array.isArray(staleRes.data) ? staleRes.data : [])
+      .map((r) => {
+        const idleEnd = deriveIdleEnd(r, nowMsAct);
+        return idleEnd
+          ? { ...r, status: "inactivity_logout", logout_reason: "inactivity", ended_at: idleEnd }
+          : null;
+      })
+      .filter((r) => r && r.ended_at >= win.start && r.ended_at <= win.end);
+    const inactivityRows = [...endedRows, ...staleRows];
 
     const userIds = Array.from(
       new Set(
@@ -262,6 +313,8 @@ export async function GET(req) {
     return NextResponse.json({
       ok: true,
       resolved_tenant_id: targetTenantId || null,
+      date: win.ymd,
+      max_days_back: MAX_DAYS_BACK,
       logs: filteredLogs,
       inactivity_stats: {
         total_forced_logouts: inactivityRows.length,
