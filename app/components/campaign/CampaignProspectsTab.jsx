@@ -507,13 +507,40 @@ export default function CampaignProspectsTab({
     }
 
     setImportingRows(true);
+    let currentLogId = null;
     try {
-      const newFields = [];
+      // "Create New Field" naming a field that already exists in this campaign:
+      // reuse the existing field instead of creating a duplicate.
+      const effMapping = { ...columnMapping };
+      const reusedNames = [];
       for (const h of csvHeaders) {
         const entry = columnMapping[h];
+        if (entry?.target !== "new_field") continue;
+        const wanted = toKey(entry.newFieldName || h);
+        const hit = (callFields || []).find(
+          (cf) =>
+            wanted &&
+            (toKey(cf.field_key) === wanted || toKey(cf.label) === wanted)
+        );
+        if (hit) {
+          effMapping[h] = { ...entry, target: `custom:${hit.field_key}` };
+          reusedNames.push(hit.label || hit.field_key);
+        }
+      }
+      if (reusedNames.length > 0) {
+        onNotify?.(
+          `Field "${reusedNames.join('", "')}" already exists in this campaign — using the existing field instead of creating a new one.`
+        );
+      }
+
+      const newFields = [];
+      const seenNewKeys = new Set();
+      for (const h of csvHeaders) {
+        const entry = effMapping[h];
         if (entry?.target === "new_field") {
           const cleanKey = toKey(entry.newFieldName || h);
-          if (cleanKey) {
+          if (cleanKey && !seenNewKeys.has(cleanKey)) {
+            seenNewKeys.add(cleanKey);
             newFields.push({
               field_key: cleanKey,
               label: String(entry.newFieldName || h).trim(),
@@ -531,7 +558,7 @@ export default function CampaignProspectsTab({
         };
         for (const h of csvHeaders) {
           const val = rawRow[h];
-          const entry = columnMapping[h] || { target: "ignore" };
+          const entry = effMapping[h] || { target: "ignore" };
           if (entry.target === "ignore") continue;
           if (entry.target.startsWith("std:")) {
             rowObj[entry.target.replace("std:", "")] = val;
@@ -690,6 +717,7 @@ export default function CampaignProspectsTab({
         });
         logId = created?.id || null;
       }
+      currentLogId = logId;
       setImportLogs((prev) =>
         prev.map((item) =>
           item.id === activeBatchId || item.id === logId
@@ -797,6 +825,14 @@ export default function CampaignProspectsTab({
         return;
       }
 
+      const summaryObj = {
+        total: mappedRows.length,
+        created: createdCount,
+        updated: updatedCount,
+        errors: errorCount,
+        noChange: noChangeCount,
+        processed,
+      };
       const finalPayload = {
         file_name: fileName,
         status: "Imported",
@@ -847,6 +883,25 @@ export default function CampaignProspectsTab({
         `Imported "${completedEntry.fileName}" — Total: ${summaryObj.total}, Created: ${summaryObj.created}, Updated: ${summaryObj.updated}, Errors: ${summaryObj.errors}, No Change: ${summaryObj.noChange}.`
       );
       await onReloadAll?.();
+      await loadImportLogsFromDb();
+    } catch (err) {
+      // Never leave an import stuck on "Processing" if something throws.
+      if (currentLogId) {
+        await patchImportLog(currentLogId, {
+          status: "Partially Imported",
+          summary: {
+            total: csvRawRows.length,
+            created: 0,
+            updated: 0,
+            errors: csvRawRows.length,
+            noChange: 0,
+            processed: 0,
+          },
+        });
+      }
+      onNotify?.(
+        `Import failed: ${err?.message || "unexpected error"}. Please check Previous Imports and try again.`
+      );
       await loadImportLogsFromDb();
     } finally {
       setImportingRows(false);
@@ -1283,6 +1338,21 @@ export default function CampaignProspectsTab({
                         <option value="new_field">Create New Field</option>
                         <option value="ignore">Ignore</option>
                       </select>
+                      {entry.target === "new_field" &&
+                        (() => {
+                          const w = toKey(entry.newFieldName || h);
+                          const hit = (callFields || []).find(
+                            (cf) =>
+                              w &&
+                              (toKey(cf.field_key) === w || toKey(cf.label) === w)
+                          );
+                          return hit ? (
+                            <span style={{ color: "#b45309", fontWeight: 600 }}>
+                              “{hit.label || hit.field_key}” already exists — the
+                              existing field will be used.
+                            </span>
+                          ) : null;
+                        })()}
                       {entry.target === "new_field" && (
                         <input
                           placeholder="New field label"
