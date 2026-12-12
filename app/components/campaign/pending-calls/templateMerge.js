@@ -1,4 +1,5 @@
 import { maskPhone } from "./queueSelectors";
+import { logChannelSend } from "@/lib/logChannelSend";
 
 export function normalizeTokenKey(key) {
   return String(key || "")
@@ -105,6 +106,13 @@ export function openLocalChannelApp({
     onNotify?.("No phone number available for this prospect.");
     return false;
   }
+
+  logChannelSend({
+    channel,
+    leadId: mergeTokens?.lead_id,
+    projectId: mergeTokens?.campaign_id,
+    source: "pending_calls",
+  });
 
   if (channel === "whatsapp") {
     const digits = String(targetPhone || "").replace(/\D/g, "");
