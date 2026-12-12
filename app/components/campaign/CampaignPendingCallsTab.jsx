@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import useCampaignStatuses from "@/lib/useCampaignStatuses";
+import { isClosedStatusName, resolveLinkedStatus } from "@/lib/dispositionConfig";
 import ActiveCallingWorkspace from "./pending-calls/ActiveCallingWorkspace";
 import PendingCallsQueueTable from "./pending-calls/PendingCallsQueueTable";
 import {
@@ -56,6 +58,10 @@ export default function CampaignPendingCallsTab({
   onNotify,
   onPatchLeads,
 }) {
+  const { statuses: campaignStatuses } = useCampaignStatuses(
+    session?.access_token || "",
+    campaign?.id || ""
+  );
   const roleStr = profile?.role || (isAgent ? "agent" : "");
   const normalizedRole = String(roleStr || "").trim().toLowerCase();
   const canCall = useMemo(() => canRoleMakePendingCalls(roleStr), [roleStr]);
@@ -211,6 +217,8 @@ export default function CampaignPendingCallsTab({
           name,
           requires_followup: Boolean(d?.requires_followup),
           secondary_options: extractSecondaryOptions(d),
+          secondary_config: d?.secondary_config,
+          linked_status: d?.linked_status || "",
         });
       }
     }
@@ -229,9 +237,10 @@ export default function CampaignPendingCallsTab({
     return (sourceList || []).filter((lead) => {
       if (!lead || lead.is_deleted) return false;
       if (!isPendingCallLead(lead, nowTick)) return false;
+      if (isClosedStatusName(lead.status, campaignStatuses)) return false;
       return isLeadEligibleForRoleQueue(lead, roleStr, profile?.id);
     });
-  }, [pendingCallLeads, campaignLeads, nowTick, roleStr, profile?.id]);
+  }, [pendingCallLeads, campaignLeads, nowTick, roleStr, profile?.id, campaignStatuses]);
 
   const counts = useMemo(() => {
     let followUps = 0;
@@ -432,11 +441,16 @@ export default function CampaignPendingCallsTab({
 
       const savedSec = String(getSecondaryDisposition(lead) || "");
       const availableSec = extractSecondaryOptions(matchedDispObj);
-      setSelectedSecondaryDisposition(
-        availableSec.includes(savedSec) ? savedSec : availableSec[0] || ""
-      );
+      const initialSecondary = availableSec.includes(savedSec)
+        ? savedSec
+        : availableSec[0] || "";
+      setSelectedSecondaryDisposition(initialSecondary);
 
-      const needsFu = dispositionNeedsFollowUp(matchedDispObj, initialDisp);
+      const needsFu = dispositionNeedsFollowUp(
+        matchedDispObj,
+        initialDisp,
+        initialSecondary
+      );
       const existingFuInput = lead.follow_up_at
         ? toLocalDateTimeInputValue(lead.follow_up_at)
         : "";
@@ -551,9 +565,10 @@ export default function CampaignPendingCallsTab({
     if (!selectedDisposition) return false;
     return dispositionNeedsFollowUp(
       selectedDispositionObj,
-      selectedDisposition
+      selectedDisposition,
+      selectedSecondaryDisposition
     );
-  }, [selectedDisposition, selectedDispositionObj]);
+  }, [selectedDisposition, selectedDispositionObj, selectedSecondaryDisposition]);
 
   const matchedForms = useMemo(() => {
     if (!selectedDisposition) return [];
@@ -783,9 +798,17 @@ export default function CampaignPendingCallsTab({
           String(selectedDisposition || "").toLowerCase().includes("call back") ||
           String(selectedDisposition || "").toLowerCase().includes("callback"));
 
+      // A status linked to the disposition / secondary wins over the old rules.
+      const linkedStatus =
+        mode === "save"
+          ? resolveLinkedStatus(selectedDispositionObj, selectedSecondaryDisposition)
+          : "";
+
       const nextStatus =
         mode === "skip"
           ? lead.status || "new"
+          : linkedStatus
+          ? linkedStatus
           : isCloseDisp
           ? "closed"
           : isFollowUpDisp
