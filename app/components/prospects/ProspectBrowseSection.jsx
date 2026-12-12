@@ -282,6 +282,8 @@ export default function ProspectBrowseSection({
   forms = [],
   callFields = [],
   onStartProspectCall,
+  initialCallLead = null,
+  onClearInitialCallLead,
   onDialLead,
   onPatchLeads,
   onDeleteLeads,
@@ -336,6 +338,16 @@ export default function ProspectBrowseSection({
     }, 30000);
     return () => clearInterval(timer);
   }, []);
+
+  // Opened from a follow-up reminder / Follow-Ups "Call": jump straight into
+  // the call workspace for that lead.
+  useEffect(() => {
+    if (!initialCallLead?.id || !canCall) return;
+    setEditingLead(null);
+    setCallingLeadId(initialCallLead.id);
+    onClearInitialCallLead?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialCallLead?.id, canCall]);
 
   useEffect(() => {
     if (!canTransfer && bulkAction === "assign") {
