@@ -1,3 +1,4 @@
+import { isClosedStatusLike, isFollowUpStatusLike } from "@/lib/dispositionConfig";
 import { getDescendantUserIds, isTenantAdminRole } from "@/lib/hierarchy";
 
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -131,10 +132,11 @@ export function inDateRange(value, start, end) {
 
 export function classifyLeadBucket(lead) {
   const st = String(lead?.status || "new").trim().toLowerCase();
-  if (COMPLETED_STATUSES.has(st)) return "completed";
+  if (COMPLETED_STATUSES.has(st) || isClosedStatusLike(st)) return "completed";
   if (
     lead?.follow_up_at ||
-    ["pending", "follow_up", "follow-up", "callback", "call_back", "reschedule"].includes(st)
+    isFollowUpStatusLike(st) ||
+    ["reschedule"].includes(st)
   ) {
     return "pending";
   }
