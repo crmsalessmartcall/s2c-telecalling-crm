@@ -171,6 +171,28 @@ async function findForeignProjectIds(supabase, projectIds, tenantId, role) {
   return new Set(wanted.filter((id) => !ok.has(id)));
 }
 
+// Returns the ids (from the list) that belong to admin-type users. Leads can
+// only be assigned to Supervisor, Team Leader or Agent profiles.
+async function findNonCallingAssigneeIds(supabase, assigneeIds) {
+  const valid = Array.from(
+    new Set((assigneeIds || []).map((x) => String(x || "").trim()).filter(Boolean))
+  ).filter((id) => UUID_RE.test(id));
+  if (valid.length === 0) return new Set();
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, role")
+    .in("id", valid);
+  if (error) throw new Error(error.message);
+  const blocked = new Set();
+  for (const row of data || []) {
+    const r = normalizeRole(row.role);
+    if (r === "tenant_admin" || r === "admin" || r === "super_admin" || isGlobalStaffRole(r)) {
+      blocked.add(String(row.id));
+    }
+  }
+  return blocked;
+}
+
 // SECURITY: returns the assignee ids that are NOT profiles of the tenant.
 async function findForeignAssigneeIds(supabase, assigneeIds, tenantId, role) {
   if (!tenantId || isSuperAdminRole(role) || isGlobalStaffRole(role)) {
@@ -205,7 +227,7 @@ async function resolveAllowedUserIds(supabase, userId, role, tenantId) {
   return [userId];
 }
 
-function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
+function buildLeadPayload(rawLead, { tenantId, projectId, createdBy, creatorRole }) {
   const nameSplit = splitFullNameSafe(rawLead?.full_name || rawLead?.name || "");
   const firstName =
     String(rawLead?.first_name ?? nameSplit.first_name ?? "").trim() || null;
@@ -222,7 +244,13 @@ function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
   const phoneCheck = normalizeAndValidatePhone(rawLead?.phone ?? "");
   const emailCheck = normalizeAndValidateEmail(rawLead?.email ?? "");
   const rawAssignedTo = String(rawLead?.assigned_to || "").trim();
-  const assignedTo = rawAssignedTo || createdBy || null;
+  // Tenant Admin / Super Admin / global staff never make calls, so a lead they
+  // create without choosing an assignee stays UNASSIGNED (it used to be
+  // assigned to the admin who uploaded it).
+  const creatorCannotOwnLeads =
+    isAdminRole(creatorRole) || isGlobalStaffRole(creatorRole);
+  const assignedTo =
+    rawAssignedTo || (creatorCannotOwnLeads ? null : createdBy) || null;
   const rawProjectId = String(
     rawLead?.project_id || rawLead?.campaign_id || projectId || ""
   ).trim();
@@ -271,7 +299,10 @@ function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
   };
 }
 
-function canUserAccessLead(lead, { userId, role, tenantId, allowedUserIds }) {
+function canUserAccessLead(
+  lead,
+  { userId, role, tenantId, allowedUserIds, allowUnassigned = false }
+) {
   if (!lead) return false;
   if (!isSuperAdminRole(role) && !isGlobalStaffRole(role)) {
     if (tenantId && String(lead.tenant_id || "") !== String(tenantId)) {
@@ -279,6 +310,11 @@ function canUserAccessLead(lead, { userId, role, tenantId, allowedUserIds }) {
     }
   }
   if (isAdminRole(role) || isGlobalStaffRole(role)) {
+    return true;
+  }
+  // Unassigned leads are a shared pool: any caller of the same tenant may pick
+  // one up (assign it to themselves) or update it. Never used for delete.
+  if (allowUnassigned && !lead.assigned_to) {
     return true;
   }
   const createdByVal = lead.created_by ?? null;
@@ -518,6 +554,7 @@ export async function POST(req) {
         tenantId,
         projectId: defaultProjectId,
         createdBy: user.id,
+        creatorRole: role,
       });
 
       if (!phoneCheck.valid) {
@@ -567,6 +604,22 @@ export async function POST(req) {
         tenantId,
         role
       );
+      const adminAssignees = await findNonCallingAssigneeIds(
+        supabase,
+        validPayloads.map((p) => p.assigned_to).filter(Boolean)
+      );
+      for (let i = validPayloads.length - 1; i >= 0; i -= 1) {
+        const p = validPayloads[i];
+        if (p.assigned_to && adminAssignees.has(String(p.assigned_to))) {
+          rejected.push({
+            row: i + 1,
+            name: p.full_name || "",
+            phone: p.phone || "",
+            reason: "Leads cannot be allocated or assigned to Tenant Admin.",
+          });
+          validPayloads.splice(i, 1);
+        }
+      }
       if (foreignProjects.size > 0 || foreignAssignees.size > 0) {
         for (let i = validPayloads.length - 1; i >= 0; i -= 1) {
           const p = validPayloads[i];
@@ -730,6 +783,7 @@ export async function PATCH(req) {
           role,
           tenantId,
           allowedUserIds,
+          allowUnassigned: true,
         })
       )
       .map((lead) => lead.id);
@@ -807,6 +861,13 @@ export async function PATCH(req) {
         );
       }
       if (nextAssignee) {
+        const adminAssignee = await findNonCallingAssigneeIds(supabase, [nextAssignee]);
+        if (adminAssignee.size > 0) {
+          return NextResponse.json(
+            { error: "Leads cannot be allocated or assigned to Tenant Admin." },
+            { status: 400 }
+          );
+        }
         const foreign = await findForeignAssigneeIds(
           supabase,
           [nextAssignee],
