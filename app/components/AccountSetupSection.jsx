@@ -190,6 +190,13 @@ export default function AccountSetupSection({
 
   const [activityLogs, setActivityLogs] = useState([]);
   const [activityCategory, setActivityCategory] = useState("all");
+  const istYmdOf = (offsetDays = 0) =>
+    new Date(Date.now() + 330 * 60000 - offsetDays * 86400000)
+      .toISOString()
+      .slice(0, 10);
+  const activityToday = istYmdOf(0);
+  const activityOldest = istYmdOf(7); // max 7 days back
+  const [activityDate, setActivityDate] = useState(istYmdOf(0));
   const [activityLoading, setActivityLoading] = useState(false);
   const [activityError, setActivityError] = useState("");
   const [inactivityStats, setInactivityStats] = useState({
@@ -300,6 +307,12 @@ export default function AccountSetupSection({
       const params = new URLSearchParams();
       params.set("category", activityCategory || "all");
       params.set("limit", "150");
+      params.set(
+        "date",
+        activityDate && activityDate >= activityOldest && activityDate <= activityToday
+          ? activityDate
+          : activityToday
+      );
       if (effectiveTenantId) {
         params.set("tenant_id", String(effectiveTenantId));
       }
@@ -337,7 +350,7 @@ export default function AccountSetupSection({
     } finally {
       setActivityLoading(false);
     }
-  }, [session?.access_token, isAdmin, activityCategory, effectiveTenantId]);
+  }, [session?.access_token, isAdmin, activityCategory, activityDate, effectiveTenantId]);
 
   useEffect(() => {
     if (!session?.access_token || !isAdmin) return;
@@ -954,6 +967,35 @@ export default function AccountSetupSection({
                 alignItems: "center",
               }}
             >
+              <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                <button
+                  type="button"
+                  onClick={() => setActivityDate(activityToday)}
+                  style={{ padding: "6px 9px", borderRadius: 7, border: "1px solid #cbd5e1", background: activityDate === activityToday ? "#1d4ed8" : "#f8fafc", color: activityDate === activityToday ? "#fff" : "#0f172a", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivityDate(istYmdOf(1))}
+                  style={{ padding: "6px 9px", borderRadius: 7, border: "1px solid #cbd5e1", background: activityDate === istYmdOf(1) ? "#1d4ed8" : "#f8fafc", color: activityDate === istYmdOf(1) ? "#fff" : "#0f172a", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                >
+                  Yesterday
+                </button>
+                <input
+                  type="date"
+                  value={activityDate}
+                  min={activityOldest}
+                  max={activityToday}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (!v) return;
+                    setActivityDate(v > activityToday ? activityToday : v < activityOldest ? activityOldest : v);
+                  }}
+                  title="Pick any day within the last 7 days"
+                  style={{ padding: "5px 8px", borderRadius: 7, border: "1px solid #cbd5e1", background: "#fff", fontSize: 12.5 }}
+                />
+              </div>
               <select
                 value={activityCategory}
                 onChange={(e) => setActivityCategory(e.target.value)}
@@ -969,7 +1011,7 @@ export default function AccountSetupSection({
                 <option value="campaign">Campaigns</option>
                 <option value="leads">Lead Uploads / Deletes</option>
                 <option value="disposition">Dispositions</option>
-                <option value="session">Inactivity Logouts</option>
+                <option value="session">Logouts / Kick-outs</option>
                 <option value="settings">Timeout Settings</option>
               </select>
 
@@ -1008,7 +1050,7 @@ export default function AccountSetupSection({
               }}
             >
               <div style={{ fontSize: 12, color: "#991b1b", fontWeight: 600 }}>
-                Forced Inactivity Logouts
+                Forced Logouts (Idle + Kick-outs)
               </div>
               <strong style={{ fontSize: 20, color: "#7f1d1d" }}>
                 {inactivityStats.total_forced_logouts}
