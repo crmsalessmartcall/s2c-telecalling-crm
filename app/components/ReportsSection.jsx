@@ -114,6 +114,35 @@ function isSessionRowActive(sessionRow) {
   return !logoutAt;
 }
 
+const SESSION_INACTIVITY_MS = 15 * 60 * 1000;
+
+// When did this session stop counting as "logged in"?
+// - ended / logged out: its end time
+// - still marked active: 15 minutes after the last activity (locked out),
+//   never later than now.
+function getSessionEffectiveEndMs(sessionRow, nowMs) {
+  const loginAt =
+    sessionRow?.login_at ||
+    sessionRow?.logged_in_at ||
+    sessionRow?.started_at ||
+    sessionRow?.created_at ||
+    "";
+  const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+  const seenRaw = sessionRow?.last_seen_at || "";
+  const seenMs = seenRaw ? new Date(seenRaw).getTime() : NaN;
+  const lastActivityMs = !Number.isNaN(seenMs) ? seenMs : loginMs;
+
+  if (!isSessionRowActive(sessionRow)) {
+    const endRaw =
+      sessionRow?.logout_at || sessionRow?.logged_out_at || sessionRow?.ended_at || "";
+    const endMs = endRaw ? new Date(endRaw).getTime() : NaN;
+    if (!Number.isNaN(endMs)) return Math.min(endMs, nowMs);
+    return Number.isNaN(lastActivityMs) ? nowMs : Math.min(lastActivityMs, nowMs);
+  }
+  if (Number.isNaN(lastActivityMs)) return nowMs;
+  return Math.min(lastActivityMs + SESSION_INACTIVITY_MS, nowMs);
+}
+
 export default function ReportsSection({
   reportData,
   profile,
@@ -874,10 +903,8 @@ export default function ReportsSection({
       const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
       if (Number.isNaN(loginMs) || loginMs > nowMs) return false;
 
-      const stillActive = isSessionRowActive(s);
-      const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
       const effectiveLogoutMs = Math.min(
-        Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
+        getSessionEffectiveEndMs(s, nowMs),
         dayBounds.end.getTime(),
         nowMs
       );
@@ -906,54 +933,20 @@ export default function ReportsSection({
 
       const loggedInUserIds = new Set();
 
-      if (daySessions.length > 0) {
-        for (const s of daySessions) {
-          const uid = String(s.user_id || s.profile_id || "");
-          if (!uid || !allowedSessionUsers.has(uid)) continue;
+      // Real session logs only. A session counts as "logged in" from login
+      // until it ended, or - if still marked active - until 15 minutes after
+      // the last activity (inactivity lock-out). No sessions = 0 agents.
+      for (const s of daySessions) {
+        const uid = String(s.user_id || s.profile_id || "");
+        if (!uid || !allowedSessionUsers.has(uid)) continue;
 
-          const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
-          const logoutAt = s.logout_at || s.logged_out_at || s.ended_at || "";
-          const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
-          if (Number.isNaN(loginMs) || loginMs > slotEndMs) continue;
+        const loginAt = s.login_at || s.logged_in_at || s.started_at || s.created_at || "";
+        const loginMs = loginAt ? new Date(loginAt).getTime() : NaN;
+        if (Number.isNaN(loginMs) || loginMs > slotEndMs) continue;
 
-          const stillActive = isSessionRowActive(s);
-          const rawLogoutMs = !stillActive && logoutAt ? new Date(logoutAt).getTime() : nowMs;
-          const effectiveLogoutMs = Math.min(
-            Number.isNaN(rawLogoutMs) ? nowMs : rawLogoutMs,
-            nowMs
-          );
-
-          if (effectiveLogoutMs >= slotStartMs) {
-            loggedInUserIds.add(uid);
-          }
-        }
-      } else {
-        for (const c of slotCalls) {
-          const linkedLead = c.lead_id ? leadById[String(c.lead_id)] : null;
-          const actorId = String(
-            c.agent_id || c.user_id || c.created_by || c.assigned_to || linkedLead?.assigned_to || ""
-          );
-          if (actorId && allowedSessionUsers.has(actorId)) {
-            loggedInUserIds.add(actorId);
-          }
-        }
-
-        for (const uid of allowedSessionUsers) {
-          const u = userById[uid];
-          const loginMs = u?.last_login_at ? new Date(u.last_login_at).getTime() : NaN;
-          const logoutMs = u?.last_logout_at ? new Date(u.last_logout_at).getTime() : NaN;
-          const seenMs = u?.last_seen_at ? new Date(u.last_seen_at).getTime() : NaN;
-
-          const hasValidLogin = !Number.isNaN(loginMs) && loginMs <= slotEndMs;
-          const effectiveLogoutMs = !Number.isNaN(logoutMs)
-            ? Math.min(logoutMs, nowMs)
-            : !Number.isNaN(seenMs)
-            ? Math.min(seenMs, nowMs)
-            : nowMs;
-
-          if (hasValidLogin && effectiveLogoutMs >= slotStartMs) {
-            loggedInUserIds.add(uid);
-          }
+        const effectiveLogoutMs = getSessionEffectiveEndMs(s, nowMs);
+        if (effectiveLogoutMs >= slotStartMs) {
+          loggedInUserIds.add(uid);
         }
       }
 
@@ -2341,6 +2334,7 @@ export default function ReportsSection({
         })}
       </div>
 
+      {activeReportTab === "overview" && (
       <div
         style={{
           display: "grid",
@@ -2368,6 +2362,7 @@ export default function ReportsSection({
           </div>
         ))}
       </div>
+      )}
 
       {activeReportTab === "agent_tracking" ? (
         <AgentTrackingTab
