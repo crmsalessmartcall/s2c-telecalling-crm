@@ -219,9 +219,7 @@ export default function ActiveCallingWorkspace({
         <div>
           Continuous Preview Calling · <strong>{positionLabel}</strong> (
           {totalFilteredCount} pending
-          {isManagerRole
-            ? " · your assigned leads only"
-            : ` · ${counts.assignedToMe} assigned + ${counts.unassigned} unassigned`}
+          {` · ${counts.assignedToMe} assigned + ${counts.unassigned} unassigned`}
           )
         </div>
         <button
