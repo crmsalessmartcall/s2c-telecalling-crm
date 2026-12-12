@@ -103,7 +103,7 @@ async function getDescendantUserIds(supabase, rootUserId, tenantId) {
     let query = supabase
       .from("profiles")
       .select("id")
-      .in("reports_to", frontier);
+      .in("reports_to", frontier); // real column name (was reporting_manager_id, which does not exist)
 
     if (tenantId) {
       query = query.eq("tenant_id", tenantId);
@@ -126,6 +126,74 @@ async function getDescendantUserIds(supabase, rootUserId, tenantId) {
   return Array.from(descendants);
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Campaigns (projects) the given users are members of. Used so supervisors,
+// team leaders and agents still see UNASSIGNED leads of their own campaigns.
+async function getMemberProjectIds(supabase, userIds, tenantId) {
+  const ids = (userIds || []).filter((id) => UUID_RE.test(String(id)));
+  if (ids.length === 0) return [];
+  let query = supabase
+    .from("campaign_members")
+    .select("project_id")
+    .in("user_id", ids);
+  if (tenantId) query = query.eq("tenant_id", tenantId);
+  const { data, error } = await query;
+  if (error) return [];
+  return Array.from(
+    new Set((data || []).map((r) => r?.project_id).filter(Boolean))
+  );
+}
+
+// SECURITY: returns the project ids that do NOT belong to the tenant.
+// super_admin / global staff (or no tenant) are not restricted.
+async function findForeignProjectIds(supabase, projectIds, tenantId, role) {
+  if (!tenantId || isSuperAdminRole(role) || isGlobalStaffRole(role)) {
+    return new Set();
+  }
+  const wanted = Array.from(
+    new Set((projectIds || []).map((x) => String(x || "").trim()).filter(Boolean))
+  );
+  if (wanted.length === 0) return new Set();
+  const valid = wanted.filter((id) => UUID_RE.test(id));
+  const ok = new Set();
+  if (valid.length > 0) {
+    const { data, error } = await supabase
+      .from("projects")
+      .select("id, tenant_id")
+      .in("id", valid);
+    if (error) throw new Error(error.message);
+    for (const row of data || []) {
+      if (String(row.tenant_id || "") === String(tenantId)) ok.add(String(row.id));
+    }
+  }
+  return new Set(wanted.filter((id) => !ok.has(id)));
+}
+
+// SECURITY: returns the assignee ids that are NOT profiles of the tenant.
+async function findForeignAssigneeIds(supabase, assigneeIds, tenantId, role) {
+  if (!tenantId || isSuperAdminRole(role) || isGlobalStaffRole(role)) {
+    return new Set();
+  }
+  const wanted = Array.from(
+    new Set((assigneeIds || []).map((x) => String(x || "").trim()).filter(Boolean))
+  );
+  if (wanted.length === 0) return new Set();
+  const valid = wanted.filter((id) => UUID_RE.test(id));
+  const ok = new Set();
+  if (valid.length > 0) {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("id")
+      .in("id", valid)
+      .eq("tenant_id", tenantId);
+    if (error) throw new Error(error.message);
+    for (const row of data || []) ok.add(String(row.id));
+  }
+  return new Set(wanted.filter((id) => !ok.has(id)));
+}
+
 async function resolveAllowedUserIds(supabase, userId, role, tenantId) {
   if (isAdminRole(role) || isGlobalStaffRole(role)) {
     return null;
@@ -135,67 +203,6 @@ async function resolveAllowedUserIds(supabase, userId, role, tenantId) {
     return [userId, ...descendants];
   }
   return [userId];
-}
-
-async function validateTenantProjectAndAssignee(
-  supabase,
-  { tenantId, projectId, assignedTo, isSuperAdmin }
-) {
-  if (projectId) {
-    const { data: proj, error: projErr } = await supabase
-      .from("projects")
-      .select("id, tenant_id")
-      .eq("id", projectId)
-      .maybeSingle();
-
-    if (projErr) {
-      return { ok: false, status: 400, error: projErr.message };
-    }
-    if (!proj) {
-      return { ok: false, status: 400, error: "Campaign/project not found." };
-    }
-    if (
-      !isSuperAdmin &&
-      tenantId &&
-      proj.tenant_id &&
-      String(proj.tenant_id) !== String(tenantId)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        error: "Campaign/project belongs to another tenant.",
-      };
-    }
-  }
-
-  if (assignedTo) {
-    const { data: assignee, error: assigneeErr } = await supabase
-      .from("profiles")
-      .select("id, tenant_id")
-      .eq("id", assignedTo)
-      .maybeSingle();
-
-    if (assigneeErr) {
-      return { ok: false, status: 400, error: assigneeErr.message };
-    }
-    if (!assignee) {
-      return { ok: false, status: 400, error: "Assigned user not found." };
-    }
-    if (
-      !isSuperAdmin &&
-      tenantId &&
-      assignee.tenant_id &&
-      String(assignee.tenant_id) !== String(tenantId)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        error: "Assigned user belongs to another tenant.",
-      };
-    }
-  }
-
-  return { ok: true };
 }
 
 function buildLeadPayload(rawLead, { tenantId, projectId, createdBy }) {
@@ -362,6 +369,15 @@ export async function GET(req) {
       tenantId
     );
 
+    // Non-admin roles: own/team leads PLUS unassigned leads in campaigns the
+    // team belongs to (this is how the pool of unassigned leads worked before).
+    const memberProjectIds = allowedUserIds
+      ? await getMemberProjectIds(supabase, allowedUserIds, tenantId)
+      : [];
+    const safeAllowedIds = (allowedUserIds || []).filter((id) =>
+      UUID_RE.test(String(id))
+    );
+
     const buildQuery = () => {
       let query = supabase
         .from("leads")
@@ -378,7 +394,19 @@ export async function GET(req) {
         query = query.eq("disposition", dispositionFilter);
       }
       if (allowedUserIds) {
-        query = query.in("assigned_to", allowedUserIds);
+        const clauses = [];
+        if (safeAllowedIds.length > 0) {
+          clauses.push(`assigned_to.in.(${safeAllowedIds.join(",")})`);
+        }
+        if (memberProjectIds.length > 0) {
+          clauses.push(
+            `and(assigned_to.is.null,project_id.in.(${memberProjectIds.join(",")}))`
+          );
+        }
+        // No ids at all -> match nothing instead of everything.
+        query = clauses.length
+          ? query.or(clauses.join(","))
+          : query.eq("assigned_to", "00000000-0000-0000-0000-000000000000");
       }
       return query;
     };
@@ -454,7 +482,6 @@ export async function POST(req) {
 
     const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isSuperAdmin = isSuperAdminRole(role);
     const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
     const defaultProjectId = body?.project_id || body?.campaign_id || null;
@@ -523,24 +550,41 @@ export async function POST(req) {
         }
       }
 
-      const scopeCheck = await validateTenantProjectAndAssignee(supabase, {
-        tenantId,
-        projectId: payload.project_id || null,
-        assignedTo: payload.assigned_to || null,
-        isSuperAdmin,
-      });
-
-      if (!scopeCheck.ok) {
-        rejected.push({
-          row: idx + 1,
-          name: payload.full_name || "",
-          phone: item?.phone || "",
-          reason: scopeCheck.error,
-        });
-        continue;
-      }
-
       validPayloads.push(payload);
+    }
+
+    // SECURITY: every project and assignee must belong to the caller's tenant.
+    if (validPayloads.length > 0) {
+      const foreignProjects = await findForeignProjectIds(
+        supabase,
+        validPayloads.map((p) => p.project_id).filter(Boolean),
+        tenantId,
+        role
+      );
+      const foreignAssignees = await findForeignAssigneeIds(
+        supabase,
+        validPayloads.map((p) => p.assigned_to).filter(Boolean),
+        tenantId,
+        role
+      );
+      if (foreignProjects.size > 0 || foreignAssignees.size > 0) {
+        for (let i = validPayloads.length - 1; i >= 0; i -= 1) {
+          const p = validPayloads[i];
+          const badProject = p.project_id && foreignProjects.has(String(p.project_id));
+          const badAssignee = p.assigned_to && foreignAssignees.has(String(p.assigned_to));
+          if (badProject || badAssignee) {
+            rejected.push({
+              row: i + 1,
+              name: p.full_name || "",
+              phone: p.phone || "",
+              reason: badProject
+                ? "Campaign not found in your workspace."
+                : "Assignee not found in your workspace.",
+            });
+            validPayloads.splice(i, 1);
+          }
+        }
+      }
     }
 
     if (validPayloads.length === 0) {
@@ -632,7 +676,6 @@ export async function PATCH(req) {
 
     const { user, profile } = caller;
     const role = normalizeRole(profile?.role);
-    const isSuperAdmin = isSuperAdminRole(role);
     const body = await req.json().catch(() => ({}));
     const tenantId = resolveTenantScope(profile, body?.tenant_id);
 
@@ -747,9 +790,10 @@ export async function PATCH(req) {
       updateFields.custom_fields = patch.custom_fields;
     }
 
-    let nextAssignee = undefined;
     if (patch?.assigned_to !== undefined) {
-      nextAssignee = patch.assigned_to ? String(patch.assigned_to).trim() : null;
+      const nextAssignee = patch.assigned_to
+        ? String(patch.assigned_to).trim()
+        : null;
       if (
         nextAssignee &&
         !isAdminRole(role) &&
@@ -762,30 +806,42 @@ export async function PATCH(req) {
           { status: 403 }
         );
       }
+      if (nextAssignee) {
+        const foreign = await findForeignAssigneeIds(
+          supabase,
+          [nextAssignee],
+          tenantId,
+          role
+        );
+        if (foreign.size > 0) {
+          return NextResponse.json(
+            { error: "Assignee not found in your workspace." },
+            { status: 403 }
+          );
+        }
+      }
       updateFields.assigned_to = nextAssignee;
     }
 
-    let nextProj = undefined;
     if (patch?.project_id !== undefined || patch?.campaign_id !== undefined) {
-      nextProj =
+      const nextProj =
         String(patch.project_id ?? patch.campaign_id ?? "").trim() || null;
+      if (nextProj) {
+        const foreign = await findForeignProjectIds(
+          supabase,
+          [nextProj],
+          tenantId,
+          role
+        );
+        if (foreign.size > 0) {
+          return NextResponse.json(
+            { error: "Campaign not found in your workspace." },
+            { status: 403 }
+          );
+        }
+      }
       updateFields.project_id = nextProj;
       updateFields.campaign_id = nextProj;
-    }
-
-    if (nextAssignee || nextProj) {
-      const scopeCheck = await validateTenantProjectAndAssignee(supabase, {
-        tenantId,
-        projectId: nextProj || null,
-        assignedTo: nextAssignee || null,
-        isSuperAdmin,
-      });
-      if (!scopeCheck.ok) {
-        return NextResponse.json(
-          { error: scopeCheck.error },
-          { status: scopeCheck.status || 400 }
-        );
-      }
     }
 
     if (Object.keys(updateFields).length === 0) {
