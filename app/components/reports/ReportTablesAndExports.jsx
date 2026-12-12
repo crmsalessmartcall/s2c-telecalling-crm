@@ -41,6 +41,11 @@ export default function ReportTablesAndExports({
   handleRunScheduleNow,
   handleToggleSchedule,
   handleDeleteSchedule,
+  canEditLeadStatus = false,
+  statusOptionsForProject = () => [],
+  onChangeLeadStatus = () => {},
+  savingStatusRowId = "",
+  statusEditError = "",
 }) {
   if (activeReportTab === "hourly_report") {
     const totalHourlyCalls = hourlyReportRows.reduce(
@@ -919,6 +924,7 @@ export default function ReportTablesAndExports({
                     "User",
                     "Provider",
                     "Status",
+                    "Lead Status",
                     "Disposition",
                     "Duration (s)",
                     "Notes",
@@ -934,6 +940,7 @@ export default function ReportTablesAndExports({
                       u ? u.full_name || u.user_id || u.email : "-",
                       c.provider || "smartcall",
                       c.status || "-",
+                      c.lead_status || "-",
                       c.disposition || "-",
                       c.duration_seconds || 0,
                       c.notes || "-",
@@ -956,6 +963,21 @@ export default function ReportTablesAndExports({
             </button>
           </div>
         </div>
+        {statusEditError && (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: 7,
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              color: "#991b1b",
+              fontSize: 12.5,
+              marginBottom: 10,
+            }}
+          >
+            {statusEditError}
+          </div>
+        )}
         <table border="1" cellPadding="8" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
           <thead>
             <tr style={{ background: "#f1f5f9" }}>
@@ -966,6 +988,7 @@ export default function ReportTablesAndExports({
               <th>Source</th>
               <th>User</th>
               <th>Status</th>
+              <th>Lead Status</th>
               <th>Disposition</th>
               <th>Duration</th>
               <th>Notes</th>
@@ -983,6 +1006,25 @@ export default function ReportTablesAndExports({
                   <td>{c.source || "-"}</td>
                   <td>{u ? u.full_name || u.user_id || u.email : "-"}</td>
                   <td>{c.status}</td>
+                  <td>
+                    {canEditLeadStatus && c.lead_id ? (
+                      <select
+                        value={c.lead_status || ""}
+                        disabled={String(savingStatusRowId) === String(c.id)}
+                        onChange={(e) => onChangeLeadStatus(c, e.target.value)}
+                        style={{ padding: "4px 6px", borderRadius: 6, border: "1px solid #cbd5e1", fontSize: 12.5 }}
+                      >
+                        {!c.lead_status && <option value="">-</option>}
+                        {statusOptionsForProject(c.project_id, c.lead_status).map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      c.lead_status || "-"
+                    )}
+                  </td>
                   <td>{c.disposition || "-"}</td>
                   <td>{c.duration_seconds || 0}s</td>
                   <td>{c.notes || "-"}</td>
@@ -991,7 +1033,7 @@ export default function ReportTablesAndExports({
             })}
             {filteredCallLogsForTab.length === 0 && (
               <tr>
-                <td colSpan="10">No call records match the current filters.</td>
+                <td colSpan="11">No call records match the current filters.</td>
               </tr>
             )}
           </tbody>
