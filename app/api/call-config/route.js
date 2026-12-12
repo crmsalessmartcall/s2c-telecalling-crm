@@ -715,6 +715,48 @@ export async function GET(req) {
   }
 }
 
+function normalizeFieldName(v) {
+  return String(v || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+// Returns the existing campaign field that already uses this label or key
+// (case-insensitive, punctuation-insensitive), or null.
+async function findDuplicateCampaignField(
+  supabase,
+  { projectId, label, key, excludeId = "" }
+) {
+  if (!projectId) return null;
+  const wanted = new Set(
+    [normalizeFieldName(label), normalizeFieldName(key)].filter(Boolean)
+  );
+  if (wanted.size === 0) return null;
+  let rows = null;
+  for (const col of ["project_id", "campaign_id"]) {
+    const { data, error } = await supabase
+      .from("call_fields")
+      .select("*")
+      .eq(col, projectId);
+    if (!error) {
+      rows = data || [];
+      break;
+    }
+  }
+  for (const row of rows || []) {
+    if (excludeId && String(row.id) === String(excludeId)) continue;
+    const names = [
+      normalizeFieldName(row.label),
+      normalizeFieldName(row.field_key),
+      normalizeFieldName(row.key),
+    ];
+    if (names.some((n) => n && wanted.has(n))) return row;
+  }
+  return null;
+}
+
 export async function POST(req) {
   try {
     const supabase = getServiceSupabase();
@@ -970,6 +1012,24 @@ export async function POST(req) {
         ...(createdById ? { created_by: createdById } : {}),
       };
       if (isUuid(tpl?.id)) payload.id = tpl.id;
+    }
+
+    if (kind === "field" && projectId && isUuid(projectId)) {
+      const dup = await findDuplicateCampaignField(supabase, {
+        projectId,
+        label: payload.label,
+        key: payload.field_key,
+      });
+      if (dup) {
+        return NextResponse.json(
+          {
+            error: `Field name "${
+              payload.label || payload.field_key
+            }" already exists in this campaign.`,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     if (projectId && isUuid(projectId)) {
@@ -1392,6 +1452,31 @@ export async function PATCH(req) {
             }
           : {}),
       };
+    }
+
+    if (
+      kind === "field" &&
+      (updates.label !== undefined ||
+        updates.field_key !== undefined ||
+        updates.key !== undefined)
+    ) {
+      const pid = existingRow.project_id || existingRow.campaign_id || null;
+      const dup = await findDuplicateCampaignField(supabase, {
+        projectId: pid,
+        label: updates.label ?? existingRow.label,
+        key: updates.field_key ?? updates.key ?? existingRow.field_key,
+        excludeId: id,
+      });
+      if (dup) {
+        return NextResponse.json(
+          {
+            error: `Field name "${
+              updates.label || updates.field_key || updates.key
+            }" already exists in this campaign.`,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     const { data, error } = await safeUpdateSingle(supabase, table, id, updates);
