@@ -43,8 +43,33 @@ const ALLOCATABLE_ROLES = new Set([
   "telecaller",
   "executive",
   "supervisor",
+  "sv",
   "team_lead",
+  "team_leader",
+  "tl",
 ]);
+
+// Who a user may transfer leads to (a calling user may always keep a lead for
+// themself):
+//   Tenant Admin / Super Admin -> Supervisor, Team Leader, Agent
+//   Supervisor                 -> Team Leader, Agent (+ themself)
+//   Team Leader                -> Agent (+ themself)
+function canonicalTransferRole(role) {
+  const r = String(role || "").trim().toLowerCase();
+  if (r === "sv") return "supervisor";
+  if (r === "team_lead" || r === "tl") return "team_leader";
+  if (r === "telecaller" || r === "executive") return "agent";
+  if (r === "admin") return "tenant_admin";
+  return r;
+}
+const TRANSFER_TARGETS_BY_ROLE = {
+  tenant_admin: ["supervisor", "team_leader", "agent"],
+  super_admin: ["supervisor", "team_leader", "agent"],
+  supervisor: ["team_leader", "agent"],
+  team_leader: ["agent"],
+  agent: [],
+};
+const CALLING_TRANSFER_ROLES = new Set(["supervisor", "team_leader", "agent"]);
 
 const BASE_CSV_EXCLUDE_KEYS = new Set([
   "name",
@@ -271,7 +296,9 @@ export default function ProspectBrowseSection({
   const isAgent = normalizedRole === "agent";
   const isSuperAdmin = normalizedRole === "super_admin";
   const canCall = !isTenantAdminRole(normalizedRole);
-  const canTransfer = !isAgent && !isTenantAdminRole(normalizedRole);
+  // Tenant Admin can transfer and unassign too (but cannot make calls and can
+  // never receive leads - see allocationUsers).
+  const canTransfer = !isAgent;
 
   const [draftFilters, setDraftFilters] = useState(emptyFilters);
   const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
@@ -484,10 +511,34 @@ export default function ProspectBrowseSection({
     const sourceList = Array.isArray(eligibleAssignees)
       ? eligibleAssignees
       : teamUsers || [];
-    return sourceList.filter(
-      (u) => !isTenantAdminRole(u?.role) && canRoleBeAllocatedLeads(u?.role)
-    );
-  }, [eligibleAssignees, teamUsers]);
+    const callerRole = canonicalTransferRole(normalizedRole);
+    const targets = new Set(TRANSFER_TARGETS_BY_ROLE[callerRole] || []);
+    const list = sourceList.filter((u) => {
+      if (isTenantAdminRole(u?.role) || !canRoleBeAllocatedLeads(u?.role)) {
+        return false;
+      }
+      if (profile?.id && String(u?.id) === String(profile.id)) {
+        return CALLING_TRANSFER_ROLES.has(callerRole);
+      }
+      return targets.has(canonicalTransferRole(u?.role));
+    });
+    // Supervisors and Team Leaders can always transfer to their own name.
+    if (
+      profile?.id &&
+      CALLING_TRANSFER_ROLES.has(callerRole) &&
+      callerRole !== "agent" &&
+      !list.some((u) => String(u?.id) === String(profile.id))
+    ) {
+      list.unshift({
+        id: profile.id,
+        full_name: profile.full_name,
+        email: profile.email,
+        user_id: profile.user_id,
+        role: profile.role,
+      });
+    }
+    return list;
+  }, [eligibleAssignees, teamUsers, normalizedRole, profile]);
 
   const otherFieldOptions = useMemo(() => {
     const base = [
@@ -798,6 +849,13 @@ export default function ProspectBrowseSection({
         const chosenUser = bulkAssigneeId ? userById[bulkAssigneeId] : null;
         if (chosenUser && !canRoleBeAllocatedLeads(chosenUser.role)) {
           onNotify?.("Leads cannot be allocated to Tenant Admin.");
+          return;
+        }
+        if (
+          bulkAssigneeId &&
+          !allocationUsers.some((u) => String(u.id) === String(bulkAssigneeId))
+        ) {
+          onNotify?.("You are not allowed to transfer leads to this user.");
           return;
         }
         if (onBulkAssign) {
