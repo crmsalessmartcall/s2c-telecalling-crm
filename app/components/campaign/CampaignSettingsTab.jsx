@@ -1014,7 +1014,7 @@ export default function CampaignSettingsTab(props) {
             setLocalSmsTemplates(next);
             onSmsTemplatesChange?.(next);
           }}
-          onNotify={onNotify}
+          onNotify={onNotify} 
         />
       )}
 
