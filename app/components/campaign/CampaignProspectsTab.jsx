@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseCsvRows, safeJsonFetch } from "@/lib/crmHelpers";
 import {
   buildLeadCsvSample,
@@ -85,7 +85,7 @@ function extractComparableRecord(rowObj, uniqueKey) {
 }
 
 const UPLOAD_CHUNK_SIZE = 200; // rows per request, keeps each call well under server time limits
-const STALE_PROCESSING_MS = 30 * 60 * 1000; // "Processing" with no finish after 30 min = interrupted
+const STALE_PROCESSING_MS = 5 * 60 * 1000; // "Processing" with no finish after 30 min = interrupted (Stop button also ends it manually)
 
 function normalizeDbLog(row) {
   const status = row.status || "Imported";
@@ -470,10 +470,86 @@ export default function CampaignProspectsTab({
     onNotify?.("Deleted import log from database.");
   }
 
+  // Column-mapping checks: one field per column, and "Create New Field" can
+  // never reuse a name that already exists (standard or campaign field).
+  const mappingIssues = useMemo(() => {
+    const RESERVED = new Set([
+      "name", "customer_name", "phone", "customer_number", "mobile", "email",
+      "notes", "status", "source", "user_id", "assigned_to", "follow_up_at",
+      "disposition", "project_id", "campaign_id",
+    ]);
+    const existingNames = new Set();
+    for (const cf of callFields || []) {
+      const a = toKey(cf.field_key);
+      const b = toKey(cf.label);
+      if (a) existingNames.add(a);
+      if (b) existingNames.add(b);
+    }
+    const issues = {};
+    const byTarget = {};
+    for (const h of csvHeaders || []) {
+      const entry = columnMapping[h];
+      if (!entry || entry.target === "ignore") continue;
+      let tKey = entry.target;
+      if (entry.target === "new_field") {
+        const nk = toKey(entry.newFieldName || h);
+        if (!nk) {
+          issues[h] = "Enter a name for the new field.";
+          continue;
+        }
+        if (RESERVED.has(nk) || existingNames.has(nk)) {
+          issues[h] = `Field "${entry.newFieldName || h}" already exists. Choose a different name, or map this column to the existing field.`;
+          continue;
+        }
+        tKey = `new:${nk}`;
+      }
+      (byTarget[tKey] = byTarget[tKey] || []).push(h);
+    }
+    for (const [tKey, cols] of Object.entries(byTarget)) {
+      if (cols.length > 1) {
+        for (const h of cols) {
+          issues[h] = `Same field is selected for more than one column (${cols.join(", ")}). Choose a different field.`;
+        }
+      }
+    }
+    return issues;
+  }, [csvHeaders, columnMapping, callFields]);
+  const hasMappingIssues = Object.keys(mappingIssues).length > 0;
+
+  const stoppedLogIdsRef = useRef(new Set());
+
+  async function handleStopImport(entry) {
+    if (!entry?.id) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `Stop importing "${entry.fileName}"? Rows already imported are kept. You can upload the file again later (no duplicates).`
+      )
+    ) {
+      return;
+    }
+    stoppedLogIdsRef.current.add(String(entry.id));
+    const summary = { ...(entry.summary || {}), stopped_by_user: true };
+    await patchImportLog(entry.id, { status: "Partially Imported", summary });
+    setImportLogs((prev) =>
+      prev.map((l) =>
+        l.id === entry.id ? { ...l, status: "Partially Imported", summary } : l
+      )
+    );
+    onNotify?.(`Import of "${entry.fileName}" stopped. You can now upload another file.`);
+    await loadImportLogsFromDb();
+  }
+
   async function handleImportCsv(e) {
     e.preventDefault();
     if (!session?.access_token || !campaign?.id || csvRawRows.length === 0) return;
     if (importingRows) return; // double-click guard
+    if (hasMappingIssues) {
+      onNotify?.(
+        `Fix the column mapping first: ${Object.values(mappingIssues)[0]}`
+      );
+      return;
+    }
 
     const stagedName = activeFileName || "";
     const running = importLogs.find(
@@ -509,29 +585,7 @@ export default function CampaignProspectsTab({
     setImportingRows(true);
     let currentLogId = null;
     try {
-      // "Create New Field" naming a field that already exists in this campaign:
-      // reuse the existing field instead of creating a duplicate.
-      const effMapping = { ...columnMapping };
-      const reusedNames = [];
-      for (const h of csvHeaders) {
-        const entry = columnMapping[h];
-        if (entry?.target !== "new_field") continue;
-        const wanted = toKey(entry.newFieldName || h);
-        const hit = (callFields || []).find(
-          (cf) =>
-            wanted &&
-            (toKey(cf.field_key) === wanted || toKey(cf.label) === wanted)
-        );
-        if (hit) {
-          effMapping[h] = { ...entry, target: `custom:${hit.field_key}` };
-          reusedNames.push(hit.label || hit.field_key);
-        }
-      }
-      if (reusedNames.length > 0) {
-        onNotify?.(
-          `Field "${reusedNames.join('", "')}" already exists in this campaign — using the existing field instead of creating a new one.`
-        );
-      }
+      const effMapping = columnMapping;
 
       const newFields = [];
       const seenNewKeys = new Set();
@@ -740,6 +794,10 @@ export default function CampaignProspectsTab({
       let failedMessage = "";
       const cleanRows = validRowsToSend.map(({ _raw, ...rest }) => rest);
       for (let i = 0; i < cleanRows.length; i += UPLOAD_CHUNK_SIZE) {
+        if (logId && stoppedLogIdsRef.current.has(String(logId))) {
+          failedMessage = "Stopped by user.";
+          break;
+        }
         const chunk = cleanRows.slice(i, i + UPLOAD_CHUNK_SIZE);
         const res = await safeJsonFetch("/api/leads/upload", {
           method: "POST",
@@ -1318,6 +1376,11 @@ export default function CampaignProspectsTab({
                       <span>→</span>
                       <select
                         value={entry.target}
+                        style={
+                          mappingIssues[h]
+                            ? { border: "2px solid #dc2626", borderRadius: 4 }
+                            : undefined
+                        }
                         onChange={(e) =>
                           setColumnMapping((prev) => ({
                             ...prev,
@@ -1338,21 +1401,11 @@ export default function CampaignProspectsTab({
                         <option value="new_field">Create New Field</option>
                         <option value="ignore">Ignore</option>
                       </select>
-                      {entry.target === "new_field" &&
-                        (() => {
-                          const w = toKey(entry.newFieldName || h);
-                          const hit = (callFields || []).find(
-                            (cf) =>
-                              w &&
-                              (toKey(cf.field_key) === w || toKey(cf.label) === w)
-                          );
-                          return hit ? (
-                            <span style={{ color: "#b45309", fontWeight: 600 }}>
-                              “{hit.label || hit.field_key}” already exists — the
-                              existing field will be used.
-                            </span>
-                          ) : null;
-                        })()}
+                      {mappingIssues[h] && (
+                        <span style={{ color: "#b91c1c", fontWeight: 600 }}>
+                          ⚠ {mappingIssues[h]}
+                        </span>
+                      )}
                       {entry.target === "new_field" && (
                         <input
                           placeholder="New field label"
@@ -1363,7 +1416,13 @@ export default function CampaignProspectsTab({
                               [h]: { ...entry, newFieldName: e.target.value },
                             }))
                           }
-                          style={{ padding: "4px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+                          style={{
+                            padding: "4px 8px",
+                            borderRadius: 6,
+                            border: mappingIssues[h]
+                              ? "2px solid #dc2626"
+                              : "1px solid #cbd5e1",
+                          }}
                         />
                       )}
                     </div>
@@ -1373,7 +1432,8 @@ export default function CampaignProspectsTab({
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
                   <button
                     type="submit"
-                    disabled={importingRows}
+                    disabled={importingRows || hasMappingIssues}
+                    title={hasMappingIssues ? "Fix the highlighted column mapping first" : undefined}
                     style={{
                       padding: "7px 14px",
                       borderRadius: 6,
@@ -1661,6 +1721,25 @@ export default function CampaignProspectsTab({
                         >
                           {statusLabel}
                         </span>
+                        {isProcessing && (
+                          <button
+                            type="button"
+                            onClick={() => handleStopImport(entry)}
+                            style={{
+                              marginLeft: 8,
+                              padding: "3px 9px",
+                              borderRadius: 6,
+                              border: "1px solid #fca5a5",
+                              background: "#ffffff",
+                              color: "#b91c1c",
+                              fontWeight: 700,
+                              fontSize: 11,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Stop
+                          </button>
+                        )}
                       </td>
                       {canDeleteImportLog && (
                         <td>
