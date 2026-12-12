@@ -6,6 +6,7 @@ import { safeJsonFetch } from "@/lib/crmHelpers";
 import { useCallTimer, formatCallClock } from "@/lib/useCallTimer";
 import { callStatusFromDisposition } from "@/lib/callOutcome";
 import { MobilePhoneCallModal } from "@/lib/commChannelHelper";
+import { logChannelSend } from "@/lib/logChannelSend";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -279,6 +280,12 @@ function TemplateComposerPanel({
     }
 
     setOpeningApp(true);
+    logChannelSend({
+      channel,
+      leadId: lead?.id,
+      projectId: lead?.project_id || campaign?.id,
+      source: "prospect_workspace",
+    });
     try {
       if (channel === "whatsapp") {
         const digits = String(targetPhone || "").replace(/\D/g, "");
