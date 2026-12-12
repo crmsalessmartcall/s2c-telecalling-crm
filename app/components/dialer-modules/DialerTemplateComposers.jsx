@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { applyMergeTokens, maskPhone } from "./dialerHelpers";
+import { logChannelSend } from "@/lib/logChannelSend";
 
 function getTemplateBody(tpl, fallback = "") {
   if (!tpl) return fallback;
@@ -138,7 +139,16 @@ export function UnifiedChannelComposerBox({
       return;
     }
 
+    const trackSend = () =>
+      logChannelSend({
+        channel,
+        leadId: mergeTokens?.lead_id,
+        projectId: mergeTokens?.campaign_id,
+        source: "dialer",
+      });
+
     if (channel === "whatsapp") {
+      trackSend();
       const digits = String(phone || "").replace(/\D/g, "");
       if (typeof window !== "undefined") {
         const waUrl = digits
@@ -159,6 +169,7 @@ export function UnifiedChannelComposerBox({
         onNotify?.("No phone number available for SMS.");
         return;
       }
+      trackSend();
       if (typeof window !== "undefined") {
         window.location.href = `sms:${cleanedPhone}?body=${encodeURIComponent(mergedBody)}`;
       }
@@ -175,6 +186,7 @@ export function UnifiedChannelComposerBox({
       onNotify?.("Enter an email address or message before opening Email.");
       return;
     }
+    trackSend();
     if (typeof window !== "undefined") {
       const query = new URLSearchParams();
       if (cleanSubject) query.set("subject", cleanSubject);
