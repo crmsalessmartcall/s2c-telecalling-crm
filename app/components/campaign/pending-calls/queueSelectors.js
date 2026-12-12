@@ -1,3 +1,5 @@
+import { isClosedStatusLike, resolveFollowUp } from "@/lib/dispositionConfig";
+
 export const CALL_ALLOWED_ROLES = new Set([
   "supervisor",
   "sv",
@@ -127,9 +129,11 @@ export function toLocalDateTimeInputValue(dateOrMs = Date.now()) {
   )}:${pad(d.getMinutes())}`;
 }
 
-export function dispositionNeedsFollowUp(dispObj, dispName) {
+// secondaryName: when the disposition has secondary options, the chosen
+// secondary decides whether a follow-up is needed (falls back to the primary).
+export function dispositionNeedsFollowUp(dispObj, dispName, secondaryName = "") {
   if (dispObj && typeof dispObj.requires_followup === "boolean") {
-    return dispObj.requires_followup;
+    return resolveFollowUp(dispObj, secondaryName);
   }
   const lower = String(dispName || "").toLowerCase();
   return (
@@ -194,12 +198,7 @@ export function isClosedOrCompletedLead(lead, nowMs = Date.now()) {
     const fuMs = new Date(lead.follow_up_at).getTime();
     if (!Number.isNaN(fuMs) && fuMs > nowMs) return true;
   }
-  const st = String(lead?.status || "").trim().toLowerCase();
-  if (
-    ["closed", "converted", "completed", "won", "lost", "archived", "deleted"].includes(
-      st
-    )
-  ) {
+  if (isClosedStatusLike(lead?.status)) {
     return true;
   }
   const disp = String(lead?.disposition || "").trim().toLowerCase();
