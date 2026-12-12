@@ -325,6 +325,7 @@ export default function SmsTemplatesSection({
 
           <textarea
             ref={createBodyRef}
+            maxLength={1000}
             required
             rows={3}
             placeholder="SMS message body (e.g. Hi {{customer_name}}, thanks for speaking with us regarding {{campaign_name}}.) *"
@@ -443,6 +444,7 @@ export default function SmsTemplatesSection({
                   </div>
                   <textarea
                     ref={editBodyRef}
+            maxLength={1000}
                     required
                     rows={3}
                     value={editingSmsForm.body}
