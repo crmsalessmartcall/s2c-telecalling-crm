@@ -78,6 +78,7 @@ export default function PortalHeader({
   disabledTabs = [],
   activeTab,
   onSelectTab,
+  onBeforeSignOut,
   onSignedOut,
 }) {
   const [signingOut, setSigningOut] = useState(false);
@@ -89,6 +90,9 @@ export default function PortalHeader({
     if (signingOut) return;
     setSigningOut(true);
     try {
+      // Must run while the login token still exists, so the server can close
+      // this user's session record.
+      await onBeforeSignOut?.()?.catch?.(() => {});
       await supabase.auth.signOut().catch(() => {});
       await onSignedOut?.();
     } finally {
