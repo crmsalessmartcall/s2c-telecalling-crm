@@ -242,6 +242,32 @@ export default function CampaignProspectsTab({
     return selectedLog.rows.filter((r) => r.status === "Error");
   }, [selectedLog]);
 
+  // Large imports: show one small page of rows at a time.
+  const LOG_ROWS_PER_PAGE = 50;
+  const [logRowPage, setLogRowPage] = useState(1);
+  const [logRowFilter, setLogRowFilter] = useState("all");
+  useEffect(() => {
+    setLogRowPage(1);
+    setLogRowFilter("all");
+  }, [selectedLogId]);
+  const filteredLogRows = useMemo(() => {
+    const rows = Array.isArray(selectedLog?.rows) ? selectedLog.rows : [];
+    return logRowFilter === "errors"
+      ? rows.filter((r) => r.status === "Error")
+      : rows;
+  }, [selectedLog, logRowFilter]);
+  const logRowPageCount = Math.max(
+    1,
+    Math.ceil(filteredLogRows.length / LOG_ROWS_PER_PAGE)
+  );
+  const pagedLogRows = useMemo(() => {
+    const page = Math.min(logRowPage, logRowPageCount);
+    return filteredLogRows.slice(
+      (page - 1) * LOG_ROWS_PER_PAGE,
+      page * LOG_ROWS_PER_PAGE
+    );
+  }, [filteredLogRows, logRowPage, logRowPageCount]);
+
   function buildAutoMapping(headers = []) {
     const stdMap = {
       name: "std:name",
@@ -254,7 +280,6 @@ export default function CampaignProspectsTab({
       mobile_phone: "std:phone",
       email: "std:email",
       notes: "std:notes",
-      remark: "std:notes",
       user_id: "std:user_id",
       userid: "std:user_id",
       agent_user_id: "std:user_id",
@@ -860,6 +885,21 @@ export default function CampaignProspectsTab({
       }
 
       if (failedMessage) {
+        // Rows that were never sent: flag them so they can be downloaded and
+        // re-uploaded (they show as Error / "Not imported").
+        let sentSoFar = 0;
+        let notImported = 0;
+        for (const ar of rowAuditList) {
+          if (ar.status === "Created" || ar.status === "Updated") {
+            sentSoFar += 1;
+            if (sentSoFar > processed) {
+              ar.status = "Error";
+              ar.errorReason = "Not imported (import stopped before this row).";
+              notImported += 1;
+            }
+          }
+        }
+        errorCount += notImported;
         const partialSummary = {
           total: mappedRows.length,
           created: createdCount,
@@ -867,6 +907,7 @@ export default function CampaignProspectsTab({
           errors: errorCount,
           noChange: noChangeCount,
           processed,
+          not_imported: notImported,
         };
         if (logId) {
           await patchImportLog(logId, {
@@ -1466,7 +1507,9 @@ export default function CampaignProspectsTab({
             )}
           </div>
 
-          {selectedLog && selectedLog.status === "Imported" && (
+          {selectedLog &&
+            (selectedLog.status === "Imported" ||
+              selectedLog.status === "Partially Imported") && (
             <div
               style={{
                 padding: 16,
@@ -1543,6 +1586,58 @@ export default function CampaignProspectsTab({
                 </span>
               </div>
 
+              <div
+                style={{
+                  display: "flex",
+                  gap: 10,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  fontSize: 12,
+                }}
+              >
+                <select
+                  value={logRowFilter}
+                  onChange={(e) => {
+                    setLogRowFilter(e.target.value);
+                    setLogRowPage(1);
+                  }}
+                >
+                  <option value="all">All rows ({(selectedLog.rows || []).length})</option>
+                  <option value="errors">
+                    Errors / not imported only ({errorRowsInSelectedLog.length})
+                  </option>
+                </select>
+                <span style={{ color: "#64748b" }}>
+                  Showing{" "}
+                  {filteredLogRows.length === 0
+                    ? 0
+                    : (Math.min(logRowPage, logRowPageCount) - 1) * LOG_ROWS_PER_PAGE + 1}
+                  –
+                  {Math.min(
+                    Math.min(logRowPage, logRowPageCount) * LOG_ROWS_PER_PAGE,
+                    filteredLogRows.length
+                  )}{" "}
+                  of {filteredLogRows.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={logRowPage <= 1}
+                  onClick={() => setLogRowPage((n) => Math.max(1, n - 1))}
+                >
+                  ‹ Prev
+                </button>
+                <span>
+                  Page {Math.min(logRowPage, logRowPageCount)} / {logRowPageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={logRowPage >= logRowPageCount}
+                  onClick={() => setLogRowPage((n) => Math.min(logRowPageCount, n + 1))}
+                >
+                  Next ›
+                </button>
+              </div>
+
               <table
                 border="1"
                 cellPadding="7"
@@ -1560,7 +1655,7 @@ export default function CampaignProspectsTab({
                   </tr>
                 </thead>
                 <tbody>
-                  {(selectedLog.rows || []).map((r) => {
+                  {pagedLogRows.map((r) => {
                     const isErr = r.status === "Error";
                     return (
                       <tr key={r.rowNumber}>
