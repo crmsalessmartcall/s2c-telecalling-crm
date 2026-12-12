@@ -1255,7 +1255,11 @@ export default function CampaignProspectsTab({
                 >
                   <option value="">Unassigned Pool</option>
                   {teamUsers
-                    .filter((u) => String(u?.role || "").trim().toLowerCase() !== "tenant_admin")
+                    .filter((u) =>
+                      ["agent", "telecaller", "supervisor", "sv", "team_leader", "team_lead", "tl"].includes(
+                        String(u?.role || "").trim().toLowerCase()
+                      )
+                    )
                     .map((u) => (
                     <option key={u.id} value={u.id}>
                       {u.full_name || u.email} ({u.user_id || "—"})
