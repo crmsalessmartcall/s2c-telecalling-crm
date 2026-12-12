@@ -65,6 +65,53 @@ function stripCreatedBy(payload) {
   return copy;
 }
 
+// Optional lead columns. Different Supabase projects have different columns
+// (e.g. "Could not find the 'first_name' column of 'leads' in the schema
+// cache"). If the database rejects one of these, drop it and retry, so saving a
+// lead never fails just because an optional column does not exist.
+const OPTIONAL_LEAD_COLUMNS = new Set([
+  "first_name",
+  "last_name",
+  "full_name",
+  "company",
+  "campaign_id",
+  "created_by",
+]);
+
+function missingColumnFromError(err) {
+  const msg = String(err?.message || "");
+  const m =
+    msg.match(/Could not find the '([^']+)' column/i) ||
+    msg.match(/column "?(?:leads\.)?([a-z_]+)"? (?:of relation "?leads"? )?does not exist/i) ||
+    msg.match(/leads\.([a-z_]+) does not exist/i);
+  return m ? m[1] : null;
+}
+
+function stripColumnFrom(payload, column) {
+  if (Array.isArray(payload)) {
+    return payload.map((row) => {
+      const copy = { ...row };
+      delete copy[column];
+      return copy;
+    });
+  }
+  const copy = { ...payload };
+  delete copy[column];
+  return copy;
+}
+
+async function runWithColumnFallback(run, payload) {
+  let current = payload;
+  let res = await run(current);
+  for (let i = 0; i < 8 && res.error; i += 1) {
+    const col = missingColumnFromError(res.error);
+    if (!col || !OPTIONAL_LEAD_COLUMNS.has(col)) break;
+    current = stripColumnFrom(current, col);
+    res = await run(current);
+  }
+  return res;
+}
+
 function normalizeRole(role) {
   return String(role || "").trim().toLowerCase();
 }
@@ -402,7 +449,7 @@ function canUserAccessLead(
 async function fetchExistingLeadsForIds(supabase, targetIds) {
   const primary = await supabase
     .from("leads")
-    .select("id, tenant_id, assigned_to, created_by, full_name, phone")
+    .select("id, tenant_id, assigned_to, created_by, name, phone")
     .in("id", targetIds);
 
   if (!primary.error) {
@@ -412,7 +459,7 @@ async function fetchExistingLeadsForIds(supabase, targetIds) {
   if (isMissingCreatedByError(primary.error)) {
     const fallback = await supabase
       .from("leads")
-      .select("id, tenant_id, assigned_to, full_name, phone")
+      .select("id, tenant_id, assigned_to, name, phone")
       .in("id", targetIds);
     return {
       data: (fallback.data || []).map((row) => ({ ...row, created_by: null })),
@@ -726,17 +773,10 @@ export async function POST(req) {
       );
     }
 
-    let insertResult = await supabase
-      .from("leads")
-      .insert(validPayloads)
-      .select("*");
-
-    if (insertResult.error && isMissingCreatedByError(insertResult.error)) {
-      insertResult = await supabase
-        .from("leads")
-        .insert(stripCreatedBy(validPayloads))
-        .select("*");
-    }
+    const insertResult = await runWithColumnFallback(
+      (rows) => supabase.from("leads").insert(rows).select("*"),
+      validPayloads
+    );
 
     const { data: insertedRows, error: insErr } = insertResult;
     if (insErr) {
@@ -758,7 +798,7 @@ export async function POST(req) {
       entityId: firstLead?.id || null,
       entityName: isBulk
         ? `${insertedList.length} leads`
-        : firstLead?.full_name || firstLead?.phone || "Lead",
+        : firstLead?.name || firstLead?.full_name || firstLead?.phone || "Lead",
       details: {
         inserted_count: insertedList.length,
         rejected_count: rejected.length,
@@ -883,6 +923,7 @@ export async function PATCH(req) {
     if (patch?.last_called_at !== undefined)
       updateFields.last_called_at = patch.last_called_at;
     if (patch?.company !== undefined) updateFields.company = patch.company;
+    if (patch?.is_closed !== undefined) updateFields.is_closed = Boolean(patch.is_closed);
 
     if (patch?.email !== undefined) {
       const emailCheck = normalizeAndValidateEmail(patch.email);
@@ -992,11 +1033,11 @@ export async function PATCH(req) {
       );
     }
 
-    const { data: updatedRows, error: updErr } = await supabase
-      .from("leads")
-      .update(updateFields)
-      .in("id", authorizedIds)
-      .select("*");
+    const { data: updatedRows, error: updErr } = await runWithColumnFallback(
+      (fields) =>
+        supabase.from("leads").update(fields).in("id", authorizedIds).select("*"),
+      updateFields
+    );
 
     if (updErr) {
       return NextResponse.json({ error: updErr.message }, { status: 400 });
@@ -1128,7 +1169,7 @@ export async function DELETE(req) {
       entityName:
         authorizedIds.length > 1
           ? `${authorizedIds.length} leads`
-          : firstLead?.full_name || firstLead?.phone || "Lead",
+          : firstLead?.name || firstLead?.full_name || firstLead?.phone || "Lead",
       details: {
         deleted_count: authorizedIds.length,
       },
