@@ -2126,18 +2126,14 @@ export default function HomePage() {
         !["billing", "support", "noc", "provisioning"].includes(
           profile.role
         ) && (
-          <div style={{ marginBottom: 16 }}>
-            <FollowUpAlertsBanner
-              profile={profile}
-              leads={scopedLeads}
-              teamUsers={hierarchyOnlyTeamUsers}
-              activeProjects={visibleAllProjects}
-              selectedProjectId={
-                effectiveActiveTab === "Follow-Ups" ? "" : selectedProjectId
-              }
-              onOpenFollowUpLead={handleOpenFollowUpLead}
-            />
-          </div>
+          <FollowUpAlertsBanner
+            profile={profile}
+            leads={scopedLeads}
+            teamUsers={hierarchyOnlyTeamUsers}
+            activeProjects={visibleAllProjects}
+            selectedProjectId=""
+            onOpenFollowUpLead={handleOpenFollowUpLead}
+          />
         )}
 
       {effectiveActiveTab === "Account Setup" &&
@@ -2287,7 +2283,7 @@ export default function HomePage() {
             )
           }
           onNotify={setStatusMessage}
-          onDialLead={handleDialLeadWithAutoAssign}
+          onDialLead={handleOpenFollowUpLead}
           onPatchLeads={patchLocalLeads}
           onDeleteLeads={deleteLocalLeads}
         />
