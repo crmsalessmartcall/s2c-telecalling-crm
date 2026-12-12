@@ -1022,9 +1022,17 @@ export default function DialerActiveCallCard({
               />
             </label>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {[1, 3, 24].map((hrs) => (
+              {[
+                { label: "+5m", hrs: 5 / 60 },
+                { label: "+15m", hrs: 15 / 60 },
+                { label: "+1h", hrs: 1 },
+                { label: "+3h", hrs: 3 },
+                { label: "+1d", hrs: 24 },
+                { label: "+2d", hrs: 48 },
+                { label: "+3d", hrs: 72 },
+              ].map(({ label, hrs }) => (
                 <button
-                  key={hrs}
+                  key={label}
                   type="button"
                   onClick={() => onQuickFollowUpOffset?.(hrs)}
                   style={{
@@ -1036,7 +1044,7 @@ export default function DialerActiveCallCard({
                     cursor: "pointer",
                   }}
                 >
-                  +{hrs}h
+                  {label}
                 </button>
               ))}
             </div>
