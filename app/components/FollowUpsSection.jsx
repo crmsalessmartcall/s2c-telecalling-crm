@@ -1,5 +1,6 @@
 "use client";
 
+import { isClosedStatusLike } from "@/lib/dispositionConfig";
 import { useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
 import { canRoleMakeCalls, isTenantAdminRole } from "@/lib/hierarchy";
@@ -107,8 +108,7 @@ export default function FollowUpsSection({
   const baseFollowUps = useMemo(() => {
     return (leads || []).filter((l) => {
       if (!l?.follow_up_at) return false;
-      const st = String(l.status || "").toLowerCase();
-      return !["closed", "completed", "converted", "won", "lost"].includes(st);
+      return !isClosedStatusLike(l.status);
     });
   }, [leads]);
 
