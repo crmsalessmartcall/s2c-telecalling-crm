@@ -880,10 +880,17 @@ export default function ProspectBrowseSection({
           onNotify?.("Choose a disposition before applying.");
           return;
         }
+        const bulkDispObj = (campaignDispositions || []).find(
+          (d) =>
+            String(d?.name || "").toLowerCase() ===
+            String(bulkDisposition).trim().toLowerCase()
+        );
+        // Status linked to the disposition wins; otherwise the old rule.
         const nextStatus =
-          String(bulkDisposition).trim().toLowerCase() === "close"
+          String(bulkDispObj?.linked_status || "").trim() ||
+          (String(bulkDisposition).trim().toLowerCase() === "close"
             ? "closed"
-            : "contacted";
+            : "contacted");
         if (onBulkUpdateDisposition) {
           await onBulkUpdateDisposition(selectedIds, bulkDisposition);
         } else {
