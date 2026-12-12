@@ -40,8 +40,13 @@ export async function POST(req) {
     const body = await req.json().catch(() => ({}));
     const action = String(body.action || "").trim();
     const userId = String(caller.profile.id || "").trim();
-    const sessionToken = String(body.session_token || "").trim();
-    const logoutReason = String(body.logout_reason || "manual").trim().toLowerCase();
+    const sessionToken = String(body.session_token || "").trim().slice(0, 100);
+    // Only the two reasons the app actually sends are accepted; anything else
+    // is stored as "manual" so clients cannot write arbitrary text into the logs.
+    const requestedReason = String(body.logout_reason || "manual")
+      .trim()
+      .toLowerCase();
+    const logoutReason = requestedReason === "inactivity" ? "inactivity" : "manual";
     const deviceInfo = String(
       body.device_info || req.headers.get("user-agent") || "Unknown Device"
     ).slice(0, 300);
