@@ -144,6 +144,12 @@ export default function CampaignsSection({
 }) {
   const normalizedRole = String(profile?.role || "").trim().toLowerCase();
   const isAgent = normalizedRole === "agent";
+  // Roles that take calls from the pending queue: agents plus supervisors and
+  // team leaders. They see their own leads + unassigned ones, and an
+  // unassigned lead is assigned to them when they call it.
+  const isQueueCaller =
+    isAgent ||
+    ["supervisor", "sv", "team_leader", "team_lead", "tl"].includes(normalizedRole);
   const isProvisioning = normalizedRole === "provisioning";
   const canSelectTenant =
     normalizedRole === "super_admin" ||
@@ -434,14 +440,14 @@ export default function CampaignsSection({
       const pidRaw = lead?.project_id || lead?.campaign_id;
       if (!pidRaw) continue;
       if (!isPendingCallQueueItem(lead) || hasFutureFollowUp(lead, nowTick)) continue;
-      if (isAgent && profile?.id && lead.assigned_to && lead.assigned_to !== profile.id) {
+      if (isQueueCaller && profile?.id && lead.assigned_to && lead.assigned_to !== profile.id) {
         continue;
       }
       const pid = String(pidRaw);
       counts[pid] = (counts[pid] || 0) + 1;
     }
     return counts;
-  }, [isProvisioning, effectiveAllLeads, nowTick, isAgent, profile?.id]);
+  }, [isProvisioning, effectiveAllLeads, nowTick, isQueueCaller, profile?.id]);
 
   const agentAllowedCampaignIds = useMemo(() => {
     if (!isAgent || !profile?.id) return null;
@@ -611,11 +617,11 @@ export default function CampaignsSection({
     const openCandidates = campaignLeads.filter(
       (l) => isPendingCallQueueItem(l) && !hasFutureFollowUp(l, nowTick)
     );
-    if (!isAgent || !profile?.id) return openCandidates;
+    if (!isQueueCaller || !profile?.id) return openCandidates;
     return openCandidates.filter(
       (l) => !l.assigned_to || String(l.assigned_to) === String(profile.id)
     );
-  }, [isProvisioning, campaignLeads, isAgent, profile?.id, nowTick]);
+  }, [isProvisioning, campaignLeads, isQueueCaller, profile?.id, nowTick]);
 
   const unassignedOpenLeads = useMemo(() => {
     if (isProvisioning) return [];
@@ -781,7 +787,7 @@ export default function CampaignsSection({
     if (!lead || isProvisioning) return;
     let targetLead = lead;
 
-    if (isAgent && profile?.id && !lead.assigned_to) {
+    if (isQueueCaller && profile?.id && !lead.assigned_to) {
       targetLead = await allocateLeadToCurrentUser(lead, { silentReload: true });
       onReloadAll?.();
     }
