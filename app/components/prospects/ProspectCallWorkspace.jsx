@@ -7,6 +7,7 @@ import { useCallTimer, formatCallClock } from "@/lib/useCallTimer";
 import { callStatusFromDisposition } from "@/lib/callOutcome";
 import { MobilePhoneCallModal } from "@/lib/commChannelHelper";
 import { logChannelSend } from "@/lib/logChannelSend";
+import { openChannelApp } from "@/lib/openChannel";
 
 function getCustomFields(lead) {
   return lead?.custom_fields && typeof lead.custom_fields === "object"
@@ -278,65 +279,29 @@ function TemplateComposerPanel({
       onNotify?.("Please enter a message first.");
       return;
     }
+    if (channel === "sms" && !String(targetPhone || "").trim()) {
+      onNotify?.("No phone number available for SMS.");
+      return;
+    }
 
     setOpeningApp(true);
-    logChannelSend({
-      channel,
-      leadId: lead?.id,
-      projectId: lead?.project_id || campaign?.id,
-      source: "prospect_workspace",
-    });
     try {
-      if (channel === "whatsapp") {
-        const digits = String(targetPhone || "").replace(/\D/g, "");
-        if (typeof window !== "undefined") {
-          const waUrl = digits
-            ? `https://wa.me/${digits}?text=${encodeURIComponent(trimmedMsg)}`
-            : `https://wa.me/?text=${encodeURIComponent(trimmedMsg)}`;
-          window.open(waUrl, "_blank", "noopener,noreferrer");
-        }
-        onNotify?.(
-          `Opened WhatsApp for ${
-            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone || "prospect"
-          }.`
-        );
-        onClose?.();
-        return;
-      }
-
-      if (channel === "sms") {
-        const cleanedPhone = String(targetPhone || "").replace(/[^+\d]/g, "");
-        if (typeof window !== "undefined") {
-          const smsUrl = cleanedPhone
-            ? `sms:${cleanedPhone}?body=${encodeURIComponent(trimmedMsg)}`
-            : `sms:?body=${encodeURIComponent(trimmedMsg)}`;
-          window.location.href = smsUrl;
-        }
-        onNotify?.(
-          `Opened mobile SMS app for ${
-            hidePhoneNumbers ? maskPhone(targetPhone) : targetPhone || "prospect"
-          }.`
-        );
-        onClose?.();
-        return;
-      }
-
-      if (channel === "email") {
-        const toAddr = encodeURIComponent(String(recipientEmail || "").trim());
-        const subj = encodeURIComponent(
-          emailSubject.trim() || `Update from ${mergeTokens.campaign_name || "CRM"}`
-        );
-        const body = encodeURIComponent(trimmedMsg);
-        if (typeof window !== "undefined") {
-          window.location.href = `mailto:${toAddr}?subject=${subj}&body=${body}`;
-        }
-        onNotify?.(
-          `Opened email app${
-            recipientEmail.trim() ? ` for ${recipientEmail.trim()}` : ""
-          }.`
-        );
-        onClose?.();
-      }
+      logChannelSend({
+        channel,
+        leadId: mergeTokens?.lead_id,
+        projectId: mergeTokens?.campaign_id,
+        source: "prospect_workspace",
+      });
+      const msg = openChannelApp({
+        channel,
+        phone: targetPhone,
+        email: recipientEmail,
+        subject:
+          emailSubject.trim() || `Update from ${mergeTokens.campaign_name || "CRM"}`,
+        body: trimmedMsg,
+      });
+      onNotify?.(msg || "Opened.");
+      onClose?.();
     } finally {
       setOpeningApp(false);
     }
