@@ -8,6 +8,7 @@ import {
 } from "@/lib/channelCore";
 import {
   assertProjectAccess,
+  assertTemplatePayloadSize,
   assertTemplateRowAccess,
   authorizeTemplateRequest,
   filterRowsToTenant,
@@ -290,6 +291,8 @@ export async function POST(req) {
     if (auth.error) return auth.error;
 
     const body = await req.json();
+    const tooBig = assertTemplatePayloadSize(body);
+    if (tooBig) return tooBig;
     const callerProfile = auth.profile;
     const tpl = body?.email_template || body?.template || body;
 
@@ -429,6 +432,8 @@ export async function PATCH(req) {
 
     const { searchParams } = new URL(req.url);
     const body = await req.json();
+    const tooBig = assertTemplatePayloadSize(body);
+    if (tooBig) return tooBig;
     const callerProfile = auth.profile;
     const tpl = body?.email_template || body?.template || body;
 
