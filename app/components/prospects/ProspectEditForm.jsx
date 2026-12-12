@@ -2,6 +2,8 @@
 
 import { useMemo, useState } from "react";
 import { safeJsonFetch } from "@/lib/crmHelpers";
+import useCampaignStatuses from "@/lib/useCampaignStatuses";
+import { resolveLinkedStatus } from "@/lib/dispositionConfig";
 import {
   extractSecondaryOptions,
   formatCreatedDateTime,
@@ -83,6 +85,27 @@ export default function ProspectEditForm({
   const [editValidationError, setEditValidationError] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Statuses configured for this lead's campaign (built-in list if none).
+  const { statuses: campaignStatuses } = useCampaignStatuses(
+    session?.access_token || "",
+    String(lead?.project_id || lead?.campaign_id || "")
+  );
+  const statusChoices = useMemo(() => {
+    const names = campaignStatuses.map((st) => st.name);
+    const current = String(editForm.status || "").trim();
+    return current && !names.some((n) => n.toLowerCase() === current.toLowerCase())
+      ? [...names, current]
+      : names;
+  }, [campaignStatuses, editForm.status]);
+
+  // Picking a disposition / secondary applies its linked status (still editable).
+  function linkedStatusFor(dispName, secName) {
+    const obj = campaignDispositions.find(
+      (d) => d.name.toLowerCase() === String(dispName || "").toLowerCase()
+    );
+    return obj ? resolveLinkedStatus(obj, secName) : "";
+  }
+
   const editSecondaryOptions = useMemo(() => {
     const matched = campaignDispositions.find(
       (d) =>
@@ -139,9 +162,14 @@ export default function ProspectEditForm({
           : {}),
       };
 
+      // A follow-up date only forces "follow_up" on the plain built-in statuses;
+      // a status the user (or a disposition link) chose explicitly is kept.
+      const lowerStatus = String(editForm.status || "").trim().toLowerCase();
       const nextStatus = nextFollowUpIso
-        ? "follow_up"
-        : editForm.status === "follow_up"
+        ? ["", "new", "contacted"].includes(lowerStatus)
+          ? "follow_up"
+          : editForm.status
+        : lowerStatus === "follow_up"
         ? "contacted"
         : editForm.status || "new";
 
@@ -361,11 +389,11 @@ export default function ProspectEditForm({
               onChange={(e) => setEditForm((f) => ({ ...f, status: e.target.value }))}
               style={filterInputStyle}
             >
-              <option value="new">new</option>
-              <option value="contacted">contacted</option>
-              <option value="follow_up">follow_up</option>
-              <option value="converted">converted</option>
-              <option value="closed">closed</option>
+              {statusChoices.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
             </select>
           </label>
 
@@ -379,13 +407,18 @@ export default function ProspectEditForm({
                   (d) => d.name.toLowerCase() === nextDisp.toLowerCase()
                 );
                 const secOpts = extractSecondaryOptions(matched);
-                setEditForm((f) => ({
-                  ...f,
-                  disposition: nextDisp,
-                  secondary_disposition: secOpts.includes(f.secondary_disposition)
+                setEditForm((f) => {
+                  const nextSec = secOpts.includes(f.secondary_disposition)
                     ? f.secondary_disposition
-                    : secOpts[0] || "",
-                }));
+                    : secOpts[0] || "";
+                  const linked = linkedStatusFor(nextDisp, nextSec);
+                  return {
+                    ...f,
+                    disposition: nextDisp,
+                    secondary_disposition: nextSec,
+                    ...(linked ? { status: linked } : {}),
+                  };
+                });
               }}
               style={filterInputStyle}
             >
@@ -402,9 +435,17 @@ export default function ProspectEditForm({
             Secondary Disposition
             <select
               value={editForm.secondary_disposition}
-              onChange={(e) =>
-                setEditForm((f) => ({ ...f, secondary_disposition: e.target.value }))
-              }
+              onChange={(e) => {
+                const nextSec = e.target.value;
+                setEditForm((f) => {
+                  const linked = linkedStatusFor(f.disposition, nextSec);
+                  return {
+                    ...f,
+                    secondary_disposition: nextSec,
+                    ...(linked ? { status: linked } : {}),
+                  };
+                });
+              }}
               style={filterInputStyle}
             >
               <option value="">-- None --</option>
@@ -461,7 +502,12 @@ export default function ProspectEditForm({
                 setEditForm((f) => ({
                   ...f,
                   follow_up_at: picked,
-                  ...(picked ? { status: "follow_up" } : {}),
+                  ...(picked &&
+                  ["", "new", "contacted"].includes(
+                    String(f.status || "").trim().toLowerCase()
+                  )
+                    ? { status: "follow_up" }
+                    : {}),
                 }));
               }}
               style={filterInputStyle}
