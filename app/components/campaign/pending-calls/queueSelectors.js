@@ -232,30 +232,25 @@ export function isPendingCallLead(lead, nowMs = Date.now()) {
 }
 
 /**
- * Role-scoped pending lead eligibility:
- * - Supervisor / TL: ONLY leads assigned to them (`assigned_to === userId`).
- *   Never unassigned leads (unassigned stays in Prospects) and never other users' leads.
- * - Agent / Telecaller: leads assigned to them (`assigned_to === userId`)
- *   PLUS unassigned leads (`!lead.assigned_to`). Never leads assigned to someone else.
+ * Role-scoped pending lead eligibility (same rule for every calling role):
+ * - Supervisor / TL / Agent / Telecaller: leads assigned to them
+ *   (`assigned_to === userId`) PLUS unassigned leads (`!lead.assigned_to`).
+ *   Never leads assigned to someone else (those stay in Prospect Browse).
+ *   An unassigned lead is assigned to the user when they call it.
  */
 export function isLeadEligibleForRoleQueue(lead, role, userId) {
   if (!lead) return false;
   const ownerId = lead.assigned_to ? String(lead.assigned_to) : "";
   const currentId = userId ? String(userId) : "";
 
-  if (isManagerLikeRole(role)) {
-    if (!currentId) return false;
-    return ownerId === currentId;
-  }
-
-  // Agent / Telecaller
+  // Unassigned pool is available to every calling role.
   if (!ownerId) return true;
   if (!currentId) return false;
   return ownerId === currentId;
 }
 
 /**
- * Own assigned leads come first; then unassigned leads (for agents).
+ * Own assigned leads come first; then unassigned leads.
  */
 export function sortOwnFirstThenUnassigned(list, currentUserId, nowMs) {
   const uid = currentUserId ? String(currentUserId) : "";
